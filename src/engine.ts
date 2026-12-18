@@ -15,7 +15,7 @@ import { NntpConnection, ArticleNotFoundError, NntpError } from './nntp.ts';
 import { DecodePool } from './decode-pool.ts';
 import { runPostProcess, findTools } from './postprocess.ts';
 import { parsePar2File, md5First16k, isPar2File, type Par2FileEntry } from './par2.ts';
-import { sanitizeFilename, id as newId, TokenBucket, sleep, formatBytes } from './util.ts';
+import { sanitizeFilename, id as newId, TokenBucket, sleep, formatBytes, isWithin, isStrictlyInside } from './util.ts';
 import { dataDir, writeJsonAtomic } from './config.ts';
 
 /** Einzige Quelle der Versionsnummer ist package.json (wird mit installiert). */
@@ -609,7 +609,8 @@ export class Engine extends EventEmitter {
     if (this.history.length > 500) this.history.length = 500;
     this.jobs = this.jobs.filter((j) => j !== job);
     if (result.ok) {
-      await this.cleanupAdoptLeftovers(job);
+      if (this.cfg.post.cleanupAll) await this.cleanupEarlierAttempts(job, result.finalDir ?? null);
+      else await this.cleanupAdoptLeftovers(job);
       await removeIfEmpty(job.dir);
       await fs.rm(join(dataDir(), 'nzb', `${job.id}.nzb`), { force: true }).catch(() => {});
     }
@@ -1101,6 +1102,69 @@ export class Engine extends EventEmitter {
       await fs.rmdir(d).catch(() => {});
       if (files.length) this.log('info', `Reste des früheren Versuchs entfernt (${files.length} par2-Dateien in ${d})`, job);
     }
+  }
+
+  /**
+   * Option „alles aufräumen“: nach Erfolg die Ordner früherer Versuche desselben Downloads löschen.
+   * Eigene Auftragsordner (`Name.<12 Hex>`) werden ganz gelöscht; fremde Ordner, aus denen Dateien
+   * übernommen wurden (z. B. von Alt.Binz), nur ihre Dateien auf oberster Ebene – Unterordner bleiben.
+   */
+  async cleanupEarlierAttempts(job: Job, finalDir: string | null): Promise<void> {
+    const key = (p: string) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+    const dl = this.cfg.downloadDir;
+    const used = new Set(this.jobs.filter((j) => j !== job).map((j) => key(j.dir)));
+    const protect = [finalDir, this.cfg.completeDir, dl].filter((p): p is string => !!p);
+    const prefix = basename(job.dir).replace(/\.[0-9a-f]{12}$/i, '').toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const own = new RegExp(`^${prefix}\\.[0-9a-f]{12}$`, 'i');
+    const cands = new Map<string, string>();
+    for (const d of job.adoptDirs) cands.set(key(d), d);
+    try {
+      for (const e of await fs.readdir(dl, { withFileTypes: true })) if (e.isDirectory() && own.test(e.name)) cands.set(key(join(dl, e.name)), join(dl, e.name));
+    } catch { /* Download-Ordner fehlt */ }
+    for (const [k, d] of cands) {
+      if (used.has(k) || !isStrictlyInside(d, dl) || protect.some((p) => isWithin(p, d))) continue;
+      let n = 0;
+      if (own.test(basename(d))) {
+        const count = async (x: string): Promise<number> => {
+          let c = 0;
+          for (const e of await fs.readdir(x, { withFileTypes: true }).catch(() => [])) c += e.isDirectory() ? await count(join(x, e.name)) : 1;
+          return c;
+        };
+        n = await count(d);
+        await fs.rm(d, { recursive: true, force: true }).catch(() => {});
+      } else {
+        for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) {
+          if (!e.isFile()) continue;
+          await fs.rm(join(d, e.name), { force: true }).then(() => { n++; }, () => {});
+        }
+        await fs.rmdir(d).catch(() => {});
+      }
+      if (n) this.log('info', `Reste früherer Versuche gelöscht: ${n} Datei(en) in ${d}`, job);
+    }
+  }
+
+  /**
+   * Dateien eines Verlaufseintrags endgültig löschen und den Eintrag entfernen. Nur Ordner, die
+   * unterhalb des Fertig- oder Download-Ordners liegen (nie diese Ordner selbst oder einen laufenden Auftrag).
+   */
+  async deleteHistoryFiles(hid: string): Promise<string> {
+    const h = this.history.find((x) => x.id === hid);
+    if (!h) throw Object.assign(new Error('Eintrag nicht gefunden'), { status: 404 });
+    const p = h.path ? resolve(h.path) : '';
+    const roots = [this.cfg.completeDir, this.cfg.downloadDir];
+    if (!p || !roots.some((r) => isStrictlyInside(p, r))) {
+      throw Object.assign(new Error('Ordner liegt nicht in einem Download-Ordner – bitte selbst löschen'), { status: 400 });
+    }
+    if (this.jobs.some((j) => isWithin(j.dir, p) || isWithin(p, j.dir))) {
+      throw Object.assign(new Error('Ein laufender Auftrag nutzt diesen Ordner'), { status: 409 });
+    }
+    const existed = existsSync(p);
+    if (existed) await fs.rm(p, { recursive: true, force: true });
+    this.deleteHistory(hid);
+    const msg = existed ? `Dateien gelöscht: ${p}` : `Ordner war nicht mehr vorhanden: ${p}`;
+    this.log('info', `[${h.name}] ${msg}`);
+    this.emit('change');
+    return msg;
   }
 
   /** Leere Ordner früherer Versuche entfernen (nur wenn wirklich leer). */

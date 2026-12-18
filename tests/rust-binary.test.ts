@@ -365,3 +365,41 @@ test('MCP über stdio: initialize, tools/list, status', { skip }, async () => {
     await new Promise((r) => p.once('exit', r));
   } finally { await stopApp(app); }
 });
+
+test('Aufräumen und „Dateien löschen“ (Rust)', { skip }, async () => {
+  const data = randomBytes(300_000);
+  const rel = makeTestRelease([{ name: 'film.mkv', data }, { name: 'film.nfo', data: Buffer.from('info') }], { segmentSize: 100_000 });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(srv);
+  const root = join(home, 'clean');
+  const inc = join(root, 'inc');
+  const old = join(inc, 'Aufraeumen Test.aaaaaaaaaaaa');
+  mkdirSync(join(old, 'sub'), { recursive: true });
+  writeFileSync(join(old, 'rest.par2'), 'x');
+  writeFileSync(join(old, 'sub', 'y.txt'), 'y');
+  const other = join(inc, 'Aufraeumen Test Extended.bbbbbbbbbbbb');
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, 'keep.txt'), 'k');
+  const foreign = join(inc, 'Aufraeumen Test');
+  mkdirSync(foreign, { recursive: true });
+  writeFileSync(join(foreign, 'alt.nfo'), 'a');
+  const app = await startApp('clean', [{ port: srv.port, priority: 0 }], (c) => { c.post.cleanupAll = true; });
+  try {
+    const cfg = await api(app, 'GET', '/api/config');
+    assert.equal(cfg.post.cleanupAll, true, 'Einstellung wird gelesen');
+    await addNzb(app, rel.nzbXml, 'Aufraeumen Test.nzb');
+    const [h] = await waitHistory(app);
+    assert.equal(h.status, 'done', await detail(app, h));
+    assert.ok(readFileSync(join(h.path, 'film.mkv')).equals(data));
+    assert.equal(existsSync(old), false, 'alter Versuch gelöscht');
+    assert.ok(existsSync(join(other, 'keep.txt')), 'anderer Auftrag bleibt');
+    assert.ok(existsSync(join(foreign, 'alt.nfo')), 'nicht übernommener fremder Ordner bleibt');
+    assert.deepEqual(readdirSync(inc).sort(), ['Aufraeumen Test', 'Aufraeumen Test Extended.bbbbbbbbbbbb']);
+    const r = await api(app, 'POST', `/api/history/${h.id}/delete-files`);
+    assert.match(r.message, /Dateien gelöscht/);
+    assert.equal(existsSync(h.path), false);
+    assert.equal((await api(app, 'GET', '/api/state')).history.length, 0);
+    const again = await fetch(`${app.base}/api/history/${h.id}/delete-files`, { method: 'POST', headers: { 'X-NeoBinz': '1' } });
+    assert.equal(again.status, 404);
+  } finally { await stopApp(app); }
+});

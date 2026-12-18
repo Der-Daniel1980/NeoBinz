@@ -178,6 +178,7 @@ export function startHttpServer(ctx: AppContext): Promise<Server> {
       }
       case 'POST /history/:id/retry': { await engine.retryHistory(pid); return ok(res); }
       case 'DELETE /history/:id': engine.deleteHistory(pid); return ok(res);
+      case 'POST /history/:id/delete-files': return sendJson(res, 200, { ok: true, message: await engine.deleteHistoryFiles(pid) });
       case 'POST /history/clear': engine.deleteHistory(null); return ok(res);
       case 'GET /config': return sendJson(res, 200, maskConfig(ctx.getConfig()));
       case 'PUT /config': {

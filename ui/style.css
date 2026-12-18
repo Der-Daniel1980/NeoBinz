@@ -373,3 +373,5 @@ textarea.mono { width: 100%; resize: vertical; }
 details.fold { margin-top: 1.1rem; border-top: 1px solid var(--border); padding-top: .8rem; }
 details.fold > summary { cursor: pointer; font-weight: 600; font-size: 1rem; }
 details.fold[open] > summary { margin-bottom: .6rem; }
+/* Dialog: Pfadangabe */
+dialog p.path { font-family: ui-monospace, Consolas, monospace; font-size: .85rem; word-break: break-all; background: var(--bg2, rgba(127,127,127,.12)); padding: .4rem .55rem; border-radius: 6px; }

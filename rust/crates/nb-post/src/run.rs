@@ -538,7 +538,16 @@ async fn stages(job: &PostJob, cfg: &PostConfig, tools: &FoundTools, rep: &Rep, 
             }
         }
     }
-    if !same_dir && fs::read_dir(&dir).is_ok_and(|mut r| r.next().is_none()) {
+    if !same_dir && cfg.cleanup_all && !nb_core::util::is_within(&target, &dir) {
+        // Option „alles aufräumen“: auch nfo, sfv, par2, Archive und sonstige Reste löschen
+        let rest = list_files_recursive(&dir).len();
+        let d = dir.clone();
+        match blocking(move || fs::remove_dir_all(&d)).await? {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => rep.log(&format!("Aufräumen fehlgeschlagen: {e}")),
+            _ if rest > 0 => rep.log(&format!("Download-Ordner aufgeräumt: {rest} übrige Datei(en) gelöscht")),
+            _ => {}
+        }
+    } else if !same_dir && fs::read_dir(&dir).is_ok_and(|mut r| r.next().is_none()) {
         // leeren Download-Ordner aufräumen
         let _ = fs::remove_dir(&dir);
     }

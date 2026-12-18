@@ -8,6 +8,7 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, relative, reso
 import { fileURLToPath } from 'node:url';
 import { deobfuscate, isPar2File, parsePar2File, type Par2FileEntry } from './par2.ts';
 import { volumeInfo } from './diskspace.ts';
+import { isWithin } from './util.ts';
 import type { FoundTools, PostConfig, PostJob, PostResult, PostStage, ToolPaths } from './types.ts';
 
 const IS_WIN = process.platform === 'win32';
@@ -662,7 +663,12 @@ export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: Found
         if (/\.\d+$/.test(f) && !repairBackupsBefore.has(f)) await rm(join(dir, f), { force: true }).catch(() => {});
       }
     }
-    if (!sameDir) {
+    if (!sameDir && cfg.cleanupAll && !isWithin(target, dir)) {
+      // Option „alles aufräumen“: auch nfo, sfv, par2, Archive und sonstige Reste löschen
+      const rest = await listFilesRecursive(dir).catch(() => [] as string[]);
+      await rm(dir, { recursive: true, force: true }).catch((e) => log(`Aufräumen fehlgeschlagen: ${(e as Error).message}`));
+      if (rest.length) log(`Download-Ordner aufgeräumt: ${rest.length} übrige Datei(en) gelöscht`);
+    } else if (!sameDir) {
       // leeren Download-Ordner aufräumen
       const left = await readdir(dir).catch(() => ['x']);
       if (left.length === 0) await rmdir(dir).catch(() => {});

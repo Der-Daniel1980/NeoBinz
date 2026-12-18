@@ -65,6 +65,7 @@ pub fn base_cfg() -> PostConfig {
         extract: true,
         delete_archives: true,
         delete_par2: true,
+        cleanup_all: false,
         strip_root_folder: true,
         script: String::new(),
     }

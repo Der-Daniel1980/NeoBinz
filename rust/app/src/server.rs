@@ -511,6 +511,10 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
             engine.retry_history(&pid).await?;
             ok()
         }
+        ("POST", ("history", ":id", "delete-files")) => {
+            let message = engine.delete_history_files(&pid).await?;
+            send(&json!({ "ok": true, "message": message }))
+        }
         ("DELETE", ("history", ":id", "")) => {
             engine.delete_history(Some(&pid));
             ok()

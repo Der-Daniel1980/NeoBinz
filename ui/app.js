@@ -468,8 +468,19 @@ function createHist(item) {
     entry.update(S.state?.history?.find((x) => x.id === id));
   } });
   const btnDel = iconBtn(t('hist.remove'), '✕', () => act('DELETE', `/api/history/${encodeURIComponent(id)}`), 'danger');
+  const btnDelFiles = h('button', { class: 'btn btn-small btn-danger', type: 'button', onclick: async () => {
+    const it = S.state?.history?.find((x) => x.id === id);
+    if (!it?.path) return;
+    const ok = await dialog({
+      title: t('hist.delFilesTitle'), danger: true, ok: t('hist.delFiles'),
+      body: [h('p', {}, t('hist.delFilesText', { name: it.name ?? '' })), h('p', { class: 'path' }, it.path), h('p', { class: 'hint' }, t('hist.delFilesWarn'))],
+    });
+    if (!ok) return;
+    const r = await act('POST', `/api/history/${encodeURIComponent(id)}/delete-files`);
+    if (r) toast(r.message || t('hist.delFilesDone'), 'ok');
+  } });
   const el = h('article', { class: 'card hist' },
-    h('div', { class: 'hist-head' }, name, badge, btnRetry, btnFolder, btnLog, btnDel),
+    h('div', { class: 'hist-head' }, name, badge, btnRetry, btnFolder, btnDelFiles, btnLog, btnDel),
     h('div', { class: 'hist-meta' }, mSize, mDate, mDur), msg, log);
   const entry = {
     el,
@@ -485,6 +496,7 @@ function createHist(item) {
       setText(msg, it.message || ''); msg.hidden = !it.message;
       btnRetry.hidden = !failed; setText(btnRetry, t('hist.retry'));
       btnFolder.hidden = !it.path; setText(btnFolder, t('hist.open'));
+      btnDelFiles.hidden = !it.path; setText(btnDelFiles, t('hist.delFiles'));
       const lines = Array.isArray(it.log) ? it.log : [];
       btnLog.hidden = !lines.length;
       const open = S.histOpen.has(id) && lines.length > 0;
@@ -947,6 +959,8 @@ function renderSettings(force) {
       bindCheck(d.post, 'par2', t('post.par2')), bindCheck(d.post, 'extract', t('post.extract')),
       bindCheck(d.post, 'deleteArchives', t('post.delArchives')), bindCheck(d.post, 'deletePar2', t('post.delPar2')),
       bindCheck(d.post, 'stripRootFolder', t('post.strip')),
+      bindCheck(d.post, 'cleanupAll', t('post.cleanupAll')),
+      h('p', { class: 'hint' }, t('post.cleanupAllHint')),
       field(t('post.script'), bindInput(d.post, 'script', { ph: 'myscript.sh "{dir}" "{name}" {status}' }), 'wide'),
       h('p', { class: 'hint' }, t('post.scriptHint'))),
     section('tools', t('set.tools'), t('set.toolsHint'),

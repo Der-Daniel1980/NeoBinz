@@ -204,6 +204,26 @@ describe('runPostProcess mit Fake-7z', () => {
     assert.ok(stages.includes('extract'));
   });
 
+  it('cleanupAll: löscht nach Erfolg den ganzen Download-Ordner (auch nfo und Unterordner)', async () => {
+    const { tools } = await fakeTools();
+    const archive = JSON.stringify({ files: { 'film.mkv': 'video' } });
+    const { job: j } = await job({ 'rel.part01.rar': archive, 'rel.part02.rar': 'rest', 'rel.par2': 'x', 'rel.nfo': 'n', 'rel.sfv': 's' });
+    await mkdir(join(j.dir, 'Sample'), { recursive: true });
+    await writeFile(join(j.dir, 'Sample', 'sample.mkv'), 'x');
+    const r = await run(j, { ...baseCfg, cleanupAll: true }, tools);
+    assert.equal(r.ok, true, r.message);
+    assert.deepEqual(await readdir(j.targetDir), ['film.mkv']);
+    assert.equal(existsSync(j.dir), false, 'Download-Ordner weg');
+  });
+
+  it('cleanupAll: bei Fehler bleibt alles liegen', async () => {
+    const { tools } = await fakeTools();
+    const { job: j } = await job({ 'kaputt.rar': 'kein json', 'rel.nfo': 'n' });
+    const r = await run(j, { ...baseCfg, cleanupAll: true }, tools);
+    assert.equal(r.ok, false);
+    assert.deepEqual((await readdir(j.dir)).sort(), ['kaputt.rar', 'rel.nfo']);
+  });
+
   it('behält Wurzelordner, wenn stripRootFolder aus ist, und Archive, wenn deleteArchives aus ist', async () => {
     const { tools } = await fakeTools();
     const { job: j } = await job({ 'a.rar': JSON.stringify({ files: { 'Wurzel/f.txt': 'x' } }), 'a.r00': 'x' });

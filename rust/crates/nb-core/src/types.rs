@@ -70,6 +70,9 @@ pub struct PostConfig {
     pub extract: bool,
     pub delete_archives: bool,
     pub delete_par2: bool,
+    /// nach Erfolg alle Reste im Download-Ordner löschen (auch frühere Versuche)
+    #[serde(default)]
+    pub cleanup_all: bool,
     pub strip_root_folder: bool,
     /// optionaler Befehl nach Abschluss; {dir} {name} {status}
     pub script: String,

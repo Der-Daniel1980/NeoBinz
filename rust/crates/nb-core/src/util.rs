@@ -161,3 +161,45 @@ mod tests {
         assert!(t0.elapsed() >= Duration::from_millis(400));
     }
 }
+
+/// Absoluter Pfad mit aufgelöstem „.“ und „..“ (wie Node `path.resolve`), unter Windows klein geschrieben.
+fn norm_path(p: &std::path::Path) -> std::path::PathBuf {
+    let a = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut out = std::path::PathBuf::new();
+    for c in a.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if cfg!(windows) { std::path::PathBuf::from(out.to_string_lossy().to_lowercase()) } else { out }
+}
+
+/// Liegt `child` in `parent` oder ist es derselbe Ordner?
+pub fn is_within(child: &std::path::Path, parent: &std::path::Path) -> bool {
+    norm_path(child).starts_with(norm_path(parent))
+}
+
+/// Liegt `child` echt unterhalb von `parent` (nicht derselbe Ordner)?
+pub fn is_strictly_inside(child: &std::path::Path, parent: &std::path::Path) -> bool {
+    let (c, p) = (norm_path(child), norm_path(parent));
+    c != p && c.starts_with(&p)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    #[test]
+    fn within() {
+        let base = std::env::temp_dir().join("nb-within");
+        assert!(is_within(&base.join("a"), &base));
+        assert!(is_within(&base, &base));
+        assert!(!is_strictly_inside(&base, &base));
+        assert!(is_strictly_inside(&base.join("a").join("b"), &base));
+        assert!(!is_within(&base.join("..").join("x"), &base));
+        assert!(!is_within(&base.with_file_name("nb-within2"), &base));
+    }
+}

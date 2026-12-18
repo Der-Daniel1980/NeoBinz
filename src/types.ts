@@ -54,6 +54,7 @@ export interface PostConfig {
   extract: boolean;         // entpacken
   deleteArchives: boolean;  // Archive nach erfolgreichem Entpacken löschen
   deletePar2: boolean;      // par2 nach Erfolg löschen
+  cleanupAll?: boolean;     // nach Erfolg alle Reste im Download-Ordner löschen (auch frühere Versuche)
   stripRootFolder: boolean; // gemeinsamen Wurzelordner entfernen
   script: string;           // optionaler Befehl nach Abschluss; {dir} {name} {status}
 }

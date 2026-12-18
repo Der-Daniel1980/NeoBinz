@@ -55,7 +55,7 @@ let config: Config = {
   servers: [{ id: 's1', name: 'Mein Usenet-Provider', host: 'news.example.com', port: 563, ssl: true, rejectUnauthorized: true, username: 'benutzer', password: 'geheim123', connections: 20, priority: 0, enabled: true }],
   downloadDir: 'C:\\Downloads\\NeoBinz\\temp', completeDir: 'C:\\Downloads\\NeoBinz', watchDir: '',
   speedLimitBps: 0, minFreeSpaceMB: 1024,
-  post: { par2: true, extract: true, deleteArchives: true, deletePar2: true, stripRootFolder: true, script: '' },
+  post: { par2: true, extract: true, deleteArchives: true, deletePar2: true, cleanupAll: false, stripRootFolder: true, script: '' },
   tools: { par2: '', sevenZip: '', unrar: '' },
   ui: { language: 'de', host: '127.0.0.1', port: 6790, apiKey: 'mockapikey0123456789abcdef', openWindow: true },
 };
@@ -194,6 +194,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   if ((m = p.match(/^\/api\/history\/([^/]+)\/retry$/)) && method === 'POST') {
     const h = history.find((x) => x.id === m![1]); if (!h) return send(res, 404, { error: 'Eintrag nicht gefunden' });
     history = history.filter((x) => x !== h); queue.push(mkJob(`j${Date.now()}`, h.name, mkFiles('retry', 2, 40 * MB), 'queued', null)); return ok();
+  }
+  if ((m = p.match(/^\/api\/history\/([^/]+)\/delete-files$/)) && method === 'POST') {
+    const h = history.find((x) => x.id === m![1]); if (!h) return send(res, 404, { error: 'Eintrag nicht gefunden' });
+    history = history.filter((x) => x !== h); return send(res, 200, { ok: true, message: `Dateien gelöscht: ${h.path}` });
   }
   if (method === 'POST' && p === '/api/history/clear') { history = []; return ok(); }
   if ((m = p.match(/^\/api\/history\/([^/]+)$/)) && method === 'DELETE') { history = history.filter((x) => x.id !== m![1]); return ok(); }

@@ -1,4 +1,17 @@
 import { randomBytes } from 'node:crypto';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+
+/** Liegt `child` in `parent` oder ist es derselbe Ordner? (Windows: Groß/Klein egal, „..“ aufgelöst) */
+export function isWithin(child: string, parent: string): boolean {
+  const norm = (p: string) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+  const rel = relative(norm(parent), norm(child));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+}
+
+/** Liegt `child` echt unterhalb von `parent` (nicht derselbe Ordner)? */
+export function isStrictlyInside(child: string, parent: string): boolean {
+  return isWithin(child, parent) && !isWithin(parent, child);
+}
 
 const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 

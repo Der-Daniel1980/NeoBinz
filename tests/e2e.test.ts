@@ -2,7 +2,7 @@
 // nutzt Backup-Server, deobfuskiert per par2 und repariert mit nachgeladenen Recovery-Daten.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -182,6 +182,55 @@ test('HTTP: CSRF-Schutz, Host-Prüfung und SABnzbd-API (NZB-Monkey)', async () =
     assert.equal(st.queue[0].password, 'geheim');
   } finally {
     server.close();
+    await engine.stop();
+  }
+});
+
+test('Aufräumen: Reste früherer Versuche und „Dateien löschen“ im Verlauf', async () => {
+  const data = randomBytes(300_000);
+  const rel = makeTestRelease([{ name: 'film.mkv', data }, { name: 'film.nfo', data: Buffer.from('info') }], { segmentSize: 100_000 });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(srv);
+  const engine = makeEngine([{ port: srv.port, priority: 0 }], 'clean');
+  engine.cfg.post.cleanupAll = true;
+  const inc = engine.cfg.downloadDir;
+  // eigener alter Versuch (wird gelöscht), ähnlich benannter fremder Auftrag und Alt.Binz-Ordner (bleiben)
+  const old = join(inc, 'Aufraeumen Test.aaaaaaaaaaaa');
+  mkdirSync(join(old, 'sub'), { recursive: true });
+  writeFileSync(join(old, 'rest.par2'), 'x');
+  writeFileSync(join(old, 'sub', 'y.txt'), 'y');
+  const other = join(inc, 'Aufraeumen Test Extended.bbbbbbbbbbbb');
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, 'keep.txt'), 'k');
+  const foreign = join(inc, 'Aufraeumen Test');
+  mkdirSync(foreign, { recursive: true });
+  writeFileSync(join(foreign, 'alt.nfo'), 'a');
+  await engine.start();
+  try {
+    await engine.addNzb(rel.nzbXml, 'Aufraeumen Test.nzb');
+    await waitFor(() => engine.history.length === 1);
+    const h = engine.history[0];
+    assert.equal(h.status, 'done', h.message + '\n' + h.log.join('\n'));
+    assert.ok(readFileSync(join(h.path, 'film.mkv')).equals(data));
+    assert.equal(existsSync(old), false, 'alter Versuch gelöscht');
+    assert.ok(existsSync(join(other, 'keep.txt')), 'anderer Auftrag bleibt');
+    assert.ok(existsSync(join(foreign, 'alt.nfo')), 'nicht übernommener fremder Ordner bleibt');
+    assert.deepEqual(readdirSync(inc).sort(), ['Aufraeumen Test', 'Aufraeumen Test Extended.bbbbbbbbbbbb'], 'eigener Auftragsordner weg');
+
+    // Schutz: Pfade außerhalb bzw. der Fertig-Ordner selbst werden nicht gelöscht
+    engine.history.unshift({ ...h, id: 'aussen', path: home });
+    await assert.rejects(engine.deleteHistoryFiles('aussen'), (e: any) => e.status === 400);
+    engine.history.unshift({ ...h, id: 'wurzel', path: engine.cfg.completeDir });
+    await assert.rejects(engine.deleteHistoryFiles('wurzel'), (e: any) => e.status === 400);
+    assert.ok(existsSync(engine.cfg.completeDir));
+    engine.deleteHistory('aussen'); engine.deleteHistory('wurzel');
+
+    const msg = await engine.deleteHistoryFiles(h.id);
+    assert.match(msg, /Dateien gelöscht/);
+    assert.equal(existsSync(h.path), false, 'Dateien gelöscht');
+    assert.equal(engine.history.length, 0, 'Eintrag entfernt');
+    await assert.rejects(engine.deleteHistoryFiles(h.id), (e: any) => e.status === 404);
+  } finally {
     await engine.stop();
   }
 });

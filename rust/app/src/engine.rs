@@ -1664,11 +1664,13 @@ impl Engine {
         });
         enum Next {
             Retry,
-            Done { ok: bool, adopt: Vec<PathBuf>, dir: PathBuf, delete_par2: bool },
+            Done { ok: bool, adopt: Vec<PathBuf>, dir: PathBuf, delete_par2: bool, cleanup_all: bool, final_dir: String },
             Gone,
         }
         let next = self.with(|st| {
             let delete_par2 = st.cfg.post.delete_par2;
+            let cleanup_all = st.cfg.post.cleanup_all;
+            let final_dir = result.final_dir.clone();
             let Some(j) = st.job_mut(jid) else { return Next::Gone };
             if j.deleted {
                 return Next::Gone;
@@ -1710,11 +1712,13 @@ impl Engine {
             st.history.truncate(500);
             st.jobs.retain(|x| x.id != jid);
             st.dirty = true;
-            Next::Done { ok, adopt, dir, delete_par2 }
+            Next::Done { ok, adopt, dir, delete_par2, cleanup_all, final_dir }
         });
-        if let Next::Done { ok, adopt, dir, delete_par2 } = next {
+        if let Next::Done { ok, adopt, dir, delete_par2, cleanup_all, final_dir } = next {
             if ok {
-                if delete_par2 {
+                if cleanup_all {
+                    self.cleanup_earlier_attempts(jid, &adopt, &dir, &final_dir).await;
+                } else if delete_par2 {
                     self.cleanup_adopt_leftovers(jid, &adopt, &dir).await;
                 }
                 remove_if_empty(&dir);
@@ -2557,6 +2561,103 @@ impl Engine {
         }
     }
 
+    /// Option „alles aufräumen“: nach Erfolg die Ordner früherer Versuche desselben Downloads löschen.
+    /// Eigene Auftragsordner (`Name.<12 Hex>`) werden ganz gelöscht; fremde Ordner, aus denen Dateien
+    /// übernommen wurden (z. B. von Alt.Binz), nur ihre Dateien auf oberster Ebene – Unterordner bleiben.
+    async fn cleanup_earlier_attempts(&self, jid: &str, adopt: &[PathBuf], job_dir: &Path, final_dir: &str) {
+        use nb_core::util::{is_strictly_inside, is_within};
+        let (dl, complete, used) = self.with(|st| {
+            (
+                PathBuf::from(&st.cfg.download_dir),
+                PathBuf::from(&st.cfg.complete_dir),
+                st.jobs.iter().filter(|j| j.id != jid).map(|j| j.dir.clone()).collect::<Vec<_>>(),
+            )
+        });
+        let base = job_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let prefix = strip_job_suffix(&base).to_lowercase();
+        let is_own = |name: &str| strip_job_suffix(name).to_lowercase() == prefix && strip_job_suffix(name).len() < name.len();
+        let mut cands: Vec<PathBuf> = adopt.to_vec();
+        if let Ok(rd) = std::fs::read_dir(&dl) {
+            for e in rd.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) && is_own(&e.file_name().to_string_lossy()) {
+                    cands.push(e.path());
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let protect: Vec<PathBuf> = [PathBuf::from(final_dir), complete, dl.clone()].into_iter().filter(|p| !p.as_os_str().is_empty()).collect();
+        let name = self.with(|st| st.history.iter().find(|h| h.id == jid).map(|h| h.name.clone())).unwrap_or_default();
+        for d in cands {
+            if !seen.insert(path_key(&d)) {
+                continue;
+            }
+            if used.iter().any(|u| path_key(u) == path_key(&d)) || !is_strictly_inside(&d, &dl) || protect.iter().any(|p| is_within(p, &d)) {
+                continue;
+            }
+            let own = d.file_name().is_some_and(|n| is_own(&n.to_string_lossy()));
+            let d2 = d.clone();
+            let n = tokio::task::spawn_blocking(move || -> usize {
+                let mut n = 0;
+                if own {
+                    fn count(p: &Path) -> usize {
+                        std::fs::read_dir(p)
+                            .map(|rd| rd.flatten().map(|e| if e.file_type().is_ok_and(|t| t.is_dir()) { count(&e.path()) } else { 1 }).sum())
+                            .unwrap_or(0)
+                    }
+                    n = count(&d2);
+                    let _ = std::fs::remove_dir_all(&d2);
+                } else {
+                    for e in std::fs::read_dir(&d2).into_iter().flatten().flatten() {
+                        if e.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(e.path()).is_ok() {
+                            n += 1;
+                        }
+                    }
+                    let _ = std::fs::remove_dir(&d2);
+                }
+                n
+            })
+            .await
+            .unwrap_or(0);
+            if n > 0 {
+                self.log("info", format!("[{name}] Reste früherer Versuche gelöscht: {n} Datei(en) in {}", d.display()));
+            }
+        }
+    }
+
+    /// Dateien eines Verlaufseintrags endgültig löschen und den Eintrag entfernen. Nur Ordner, die
+    /// unterhalb des Fertig- oder Download-Ordners liegen (nie diese Ordner selbst oder einen laufenden Auftrag).
+    pub async fn delete_history_files(&self, hid: &str) -> AResult<String> {
+        use nb_core::util::{is_strictly_inside, is_within};
+        let (h, roots, jobs) = self.with(|st| {
+            (
+                st.history.iter().find(|x| x.id == hid).cloned(),
+                [PathBuf::from(&st.cfg.complete_dir), PathBuf::from(&st.cfg.download_dir)],
+                st.jobs.iter().map(|j| j.dir.clone()).collect::<Vec<_>>(),
+            )
+        });
+        let h = h.ok_or_else(|| AppError::new(404, "Eintrag nicht gefunden"))?;
+        let p = PathBuf::from(&h.path);
+        if h.path.is_empty() || !roots.iter().any(|r| !r.as_os_str().is_empty() && is_strictly_inside(&p, r)) {
+            return Err(AppError::bad("Ordner liegt nicht in einem Download-Ordner – bitte selbst löschen"));
+        }
+        if jobs.iter().any(|j| is_within(j, &p) || is_within(&p, j)) {
+            return Err(AppError::new(409, "Ein laufender Auftrag nutzt diesen Ordner"));
+        }
+        let existed = p.exists();
+        if existed {
+            let p2 = p.clone();
+            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&p2))
+                .await
+                .map_err(|e| AppError::internal(e.to_string()))?
+                .map_err(|e| AppError::internal(format!("Löschen fehlgeschlagen: {e}")))?;
+        }
+        self.delete_history(Some(hid));
+        let msg = if existed { format!("Dateien gelöscht: {}", p.display()) } else { format!("Ordner war nicht mehr vorhanden: {}", p.display()) };
+        self.log("info", format!("[{}] {msg}", h.name));
+        self.with(|st| st.emit(Event::Change));
+        Ok(msg)
+    }
+
     /// Leere Ordner früherer Versuche entfernen (nur wenn wirklich leer).
     async fn cleanup_adopt_dirs(&self, jid: &str) {
         let Some((dirs, own)) = self.with(|st| st.job(jid).map(|j| (j.adopt_dirs.clone(), j.dir.clone()))) else { return };
@@ -2765,5 +2866,23 @@ mod nzb_ext_tests {
         assert_eq!(strip_nzb_ext("Größe.NZB"), "Größe");
         assert_eq!(strip_nzb_ext("ö"), "ö");
         assert_eq!(strip_nzb_ext(".nzb"), "");
+    }
+}
+
+/// „Name.0e6bbc614b66“ → „Name“ (Endung eines NeoBinz-Auftragsordners: Punkt + 12 Hex-Zeichen).
+fn strip_job_suffix(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(i) if name.len() - i == 13 && name[i + 1..].bytes().all(|b| b.is_ascii_hexdigit()) => &name[..i],
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod job_suffix_tests {
+    #[test]
+    fn suffix() {
+        assert_eq!(super::strip_job_suffix("Train Sim.0e6bbc614b66"), "Train Sim");
+        assert_eq!(super::strip_job_suffix("Movie.2020.Remastered"), "Movie.2020.Remastered");
+        assert_eq!(super::strip_job_suffix("Größe.0e6bbc614b6z"), "Größe.0e6bbc614b6z");
     }
 }
