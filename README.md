@@ -1,0 +1,130 @@
+# NeoBinz
+
+Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux** – Nachfolger-Idee von Alt.Binz.
+
+- NZB ins Fenster ziehen → NeoBinz lädt, prüft, repariert (par2) und entpackt (RAR/7z/ZIP) automatisch.
+- Verschleierte (obfuskierte) Veröffentlichungen werden über par2 korrekt umbenannt.
+- Reparaturdaten (par2-Volumes) werden **nur geladen, wenn wirklich Artikel fehlen** – spart Bandbreite.
+- Backup-Server: fehlende Artikel werden automatisch beim nächsten Server versucht.
+- **Mehrkern-Nutzung:** yEnc-Dekodierung parallel auf mehreren Kernen, par2 mit allen Kernen (`-t`) und
+  mehreren Dateien parallel (`-T`), 7-Zip mit `-mmt`. Nachbearbeitung läuft parallel zum nächsten Download.
+- Passwort aus NZB (`<meta type="password">`) oder aus dem Dateinamen (`Name{{passwort}}.nzb`).
+- Moderne TLS-Verbindung über Node.js (kein veraltetes OpenSSL 1.0.2 wie bei Alt.Binz).
+- **NZB-Monkey-Integration** über eine SABnzbd-kompatible Schnittstelle.
+
+## Installation
+
+**Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; Node.js, par2 (mehrkernfähig) und 7-Zip sind enthalten. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
+Beim ersten Start übernimmt NeoBinz vorhandene **Alt.Binz-Einstellungen** (Ordner, Nachbearbeitung, Server – ohne Passwörter). Die Passwörter trägst du unter *Einstellungen → Server* selbst ein.
+
+**Linux (x86_64):**
+- Debian/Ubuntu/Mint: `sudo apt install ./neobinz_<Version>_amd64.deb` (installiert nach `/opt/neobinz`, zieht par2 und 7-Zip als Empfehlung mit)
+- andere Distributionen: `tar xzf neobinz-<Version>-linux-x64.tar.gz && ./neobinz-<Version>-linux-x64/install.sh` (ohne root nach `~/.local`; par2/7-Zip über die Paketverwaltung installieren)
+
+**Pakete selbst bauen:** Windows: `powershell -ExecutionPolicy Bypass -File build\build-windows.ps1` → `dist\NeoBinz-Setup-<Version>.exe`. Linux (auch in WSL): `sh build/linux/build-linux.sh --download` → `.deb` und `.tar.gz` in `dist/` (lädt die Node-Laufzeit von nodejs.org und prüft die Prüfsumme).
+
+## Voraussetzungen
+
+| | Windows | Linux (Debian/Ubuntu) |
+|---|---|---|
+| Node.js ≥ 22.18 | <https://nodejs.org> (LTS) | `sudo apt install nodejs` bzw. NodeSource |
+| par2 (Reparatur) | liegt bei: `tools/par2/par2.exe` (par2cmdline-turbo) | `sudo apt install par2` (besser: par2cmdline-turbo) |
+| 7-Zip (Entpacken) | <https://7-zip.org> installieren | `sudo apt install 7zip` (oder `p7zip-full`) |
+| unrar (optional) | nicht nötig, 7-Zip kann RAR | `sudo apt install unrar` |
+
+NeoBinz hat **keine npm-Abhängigkeiten** – kein `npm install` nötig.
+
+## Starten
+
+**Windows:** Doppelklick auf `bin\neobinz-open.vbs` (ohne Konsolenfenster) oder `bin\neobinz.cmd`.
+**Linux:** `bin/neobinz.sh`
+
+Es öffnet sich ein App-Fenster (Edge/Chrome/Chromium im App-Modus, sonst der Standardbrowser).
+Die Oberfläche läuft unter <http://127.0.0.1:6790>.
+
+```
+neobinz [datei.nzb ...]       NZBs hinzufügen (an laufende Instanz)
+neobinz --no-window           ohne Fenster starten (z.B. Linux-Server, dann per Browser bedienen)
+neobinz --register            .nzb-Dateien mit NeoBinz verknüpfen
+neobinz --data <ordner>       anderer Datenordner
+neobinz --port <port>         anderer Port
+```
+
+Erster Start: **Einstellungen → Server → Server hinzufügen**, Zugangsdaten des Usenet-Providers eintragen,
+„Verbindung testen“, Speichern. Danach NZB ins Fenster ziehen – fertig.
+
+## .nzb-Dateien per Doppelklick öffnen
+
+Einstellungen → Integration → „.nzb-Dateien mit NeoBinz öffnen“ (oder `neobinz --register`).
+- Windows: Registrierung unter `HKCU\Software\Classes` (ohne Adminrechte). Hat Windows schon ein anderes
+  Standardprogramm gespeichert: Rechtsklick auf eine .nzb → „Öffnen mit“ → NeoBinz → „Immer“.
+- Linux: `~/.local/share/applications/neobinz.desktop` + `xdg-mime`.
+
+## NZB-Monkey (nzblnk:-Links)
+
+[nzb-monkey-go](https://github.com/Tensai75/nzb-monkey-go) löst `nzblnk:`-Links auf (sucht die NZB bei
+NZBIndex, NZBKing, Binsearch …) und schickt sie an NeoBinz. NeoBinz spricht dafür die SABnzbd-API.
+
+**Windows-Installer:** nzb-monkey-go (MIT-Lizenz) ist enthalten und fertig eingerichtet. Der Installer verknüpft
+`nzblnk:`-Links mit NeoBinz; ein Klick startet NeoBinz bei Bedarf im Hintergrund und übergibt den Link an den
+mitgelieferten NZB-Monkey, der die NZB samt Passwort direkt in die Warteschlange schickt. Port und API-Key hält NeoBinz
+selbst aktuell. Ein vorher installierter NZB-Monkey bleibt unangetastet; seine `nzblnk:`-Verknüpfung wird beim
+Deinstallieren von NeoBinz wiederhergestellt.
+
+**Linux / ohne Installer:**
+
+1. nzb-monkey-go herunterladen und einmal starten (legt `config.txt` an), dann `nzb-monkey-go --register`.
+2. In NeoBinz: Einstellungen → Integration → **„NZB-Monkey automatisch einrichten“**.
+   Das setzt in der NZB-Monkey-Konfiguration `target = "SABNZBD"` und Host/Port/API-Key (Backup als `.bak`).
+3. Ab jetzt: Klick auf einen `nzblnk:`-Link → NZB-Monkey sucht die NZB → sie erscheint sofort in NeoBinz,
+   inkl. Passwort.
+
+Manuell: in der NZB-Monkey-Konfiguration unter `[SABNZBD]` `host = "127.0.0.1"`, `port = 6790`,
+`nzbkey = "<API-Key aus NeoBinz-Einstellungen>"`, `compression = "none"`.
+
+## Suche über Indexer (Treasure-Maps, Newznab)
+
+Im Tab **Suche** lässt sich direkt in NeoBinz nach Releases suchen; **Laden** holt die NZB und legt den Download an (⏸ = pausiert hinzufügen).
+
+1. **Einstellungen → Indexer → „+ Treasure-Maps hinzufügen“**
+2. Den API-Schlüssel aus dem Treasure-Maps-Profil eintragen, **Verbindung testen** (zeigt auch die Tageslimits), **Speichern**.
+
+Weitere Indexer mit Newznab-Schnittstelle (wie in Radarr/Sonarr) gehen über „Anderer Indexer (Newznab)“. Bei mehreren Indexern wird in allen gleichzeitig gesucht. Der API-Schlüssel wird nur an den eingetragenen Indexer geschickt – nicht an Weiterleitungsziele und nicht an die Oberfläche.
+
+## Speicherplatz
+
+Vor dem Start prüft NeoBinz, ob der Download samt Entpacken auf die Platte passt (Download- und Zielordner werden getrennt betrachtet, wenn sie auf verschiedenen Laufwerken liegen). Passt er nicht, wartet der Job mit einem Hinweis und startet von selbst, sobald genug frei ist – oder sofort mit **Trotzdem laden**. Unter „Mindestens freier Speicher“ (Standard 1 GB) pausiert NeoBinz alle Downloads.
+
+## Daten & Ordner
+
+- Einstellungen/Warteschlange: Windows `%APPDATA%\NeoBinz`, Linux `~/.config/neobinz`
+  (atomar gespeichert, mit `.bak`-Sicherung).
+- Downloads: standardmäßig `~/Downloads/NeoBinz/unfertig` und `…/fertig` (änderbar).
+- Überwachter Ordner (optional): dort abgelegte NZBs werden automatisch hinzugefügt.
+
+## Abgebrochene Downloads fortsetzen
+
+- Der Fortschritt wird pro Artikel gespeichert (alle 3 s und beim Beenden). Nach einem Neustart,
+  Absturz oder Stromausfall lädt NeoBinz nur die noch fehlenden Artikel.
+- Wird eine NZB erneut hinzugefügt und im Download-Ordner liegt schon ein Ordner gleichen Namens
+  (z. B. von einem gelöschten oder fehlgeschlagenen Versuch), prüft NeoBinz die vorhandenen Dateien
+  gegen die MD5-Prüfsummen aus den par2-Dateien. Exakt passende Dateien werden übernommen, nur
+  beschädigte oder fehlende werden neu geladen. Ohne par2-Daten wird nichts ungeprüft übernommen.
+
+## Sicherheit
+
+- Oberfläche/API nur auf `127.0.0.1`; Schutz gegen CSRF (Header `X-NeoBinz`) und DNS-Rebinding (Host-Prüfung).
+- SABnzbd-API nur mit API-Key.
+- Dateinamen aus NZB/yEnc/par2/Archiven werden bereinigt (kein `..`, keine Pfade); nach dem Entpacken
+  werden Einträge außerhalb des Zielordners und Symlinks entfernt.
+- Externe Programme werden ohne Shell gestartet.
+
+## Entwicklung
+
+```
+node --test "tests/*.test.ts"     # 95 Tests inkl. End-to-End mit Mock-Usenet-Server
+node tests/ui-mock-server.ts      # Oberfläche mit Beispieldaten auf Port 6799
+```
+
+Architektur und Modulverträge: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Befunde zum alten Alt.Binz: [docs/ALTBINZ-BEFUNDE.md](docs/ALTBINZ-BEFUNDE.md).

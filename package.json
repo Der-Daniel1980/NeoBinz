@@ -1,0 +1,12 @@
+{
+  "name": "neobinz",
+  "version": "0.2.0",
+  "description": "Moderner, plattformübergreifender Usenet-NZB-Downloader (Windows & Linux)",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test \"tests/*.test.ts\""
+  }
+}

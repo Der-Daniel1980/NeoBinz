@@ -1,0 +1,213 @@
+#!/bin/sh
+# Baut die Linux-Pakete (x86_64):
+#   dist/neobinz_<Version>_amd64.deb            – Debian/Ubuntu/Mint (apt install ./neobinz_…deb)
+#   dist/neobinz-<Version>-linux-x64.tar.gz     – alle anderen Distributionen (./install.sh, ohne root)
+# Beide enthalten eine eigene Node.js-Laufzeit, damit keine passende Node-Version installiert sein muss.
+#
+# Benötigt: sh, tar, xz, dpkg-deb (für .deb), sha256sum.
+# Node-Laufzeit: build/cache/node-v<NODE>-linux-x64.tar.xz – fehlt sie, wird sie nur mit --download
+# von nodejs.org geladen und gegen SHASUMS256.txt geprüft.
+set -eu
+
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+ROOT="$(CDPATH= cd -- "$HERE/../.." && pwd)"
+VERSION="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/package.json" | head -n1)"
+NODE_VERSION="${NODE_VERSION:-24.22.3}"
+NODE_TAR="node-v$NODE_VERSION-linux-x64.tar.xz"
+CACHE="$ROOT/build/cache"
+OUT="$ROOT/dist"
+# Arbeitsordner im Linux-Dateisystem (auf /mnt/c bzw. Windows-Laufwerken stimmen die Dateirechte nicht)
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/neobinz-build.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+mkdir -p "$CACHE" "$OUT"
+if [ ! -f "$CACHE/$NODE_TAR" ]; then
+  if [ "${1:-}" != "--download" ]; then
+    echo "Node-Laufzeit fehlt: $CACHE/$NODE_TAR" >&2
+    echo "Entweder die Datei von https://nodejs.org/dist/v$NODE_VERSION/ dort ablegen" >&2
+    echo "oder dieses Skript mit --download starten." >&2
+    exit 2
+  fi
+  echo "Lade $NODE_TAR von nodejs.org …"
+  curl -fL --proto '=https' -o "$CACHE/$NODE_TAR.tmp" "https://nodejs.org/dist/v$NODE_VERSION/$NODE_TAR"
+  curl -fL --proto '=https' -o "$CACHE/SHASUMS256-$NODE_VERSION.txt" "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt"
+  expected="$(grep " $NODE_TAR\$" "$CACHE/SHASUMS256-$NODE_VERSION.txt" | cut -d' ' -f1)"
+  actual="$(sha256sum "$CACHE/$NODE_TAR.tmp" | cut -d' ' -f1)"
+  if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+    rm -f "$CACHE/$NODE_TAR.tmp"
+    echo "Prüfsumme der Node-Laufzeit stimmt nicht – Abbruch." >&2
+    exit 1
+  fi
+  mv "$CACHE/$NODE_TAR.tmp" "$CACHE/$NODE_TAR"
+fi
+
+echo "NeoBinz $VERSION – Linux-Pakete werden gebaut (Node $NODE_VERSION)"
+APPROOT="$WORK/neobinz"            # Inhalt von /opt/neobinz bzw. ~/.local/opt/neobinz
+mkdir -p "$APPROOT/app" "$APPROOT/runtime"
+umask 022
+
+# Programmdateien (par2/7-Zip kommen unter Linux aus den Paketquellen, die Windows-.exe bleiben draußen)
+for d in src ui bin docs; do cp -R "$ROOT/$d" "$APPROOT/app/$d"; done
+cp "$ROOT/package.json" "$ROOT/README.md" "$APPROOT/app/"
+cp "$ROOT/build/icon/icon-256.png" "$APPROOT/neobinz.png"
+# Rechte vereinheitlichen (Dateien von Windows-Laufwerken kommen sonst als 777 an)
+find "$APPROOT" -type d -exec chmod 755 {} +
+find "$APPROOT" -type f -exec chmod 644 {} +
+chmod 755 "$APPROOT/app/bin/neobinz.sh"
+
+# Node-Laufzeit (nur bin/node und Lizenz)
+tar -xJf "$CACHE/$NODE_TAR" -C "$WORK"
+mkdir -p "$APPROOT/runtime/bin"
+cp "$WORK/node-v$NODE_VERSION-linux-x64/bin/node" "$APPROOT/runtime/bin/node"
+cp "$WORK/node-v$NODE_VERSION-linux-x64/LICENSE" "$APPROOT/runtime/NODE-LICENSE"
+rm -rf "$WORK/node-v$NODE_VERSION-linux-x64"
+chmod 755 "$APPROOT/runtime/bin/node"
+
+# Starter: löst Symlinks auf (/usr/bin/neobinz → /opt/neobinz/neobinz)
+cat > "$APPROOT/neobinz" <<'EOF'
+#!/bin/sh
+# NeoBinz starten; NZB-Dateien als Argumente werden an eine laufende Instanz übergeben.
+SELF="$(readlink -f -- "$0")"
+DIR="$(dirname -- "$SELF")"
+exec "$DIR/runtime/bin/node" "$DIR/app/src/main.ts" "$@"
+EOF
+chmod 755 "$APPROOT/neobinz"
+
+MIME_XML='<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-nzb">
+    <comment>NZB file</comment>
+    <comment xml:lang="de">NZB-Datei</comment>
+    <glob pattern="*.nzb"/>
+  </mime-type>
+</mime-info>'
+
+desktop_file() { # $1 = Exec-Befehl
+  cat <<EOF
+[Desktop Entry]
+Type=Application
+Name=NeoBinz
+GenericName=Usenet-Downloader
+Comment=NZB-Dateien herunterladen
+Exec=$1 %F
+Icon=neobinz
+Terminal=false
+MimeType=application/x-nzb;
+Categories=Network;FileTransfer;
+StartupNotify=false
+EOF
+}
+
+# ------------------------------------------------------------------ .deb
+if command -v dpkg-deb >/dev/null 2>&1; then
+  DEB="$WORK/deb"
+  mkdir -p "$DEB/DEBIAN" "$DEB/opt" "$DEB/usr/bin" "$DEB/usr/share/applications" "$DEB/usr/share/mime/packages" \
+           "$DEB/usr/share/icons/hicolor/scalable/apps"
+  cp -R "$APPROOT" "$DEB/opt/neobinz"
+  ln -s /opt/neobinz/neobinz "$DEB/usr/bin/neobinz"
+  desktop_file /usr/bin/neobinz > "$DEB/usr/share/applications/neobinz.desktop"
+  printf '%s\n' "$MIME_XML" > "$DEB/usr/share/mime/packages/neobinz.xml"
+  cp "$ROOT/ui/icon.svg" "$DEB/usr/share/icons/hicolor/scalable/apps/neobinz.svg"
+  for n in 16 24 32 48 64 128 256; do
+    mkdir -p "$DEB/usr/share/icons/hicolor/${n}x${n}/apps"
+    cp "$ROOT/build/icon/icon-$n.png" "$DEB/usr/share/icons/hicolor/${n}x${n}/apps/neobinz.png"
+  done
+  find "$DEB/usr" -type f -exec chmod 644 {} +
+  SIZE_KB="$(du -sk "$DEB" | cut -f1)"
+  cat > "$DEB/DEBIAN/control" <<EOF
+Package: neobinz
+Version: $VERSION
+Architecture: amd64
+Maintainer: NeoBinz <neobinz@localhost>
+Installed-Size: $SIZE_KB
+Depends: libc6 (>= 2.28), libstdc++6
+Recommends: par2 | par2cmdline-turbo, 7zip | p7zip-full
+Suggests: unrar, chromium | chromium-browser | google-chrome-stable | microsoft-edge-stable
+Section: net
+Priority: optional
+Description: Usenet-Downloader für NZB-Dateien
+ NeoBinz lädt NZB-Dateien von Usenet-Servern (SSL, mehrere Server, Backup),
+ prüft und repariert sie mit par2 und entpackt sie mit 7-Zip. Bedienung im
+ Browser-Fenster; NZB-Monkey kann über die SABnzbd-kompatible API senden.
+EOF
+  cat > "$DEB/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+command -v update-mime-database >/dev/null && update-mime-database /usr/share/mime || true
+command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+exit 0
+EOF
+  cp "$DEB/DEBIAN/postinst" "$DEB/DEBIAN/postrm"
+  chmod 755 "$DEB/DEBIAN/postinst" "$DEB/DEBIAN/postrm"
+  find "$DEB" -type d -exec chmod 755 {} +
+  dpkg-deb --root-owner-group -Zxz --build "$DEB" "$OUT/neobinz_${VERSION}_amd64.deb" >/dev/null
+  echo "Fertig: $OUT/neobinz_${VERSION}_amd64.deb"
+else
+  echo "dpkg-deb fehlt – .deb wird übersprungen" >&2
+fi
+
+# ------------------------------------------------------------------ tar.gz mit install.sh (ohne root)
+TGZ="$WORK/neobinz-$VERSION-linux-x64"
+mkdir -p "$TGZ"
+cp -R "$APPROOT" "$TGZ/neobinz"
+cp "$ROOT/ui/icon.svg" "$TGZ/neobinz/neobinz.svg"
+printf '%s\n' "$MIME_XML" > "$TGZ/neobinz/neobinz-mime.xml"
+cat > "$TGZ/install.sh" <<'EOF'
+#!/bin/sh
+# Installiert NeoBinz für den aktuellen Benutzer (ohne root) nach ~/.local
+set -eu
+SRC="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/neobinz"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+DEST="$HOME/.local/opt/neobinz"
+BIN="$HOME/.local/bin"
+# laufende Instanz beenden (Port aus der Konfiguration, sonst 6790)
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/neobinz/config.json"
+PORT="$(sed -n 's/.*"port": *\([0-9][0-9]*\).*/\1/p' "$CFG" 2>/dev/null | head -n1)"
+curl -s -m 3 -X POST -H 'X-NeoBinz: 1' "http://127.0.0.1:${PORT:-6790}/api/shutdown" >/dev/null 2>&1 && sleep 2 || true
+rm -rf "$DEST"
+mkdir -p "$DEST" "$BIN" "$DATA/applications" "$DATA/mime/packages" "$DATA/icons/hicolor/scalable/apps" "$DATA/icons/hicolor/256x256/apps"
+cp -R "$SRC/." "$DEST/"
+ln -sf "$DEST/neobinz" "$BIN/neobinz"
+cp "$SRC/neobinz-mime.xml" "$DATA/mime/packages/neobinz.xml"
+cp "$SRC/neobinz.svg" "$DATA/icons/hicolor/scalable/apps/neobinz.svg"
+cp "$SRC/neobinz.png" "$DATA/icons/hicolor/256x256/apps/neobinz.png"
+cat > "$DATA/applications/neobinz.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=NeoBinz
+GenericName=Usenet-Downloader
+Comment=NZB-Dateien herunterladen
+Exec="$DEST/neobinz" %F
+Icon=neobinz
+Terminal=false
+MimeType=application/x-nzb;
+Categories=Network;FileTransfer;
+StartupNotify=false
+DESK
+command -v update-mime-database >/dev/null && update-mime-database "$DATA/mime" || true
+command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true
+command -v xdg-mime >/dev/null && xdg-mime default neobinz.desktop application/x-nzb || true
+echo "NeoBinz wurde nach $DEST installiert."
+echo "Start: Anwendungsmenü → NeoBinz, oder im Terminal: neobinz"
+command -v par2 >/dev/null || echo "Hinweis: par2 fehlt (Reparatur). Debian/Ubuntu: sudo apt install par2"
+command -v 7z >/dev/null || command -v 7zz >/dev/null || echo "Hinweis: 7-Zip fehlt (Entpacken). Debian/Ubuntu: sudo apt install 7zip"
+EOF
+cat > "$TGZ/uninstall.sh" <<'EOF'
+#!/bin/sh
+# Entfernt NeoBinz aus ~/.local (Einstellungen in ~/.config/neobinz bleiben erhalten)
+set -eu
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/neobinz/config.json"
+PORT="$(sed -n 's/.*"port": *\([0-9][0-9]*\).*/\1/p' "$CFG" 2>/dev/null | head -n1)"
+curl -s -m 3 -X POST -H 'X-NeoBinz: 1' "http://127.0.0.1:${PORT:-6790}/api/shutdown" >/dev/null 2>&1 && sleep 2 || true
+rm -rf "$HOME/.local/opt/neobinz"
+rm -f "$HOME/.local/bin/neobinz" "$DATA/applications/neobinz.desktop" "$DATA/mime/packages/neobinz.xml" \
+      "$DATA/icons/hicolor/scalable/apps/neobinz.svg" "$DATA/icons/hicolor/256x256/apps/neobinz.png"
+command -v update-mime-database >/dev/null && update-mime-database "$DATA/mime" || true
+command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true
+echo "NeoBinz wurde entfernt. Einstellungen: ${XDG_CONFIG_HOME:-$HOME/.config}/neobinz (bei Bedarf selbst löschen)."
+EOF
+chmod 755 "$TGZ/install.sh" "$TGZ/uninstall.sh"
+tar -C "$WORK" -czf "$OUT/neobinz-$VERSION-linux-x64.tar.gz" "neobinz-$VERSION-linux-x64"
+echo "Fertig: $OUT/neobinz-$VERSION-linux-x64.tar.gz"

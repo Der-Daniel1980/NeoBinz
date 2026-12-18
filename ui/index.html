@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NeoBinz</title>
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#2f6df0">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="banner" class="banner" role="status" hidden></div>
+
+  <header class="appbar">
+    <div class="brand">
+      <img src="icon.svg" alt="" width="28" height="28">
+      <span class="brand-name">NeoBinz</span>
+      <span class="brand-version" id="appVersion"></span>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Hauptbereiche">
+      <button class="tab" role="tab" data-tab="downloads" aria-selected="true" data-i18n="tab.downloads"></button>
+      <button class="tab" role="tab" data-tab="search" aria-selected="false" data-i18n="tab.search"></button>
+      <button class="tab" role="tab" data-tab="settings" aria-selected="false" data-i18n="tab.settings"></button>
+      <button class="tab" role="tab" data-tab="log" aria-selected="false" data-i18n="tab.log"></button>
+    </nav>
+    <button id="quitBtn" class="btn btn-ghost btn-small quit-btn" type="button" data-i18n="app.quit" data-i18n-aria="app.quitAria"></button>
+  </header>
+
+  <section class="topbar" id="topbar" aria-label="Status">
+    <div class="stat"><span class="stat-label" data-i18n="top.speed"></span><span class="stat-value" id="statSpeed">–</span></div>
+    <div class="stat"><span class="stat-label" data-i18n="top.remaining"></span><span class="stat-value" id="statLeft">–</span></div>
+    <div class="stat"><span class="stat-label" data-i18n="top.eta"></span><span class="stat-value" id="statEta">–</span></div>
+    <div class="stat"><span class="stat-label" data-i18n="top.disk"></span><span class="stat-value" id="statDisk">–</span></div>
+    <div class="topbar-controls">
+      <label class="limit">
+        <span class="stat-label" data-i18n="top.limit"></span>
+        <select id="limitSelect"></select>
+      </label>
+      <button id="pauseBtn" class="btn btn-primary btn-big" type="button"></button>
+    </div>
+  </section>
+
+  <main>
+    <section id="panel-downloads" class="panel" role="tabpanel">
+      <div id="serverNotices" class="notices" role="status"></div>
+      <div id="welcome" class="card welcome" hidden>
+        <h2 data-i18n="welcome.title"></h2>
+        <ol class="steps">
+          <li><span class="step-no">1</span><div><strong data-i18n="welcome.s1"></strong><p data-i18n="welcome.s1d"></p></div></li>
+          <li><span class="step-no">2</span><div><strong data-i18n="welcome.s2"></strong><p data-i18n="welcome.s2d"></p></div></li>
+          <li><span class="step-no">3</span><div><strong data-i18n="welcome.s3"></strong><p data-i18n="welcome.s3d"></p></div></li>
+        </ol>
+        <button id="welcomeBtn" class="btn btn-primary btn-big" type="button" data-i18n="welcome.btn"></button>
+      </div>
+
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" data-i18n-aria="drop.title">
+        <div class="dz-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        </div>
+        <div class="dz-text">
+          <strong data-i18n="drop.title"></strong>
+          <span data-i18n="drop.sub"></span>
+        </div>
+        <div class="dz-actions">
+          <button id="openBtn" class="btn" type="button" data-i18n="drop.open"></button>
+          <button id="linkBtn" class="btn" type="button" data-i18n="drop.link"></button>
+        </div>
+        <input id="fileInput" type="file" accept=".nzb,.gz,application/x-nzb,text/xml" multiple hidden>
+      </div>
+
+      <div class="section-head">
+        <h2 data-i18n="queue.title"></h2>
+        <span class="muted" id="queueCount"></span>
+      </div>
+      <div id="queueEmpty" class="empty" data-i18n="queue.empty"></div>
+      <div id="queueList" class="list"></div>
+
+      <div class="section-head">
+        <h2 data-i18n="history.title"></h2>
+        <span class="muted" id="historyCount"></span>
+        <button id="clearHistoryBtn" class="btn btn-small btn-ghost push-right" type="button" data-i18n="history.clear"></button>
+      </div>
+      <div id="historyEmpty" class="empty" data-i18n="history.empty"></div>
+      <div id="historyList" class="list"></div>
+    </section>
+
+    <section id="panel-search" class="panel" role="tabpanel" hidden>
+      <form id="searchForm" class="card searchbar" role="search">
+        <input id="searchQ" type="search" autocomplete="off" data-i18n-ph="search.ph" data-i18n-aria="search.ph">
+        <select id="searchCat" data-i18n-aria="search.cat"></select>
+        <select id="searchSort" data-i18n-aria="search.sort">
+          <option value="posted_desc" data-i18n="search.sNew"></option>
+          <option value="size_desc" data-i18n="search.sBig"></option>
+          <option value="size_asc" data-i18n="search.sSmall"></option>
+          <option value="stats_desc" data-i18n="search.sGrabs"></option>
+          <option value="name_asc" data-i18n="search.sName"></option>
+        </select>
+        <select id="searchIx" data-i18n-aria="search.ix" hidden></select>
+        <button id="searchBtn" class="btn btn-primary" type="submit" data-i18n="search.go"></button>
+      </form>
+      <div id="searchInfo" class="muted search-info" role="status"></div>
+      <div id="searchResults" class="list"></div>
+      <div class="search-more"><button id="searchMore" class="btn" type="button" hidden data-i18n="search.more"></button></div>
+    </section>
+
+    <section id="panel-settings" class="panel" role="tabpanel" hidden>
+      <div id="settingsBody"></div>
+      <div class="savebar" id="savebar">
+        <span class="muted" id="saveHint"></span>
+        <button id="saveBtn" class="btn btn-primary" type="button" data-i18n="settings.save"></button>
+      </div>
+    </section>
+
+    <section id="panel-log" class="panel" role="tabpanel" hidden>
+      <div class="logbar">
+        <select id="logLevel">
+          <option value="all" data-i18n="log.all"></option>
+          <option value="warn" data-i18n="log.warnPlus"></option>
+          <option value="error" data-i18n="log.errorOnly"></option>
+        </select>
+        <input id="logFilter" type="search" data-i18n-ph="log.filter" autocomplete="off">
+        <button id="logCopy" class="btn btn-small" type="button" data-i18n="log.copy"></button>
+      </div>
+      <div id="logView" class="logview" tabindex="0"></div>
+    </section>
+  </main>
+
+  <div id="dropOverlay" class="drop-overlay" hidden>
+    <div class="drop-overlay-box" data-i18n="drop.overlay"></div>
+  </div>
+
+  <dialog id="dlg">
+    <form method="dialog" id="dlgForm">
+      <h3 id="dlgTitle"></h3>
+      <div id="dlgBody" class="dlg-body"></div>
+      <div class="dlg-actions">
+        <button class="btn" id="dlgCancel" type="button"></button>
+        <button class="btn btn-primary" id="dlgOk" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

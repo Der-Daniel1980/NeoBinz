@@ -1,0 +1,187 @@
+// End-to-End: Engine lädt von Mock-Usenet-Servern, baut Dateien zusammen,
+// nutzt Backup-Server, deobfuskiert per par2 und repariert mit nachgeladenen Recovery-Daten.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
+import { request as httpRequest } from 'node:http';
+
+const home = mkdtempSync(join(tmpdir(), 'neobinz-e2e-'));
+process.env.NEOBINZ_HOME = join(home, 'data');
+
+const { Engine } = await import('../src/engine.ts');
+const { defaultConfig, normalizeServer } = await import('../src/config.ts');
+const { startHttpServer } = await import('../src/server.ts');
+const { startMockNntp } = await import('./helpers/mock-nntp.ts');
+const { makeTestRelease } = await import('./helpers/make-nzb.ts');
+
+const PAR2 = process.env.NEOBINZ_TEST_PAR2 ?? 'C:\\Claude\\altbinz\\par2\\par2.exe';
+const hasPar2 = existsSync(PAR2) || spawnSync(PAR2, ['-V']).status === 0;
+
+function freePort(): Promise<number> {
+  return new Promise((res) => {
+    const s = createServer().listen(0, '127.0.0.1', () => {
+      const p = (s.address() as any).port;
+      s.close(() => res(p));
+    });
+  });
+}
+
+/** Erstellt eine Testveröffentlichung: Datendatei + par2-Satz (10 % Redundanz). */
+function makeRelease(size: number): Array<{ name: string; data: Buffer }> {
+  const src = mkdtempSync(join(home, 'src-'));
+  const data = randomBytes(size);
+  writeFileSync(join(src, 'film.mkv'), data);
+  const files = [{ name: 'film.mkv', data }];
+  if (hasPar2) {
+    const r = spawnSync(PAR2, ['c', '-q', '-q', '-r30', '-n2', '-s65536', 'film.par2', 'film.mkv'], { cwd: src });
+    assert.equal(r.status, 0, 'par2 create');
+    for (const n of readdirSync(src).filter((x) => x.endsWith('.par2'))) {
+      files.push({ name: n, data: readFileSync(join(src, n)) });
+    }
+  }
+  return files;
+}
+
+async function waitFor(fn: () => boolean, ms = 30_000): Promise<void> {
+  const t0 = Date.now();
+  while (!fn()) {
+    if (Date.now() - t0 > ms) throw new Error('Zeitüberschreitung');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+function makeEngine(servers: Array<{ port: number; priority: number }>, sub: string) {
+  process.env.NEOBINZ_HOME = join(home, sub, 'data');
+  const cfg = defaultConfig();
+  cfg.downloadDir = join(home, sub, 'inc');
+  cfg.completeDir = join(home, sub, 'done');
+  cfg.minFreeSpaceMB = 0;
+  cfg.tools.par2 = hasPar2 ? PAR2 : '';
+  cfg.servers = servers.map((s, i) => normalizeServer({
+    name: `S${i}`, host: '127.0.0.1', port: s.port, ssl: false, connections: 4, priority: s.priority, username: 'u', password: 'p',
+  }));
+  return new Engine(cfg);
+}
+
+const mocks: Array<{ close(): Promise<void> }> = [];
+after(async () => { for (const m of mocks) await m.close(); });
+
+test('obfuskierte Veröffentlichung: Download, Zusammenbau, Deobfuskierung', { skip: !hasPar2 && 'par2 fehlt' }, async () => {
+  const files = makeRelease(1_500_000);
+  const rel = makeTestRelease(files, { segmentSize: 100_000, obfuscate: true });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(srv);
+  const engine = makeEngine([{ port: srv.port, priority: 0 }], 'a');
+  await engine.start();
+  try {
+    await engine.addNzb(rel.nzbXml, 'Mein Film.nzb');
+    await waitFor(() => engine.history.length === 1);
+    const h = engine.history[0];
+    assert.equal(h.status, 'done', h.message + '\n' + h.log.join('\n'));
+    const out = join(h.path, 'film.mkv');
+    assert.ok(existsSync(out), `film.mkv fehlt in ${h.path}: ${readdirSync(h.path)}`);
+    assert.ok(readFileSync(out).equals(files[0].data), 'Inhalt identisch');
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('Backup-Server liefert fehlende Artikel; Recovery-par2 wird übersprungen', async () => {
+  const files = makeRelease(1_200_000);
+  const rel = makeTestRelease(files, { segmentSize: 100_000 });
+  const primaryArticles = new Map(rel.articles);
+  // drei Artikel der Datendatei fehlen auf dem Hauptserver
+  const ids = [...rel.articles.keys()];
+  for (const k of ids.slice(2, 5)) primaryArticles.delete(k);
+  const primary = await startMockNntp({ articles: primaryArticles, username: 'u', password: 'p' });
+  const backup = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(primary, backup);
+  const engine = makeEngine([{ port: primary.port, priority: 0 }, { port: backup.port, priority: 1 }], 'b');
+  await engine.start();
+  try {
+    await engine.addNzb(rel.nzbXml, 'Backup Test.nzb');
+    await waitFor(() => engine.history.length === 1);
+    const h = engine.history[0];
+    assert.equal(h.status, 'done', h.message + '\n' + h.log.join('\n'));
+    assert.ok(readFileSync(join(h.path, 'film.mkv')).equals(files[0].data));
+    assert.equal(backup.stats.bodyRequests, 3, 'Backup nur für die fehlenden Artikel');
+    if (hasPar2) {
+      const recoveryIds = new Set<string>();
+      // Recovery-Dateien (vol) dürfen nicht geladen worden sein
+      const total = primary.stats.bodyRequests + backup.stats.bodyRequests;
+      assert.ok(total < rel.articles.size + 3, `Recovery-par2 wurde übersprungen (${total} Anfragen)`);
+      void recoveryIds;
+    }
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('fehlende Artikel überall: Recovery nachladen und par2-Reparatur', { skip: !hasPar2 && 'par2 fehlt' }, async () => {
+  const files = makeRelease(1_000_000);
+  const rel = makeTestRelease(files, { segmentSize: 100_000 });
+  const ids = [...rel.articles.keys()];
+  const partial = new Map(rel.articles);
+  partial.delete(ids[3]); // ein Artikel der Datendatei fehlt endgültig
+  const srv = await startMockNntp({ articles: partial, username: 'u', password: 'p' });
+  mocks.push(srv);
+  const engine = makeEngine([{ port: srv.port, priority: 0 }], 'c');
+  await engine.start();
+  try {
+    await engine.addNzb(rel.nzbXml, 'Reparatur.nzb');
+    await waitFor(() => engine.history.length === 1, 60_000);
+    const h = engine.history[0];
+    assert.equal(h.status, 'done', h.message + '\n' + h.log.join('\n'));
+    assert.ok(readFileSync(join(h.path, 'film.mkv')).equals(files[0].data), 'repariert identisch');
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('HTTP: CSRF-Schutz, Host-Prüfung und SABnzbd-API (NZB-Monkey)', async () => {
+  const files = [{ name: 'klein.bin', data: randomBytes(50_000) }];
+  const rel = makeTestRelease(files, { segmentSize: 100_000 });
+  const engine = makeEngine([], 'd');
+  engine.cfg.ui.port = await freePort();
+  await engine.start();
+  let cfg = engine.cfg;
+  const server = await startHttpServer({ engine, getConfig: () => cfg, setConfig: async (c) => { cfg = c; }, launcher: { command: 'x', args: [] } });
+  const base = `http://127.0.0.1:${cfg.ui.port}`;
+  try {
+    assert.equal((await fetch(`${base}/api/state`)).status, 403, 'ohne Header');
+    assert.equal((await fetch(`${base}/api/state`, { headers: { 'X-NeoBinz': '1' } })).status, 200);
+    const evilStatus = await new Promise<number>((res, rej) => {
+      const rq = httpRequest({ host: '127.0.0.1', port: cfg.ui.port, path: '/api/state', headers: { 'X-NeoBinz': '1', Host: 'evil.example.com' } }, (r) => { r.resume(); res(r.statusCode ?? 0); });
+      rq.on('error', rej);
+      rq.end();
+    });
+    assert.equal(evilStatus, 403, 'DNS-Rebinding');
+    assert.equal((await fetch(`${base}/index.html`)).status, 200, 'UI ausgeliefert');
+    assert.equal((await fetch(`${base}/../package.json`)).status !== 200, true);
+
+    const v = await (await fetch(`${base}/api?mode=version&output=json`)).json();
+    assert.ok(v.version);
+    const bad = await fetch(`${base}/api?mode=addfile&apikey=falsch`, { method: 'POST' });
+    assert.equal(bad.status, 403);
+
+    // So sendet NZB-Monkey (target_sabnzbd): multipart, Feld "name"
+    const fd = new FormData();
+    fd.append('name', new Blob([rel.nzbXml], { type: 'application/x-nzb' }), 'Monkey Test.nzb');
+    const r = await fetch(`${base}/api?mode=addfile&output=json&apikey=${cfg.ui.apiKey}&nzbname=Monkey%20Test.nzb&password=geheim&priority=-100`, { method: 'POST', body: fd });
+    const j = await r.json();
+    assert.equal(j.status, true, JSON.stringify(j));
+    assert.equal(j.nzo_ids.length, 1);
+    const st = engine.state();
+    assert.equal(st.queue.length, 1);
+    assert.equal(st.queue[0].name, 'Monkey Test');
+    assert.equal(st.queue[0].password, 'geheim');
+  } finally {
+    server.close();
+    await engine.stop();
+  }
+});

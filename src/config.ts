@@ -1,0 +1,158 @@
+import { promises as fs } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import type { Config, ServerConfig, IndexerConfig } from './types.ts';
+import { id } from './util.ts';
+
+/** Datenordner: NEOBINZ_HOME, sonst %APPDATA%\NeoBinz bzw. ~/.config/neobinz */
+export function dataDir(): string {
+  if (process.env.NEOBINZ_HOME) return process.env.NEOBINZ_HOME;
+  if (process.platform === 'win32') {
+    return join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'NeoBinz');
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'neobinz');
+}
+
+export function defaultConfig(): Config {
+  const base = join(homedir(), 'Downloads', 'NeoBinz');
+  return {
+    servers: [],
+    indexers: [],
+    downloadDir: join(base, 'unfertig'),
+    completeDir: join(base, 'fertig'),
+    watchDir: '',
+    speedLimitBps: 0,
+    minFreeSpaceMB: 1024,
+    post: {
+      par2: true,
+      extract: true,
+      deleteArchives: true,
+      deletePar2: true,
+      stripRootFolder: false,
+      script: '',
+    },
+    tools: { par2: '', sevenZip: '', unrar: '' },
+    ui: {
+      language: 'de',
+      host: '127.0.0.1',
+      port: 6790,
+      apiKey: randomBytes(16).toString('hex'),
+      openWindow: true,
+    },
+  };
+}
+
+export function normalizeIndexer(s: Partial<IndexerConfig>): IndexerConfig {
+  const type = s.type === 'newznab' ? 'newznab' : 'treasuremaps';
+  let url = String(s.url ?? '').trim();
+  if (!url && type === 'treasuremaps') url = 'https://treasure-maps.com';
+  if (url && !/^https?:\/\//i.test(url)) url = `https://${url}`;
+  return {
+    id: typeof s.id === 'string' && s.id ? s.id : id(),
+    name: String(s.name ?? '').trim().slice(0, 100) || (type === 'treasuremaps' ? 'Treasure-Maps' : 'Indexer'),
+    type,
+    url,
+    apiKey: String(s.apiKey ?? '').trim(),
+    enabled: s.enabled !== false,
+  };
+}
+
+export function normalizeServer(s: Partial<ServerConfig>): ServerConfig {
+  const ssl = s.ssl !== false;
+  return {
+    id: typeof s.id === 'string' && s.id ? s.id : id(),
+    name: String(s.name ?? s.host ?? 'Server').slice(0, 100),
+    host: String(s.host ?? '').trim(),
+    port: clampInt(s.port, 1, 65535, ssl ? 563 : 119),
+    ssl,
+    rejectUnauthorized: s.rejectUnauthorized !== false,
+    username: String(s.username ?? ''),
+    password: String(s.password ?? ''),
+    connections: clampInt(s.connections, 1, 100, 10),
+    priority: clampInt(s.priority, 0, 99, 0),
+    enabled: s.enabled !== false,
+  };
+}
+
+function clampInt(v: unknown, min: number, max: number, def: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+/** Führt eine (teilweise) Konfiguration mit den Standardwerten zusammen und prüft Werte. */
+export function normalizeConfig(input: any, base: Config = defaultConfig()): Config {
+  const c = input && typeof input === 'object' ? input : {};
+  const str = (v: unknown, d: string) => (typeof v === 'string' ? v : d);
+  const bool = (v: unknown, d: boolean) => (typeof v === 'boolean' ? v : d);
+  return {
+    servers: Array.isArray(c.servers) ? c.servers.map(normalizeServer).filter((s: ServerConfig) => s.host) : base.servers,
+    indexers: Array.isArray(c.indexers) ? c.indexers.map(normalizeIndexer) : (base.indexers ?? []),
+    downloadDir: str(c.downloadDir, base.downloadDir) || base.downloadDir,
+    completeDir: str(c.completeDir, base.completeDir) || base.completeDir,
+    watchDir: str(c.watchDir, base.watchDir),
+    speedLimitBps: clampInt(c.speedLimitBps, 0, Number.MAX_SAFE_INTEGER, base.speedLimitBps),
+    minFreeSpaceMB: clampInt(c.minFreeSpaceMB, 0, 10_000_000, base.minFreeSpaceMB),
+    post: {
+      par2: bool(c.post?.par2, base.post.par2),
+      extract: bool(c.post?.extract, base.post.extract),
+      deleteArchives: bool(c.post?.deleteArchives, base.post.deleteArchives),
+      deletePar2: bool(c.post?.deletePar2, base.post.deletePar2),
+      stripRootFolder: bool(c.post?.stripRootFolder, base.post.stripRootFolder),
+      script: str(c.post?.script, base.post.script),
+    },
+    tools: {
+      par2: str(c.tools?.par2, base.tools.par2),
+      sevenZip: str(c.tools?.sevenZip, base.tools.sevenZip),
+      unrar: str(c.tools?.unrar, base.tools.unrar),
+    },
+    ui: {
+      language: c.ui?.language === 'en' ? 'en' : c.ui?.language === 'de' ? 'de' : base.ui.language,
+      host: str(c.ui?.host, base.ui.host) || '127.0.0.1',
+      port: clampInt(c.ui?.port, 1, 65535, base.ui.port),
+      apiKey: /^[A-Za-z0-9]{16,64}$/.test(c.ui?.apiKey ?? '') ? c.ui.apiKey : base.ui.apiKey,
+      openWindow: bool(c.ui?.openWindow, base.ui.openWindow),
+    },
+  };
+}
+
+export function configPath(): string {
+  return join(dataDir(), 'config.json');
+}
+
+export async function loadConfig(): Promise<Config> {
+  const p = configPath();
+  if (!existsSync(p)) {
+    const c = defaultConfig();
+    await saveConfig(c);
+    return c;
+  }
+  try {
+    return normalizeConfig(JSON.parse(await fs.readFile(p, 'utf8')));
+  } catch {
+    // Kaputte Datei nicht still überschreiben: sichern und mit Backup/Default weitermachen
+    try {
+      const bak = JSON.parse(await fs.readFile(p + '.bak', 'utf8'));
+      await fs.copyFile(p, p + '.kaputt').catch(() => {});
+      return normalizeConfig(bak);
+    } catch {
+      await fs.copyFile(p, p + '.kaputt').catch(() => {});
+      return defaultConfig();
+    }
+  }
+}
+
+/** Atomar schreiben (tmp + rename), vorherige Version als .bak behalten. */
+export async function writeJsonAtomic(p: string, data: unknown): Promise<void> {
+  await fs.mkdir(dirname(p), { recursive: true });
+  const tmp = `${p}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
+  if (existsSync(p)) await fs.copyFile(p, p + '.bak').catch(() => {});
+  await fs.rename(tmp, p);
+}
+
+export async function saveConfig(c: Config): Promise<void> {
+  await writeJsonAtomic(configPath(), c);
+}
