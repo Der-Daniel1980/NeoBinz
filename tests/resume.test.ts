@@ -111,6 +111,48 @@ test('vorhandene Dateien eines früheren Versuchs werden per MD5 geprüft und ü
     assert.ok(srv.stats.bodyRequests <= rel.articles.size - segsA + 1, `${srv.stats.bodyRequests} von ${rel.articles.size} Artikeln geladen`);
     assert.ok(!existsSync(join(old, 'teil.part1.bin')), 'übernommene Datei wurde verschoben');
     assert.ok(existsSync(join(old, 'teil.part2.bin')), 'beschädigte Datei bleibt unangetastet liegen');
+    assert.ok(!h.log.some((l: string) => /zweite Prüfung übersprungen/.test(l)), 'neu geladene Datei → par2 muss laufen');
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('alles schon vorhanden: nur Kennungen laden, par2 nicht ein zweites Mal', { skip: !hasPar2 && 'par2 fehlt' }, async () => {
+  const src = mkdtempSync(join(home, 'src-'));
+  const a = randomBytes(400_000), b = randomBytes(400_000);
+  writeFileSync(join(src, 'voll.part1.bin'), a);
+  writeFileSync(join(src, 'voll.part2.bin'), b);
+  const r = spawnSync(PAR2, ['c', '-q', '-q', '-r10', '-n1', '-s65536', 'voll.par2', 'voll.part1.bin', 'voll.part2.bin'], { cwd: src });
+  assert.equal(r.status, 0, 'par2 create');
+  const files = [
+    { name: 'voll.part1.bin', data: a },
+    { name: 'voll.part2.bin', data: b },
+    ...readdirSync(src).filter((n) => n.endsWith('.par2')).map((n) => ({ name: n, data: readFileSync(join(src, n)) })),
+  ];
+  const rel = makeTestRelease(files, { segmentSize: 50_000, obfuscate: true });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(srv);
+  const cfg = makeCfg(srv.port, 'adoptall');
+  const old = join(cfg.downloadDir, 'Komplett.altesid');
+  mkdirSync(old, { recursive: true });
+  writeFileSync(join(old, 'voll.part1.bin'), a);
+  writeFileSync(join(old, 'voll.part2.bin'), b);
+  writeFileSync(join(old, 'voll.par2'), readFileSync(join(src, 'voll.par2')));
+
+  const engine = new Engine(cfg);
+  await engine.start();
+  try {
+    await engine.addNzb(rel.nzbXml, 'Komplett.nzb');
+    await waitFor(() => engine.history.length === 1);
+    const h = engine.history[0];
+    assert.equal(h.status, 'done', h.message + '\n' + h.log.join('\n'));
+    assert.ok(readFileSync(join(h.path, 'voll.part1.bin')).equals(a));
+    assert.ok(readFileSync(join(h.path, 'voll.part2.bin')).equals(b));
+    assert.ok(h.log.some((l: string) => /zweite Prüfung übersprungen/.test(l)), h.log.join('\n'));
+    assert.ok(!h.log.some((l: string) => /\[par2\]/.test(l)), 'par2 lief nicht');
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(engine.history.length, 1, 'Job wurde nur einmal nachbearbeitet');
+    assert.ok(!existsSync(old), 'Ordner des früheren Versuchs (nur noch par2) wurde weggeräumt');
   } finally {
     await engine.stop();
   }

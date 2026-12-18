@@ -144,13 +144,28 @@ export async function loadConfig(): Promise<Config> {
   }
 }
 
-/** Atomar schreiben (tmp + rename), vorherige Version als .bak behalten. */
-export async function writeJsonAtomic(p: string, data: unknown): Promise<void> {
-  await fs.mkdir(dirname(p), { recursive: true });
-  const tmp = `${p}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
-  if (existsSync(p)) await fs.copyFile(p, p + '.bak').catch(() => {});
-  await fs.rename(tmp, p);
+const writeChains = new Map<string, Promise<void>>();
+let tmpSeq = 0;
+
+/**
+ * Atomar schreiben (tmp + rename), vorherige Version als .bak behalten.
+ * Schreibvorgänge auf dieselbe Datei laufen nacheinander (sonst konnten sich zwei gleichzeitige
+ * Speichervorgänge die temporäre Datei gegenseitig wegschnappen → ENOENT beim Umbenennen).
+ */
+export function writeJsonAtomic(p: string, data: unknown): Promise<void> {
+  const text = JSON.stringify(data, null, 2); // Stand zum Zeitpunkt des Aufrufs
+  const key = p.toLowerCase();
+  const prev = writeChains.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    await fs.mkdir(dirname(p), { recursive: true });
+    const tmp = `${p}.${process.pid}.${++tmpSeq}.tmp`;
+    await fs.writeFile(tmp, text, 'utf8');
+    if (existsSync(p)) await fs.copyFile(p, p + '.bak').catch(() => {});
+    await fs.rename(tmp, p);
+  });
+  writeChains.set(key, next);
+  next.then(() => {}, () => {}).finally(() => { if (writeChains.get(key) === next) writeChains.delete(key); });
+  return next;
 }
 
 export async function saveConfig(c: Config): Promise<void> {

@@ -101,6 +101,8 @@ export interface PostJob {
   dir: string;           // Ordner mit den heruntergeladenen Dateien
   targetDir: string;     // Zielordner für entpackte Dateien
   password: string | null;
+  /** Dateien, deren vollständige MD5 schon gegen den par2-Index geprüft wurde (übernommene Dateien) */
+  verifiedFiles?: string[];
 }
 
 export type PostStage = 'deobfuscate' | 'verify' | 'repair' | 'extract' | 'cleanup' | 'script';

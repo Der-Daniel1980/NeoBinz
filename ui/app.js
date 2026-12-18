@@ -982,6 +982,12 @@ function renderSettings(force) {
         const r = await act('POST', '/api/integration/nzbmonkey', { configPath: p });
         if (r) { S.integrationMsg.mk = r.message || t('done'); mkMsg.textContent = S.integrationMsg.mk; mkMsg.className = 'testres ok'; toast(S.integrationMsg.mk, 'ok'); }
       } }, t('mk.setup')), mkMsg),
+      h('h3', { style: 'margin-top:1.2rem' }, t('ai.title')),
+      h('p', { class: 'hint' }, t('ai.explain')),
+      S.mcp ? h('div', {},
+        field(t('ai.claudeCode'), h('div', { class: 'inline' }, h('input', { type: 'text', value: S.mcp.claudeCode, readonly: true, class: 'mono' }), copyBtn(S.mcp.claudeCode)), 'wide'),
+        field(t('ai.desktop'), h('div', { class: 'inline' }, h('textarea', { rows: 6, readonly: true, class: 'mono' }, S.mcp.desktopJson), copyBtn(S.mcp.desktopJson)), 'wide'),
+        h('p', { class: 'hint' }, t('ai.tools'))) : null,
       h('h3', { style: 'margin-top:1.2rem' }, t('mk.manual')),
       h('div', { class: 'grid' },
         field('Host', h('div', { class: 'inline' }, h('input', { type: 'text', value: host, readonly: true }), copyBtn(host))),
@@ -1044,6 +1050,8 @@ async function loadConfig() {
     setLang(c.ui?.language);
     applyLanguage(true);
   }
+  const mcp = await act('GET', '/api/integration/mcp');
+  if (mcp) { S.mcp = mcp; if (S.tab === 'settings') renderSettings(true); }
   const mk = await act('GET', '/api/integration/nzbmonkey');
   if (mk) { S.nzbmonkeyBundled = !!mk.bundled; S.nzbmonkeyDetected = mk.configPath || null; if (!S.nzbmonkeyPath && mk.configPath) S.nzbmonkeyPath = mk.configPath; if (S.tab === 'settings') renderSettings(true); }
 }

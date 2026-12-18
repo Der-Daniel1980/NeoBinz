@@ -3,16 +3,18 @@
 //   node src/main.ts datei.nzb ...   NZBs hinzufügen (an laufende Instanz oder neu starten)
 //   node src/main.ts --no-window     ohne Fenster (Server/Headless, z.B. Linux-Server)
 //   node src/main.ts --register      .nzb-Dateien mit NeoBinz verknüpfen
+//   node src/main.ts --mcp           MCP-Server (stdio) für KI-Assistenten wie Claude
 import { promises as fs, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, saveConfig, dataDir, configPath } from './config.ts';
+import { loadConfig, saveConfig, dataDir, configPath, defaultConfig } from './config.ts';
 import { importAltBinz } from './altbinz-import.ts';
 import { ensureBundledNzbMonkey } from './integration.ts';
 import { Engine, VERSION } from './engine.ts';
 import { startHttpServer } from './server.ts';
 import { registerNzbHandler } from './integration.ts';
+import { runMcpServer, spawnDetached } from './mcp.ts';
 import type { Config } from './types.ts';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -207,7 +209,7 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv.includes('--version') || argv.includes('-V')) { console.log(VERSION); return; }
   if (argv.includes('--help') || argv.includes('-h')) {
-    console.log(`NeoBinz ${VERSION}\n\nneobinz [datei.nzb ...] [--no-window] [--register]\n`);
+    console.log(`NeoBinz ${VERSION}\n\nneobinz [datei.nzb ...] [--no-window] [--register] [--mcp]\n`);
     return;
   }
   const noWindow = argv.includes('--no-window') || argv.includes('--headless');
@@ -218,6 +220,16 @@ async function main(): Promise<void> {
   const dataOpt = opt('--data');
   const portOpt = opt('--port');
   if (dataOpt) process.env.NEOBINZ_HOME = resolve(dataOpt);
+  if (argv.includes('--mcp')) {
+    // KI-Schnittstelle: spricht mit der laufenden Instanz, startet sie bei Bedarf ohne Fenster
+    // config.json nicht selbst anlegen – sonst entfiele beim ersten echten Start der Alt.Binz-Import
+    let c = existsSync(configPath()) ? await loadConfig() : defaultConfig();
+    if (portOpt && Number(portOpt) > 0 && Number(portOpt) < 65536) c = { ...c, ui: { ...c.ui, port: Number(portOpt) } };
+    const l = launcher();
+    const extra = [...(dataOpt ? ['--data', resolve(dataOpt)] : []), ...(portOpt ? ['--port', portOpt] : [])];
+    await runMcpServer({ base: baseUrl(c), version: VERSION, startApp: () => spawnDetached(l.command, [...l.args, '--no-window', ...extra]) });
+    return;
+  }
   const files = argv.filter((a) => !a.startsWith('--')).map((a) => resolve(a)).filter((a) => /\.nzb$/i.test(a) && existsSync(a));
 
   const firstRun = !existsSync(configPath());

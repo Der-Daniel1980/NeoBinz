@@ -353,3 +353,5 @@ dialog::backdrop { background: rgba(10, 14, 22, .5); }
 .search-more { display: flex; justify-content: center; margin: .8rem 0 1.5rem; }
 .indexer .grid { grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); }
 @media (max-width: 640px) { .sr { grid-template-columns: 1fr; } .sr-actions { grid-row: auto; grid-column: 1; } }
+.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .82rem; }
+textarea.mono { width: 100%; resize: vertical; }

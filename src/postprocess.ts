@@ -6,7 +6,7 @@ import { access, copyFile, lstat, mkdir, readdir, realpath, rename, rm, rmdir, s
 import os from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deobfuscate, isPar2File } from './par2.ts';
+import { deobfuscate, isPar2File, parsePar2File, type Par2FileEntry } from './par2.ts';
 import { volumeInfo } from './diskspace.ts';
 import type { FoundTools, PostConfig, PostJob, PostResult, PostStage, ToolPaths } from './types.ts';
 
@@ -481,6 +481,23 @@ async function pickMainPar2(dir: string, par2s: string[]): Promise<string | null
   return best;
 }
 
+/**
+ * true, wenn jede Datei aus dem par2-Index schon mit vollständiger MD5 bestätigt wurde und noch
+ * unverändert (gleiche Größe) im Ordner liegt – dann wäre ein par2-Lauf nur ein zweites Lesen aller Daten.
+ */
+export async function allVerifiedByMd5(dir: string, mainPar2: string, verified: string[] | undefined): Promise<boolean> {
+  if (!verified?.length) return false;
+  let entries: Par2FileEntry[];
+  try { entries = parsePar2File(mainPar2).files; } catch { return false; }
+  if (!entries.length) return false;
+  const ok = new Set(verified.map((n) => n.toLowerCase()));
+  for (const e of entries) {
+    if (!ok.has(e.name.toLowerCase())) return false;
+    try { if ((await stat(join(dir, e.name))).size !== e.size) return false; } catch { return false; }
+  }
+  return true;
+}
+
 export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: FoundTools,
   log: (m: string) => void, onStage: (s: PostStage) => void,
   onProgress: (pct: number | null, detail?: string) => void = () => {}): Promise<PostResult> {
@@ -528,26 +545,31 @@ export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: Found
         const caps = await detectPar2Caps(tools.par2);
         log(`par2: ${caps.version || 'Version unbekannt'} (Threads: ${caps.threads ? os.availableParallelism() : 'nein'}, Dateien parallel: ${caps.fileThreads ? 'ja' : 'nein'})`);
         const mainPath = join(dir, main);
-        onStage('verify');
-        repairBackupsBefore = new Set(await topFiles(dir));
-        const v = await runTool(tools.par2, buildPar2Args(caps, 'v', mainPath), { cwd: dir, label: 'par2', log, onOutput: par2ProgressParser(onProgress) });
-        if (v.error) {
-          log(`par2 nicht startbar: ${v.error}`);
-          return await finish(false, `par2 nicht startbar: ${v.error}`);
-        }
-        const vo = interpretPar2(v.code, v.output);
-        if (vo.state === 'ok') notes.push('par2 geprüft');
-        else if (vo.state === 'impossible') {
-          return await finish(false, 'Reparatur nicht möglich: zu viele Blöcke fehlen oder sind beschädigt');
+        if (await allVerifiedByMd5(dir, mainPath, job.verifiedFiles)) {
+          log('par2: alle Dateien wurden schon vollständig per MD5 gegen den par2-Index bestätigt – zweite Prüfung übersprungen');
+          notes.push('per MD5 geprüft');
         } else {
-          onStage('repair');
-          const r = await runTool(tools.par2, buildPar2Args(caps, 'r', mainPath), { cwd: dir, label: 'par2', log, onOutput: par2ProgressParser(onProgress) });
-          if (r.code !== 0) {
-            const ro = interpretPar2(r.code, r.output);
-            return await finish(false, ro.state === 'impossible' ? 'Reparatur nicht möglich: zu viele Blöcke fehlen oder sind beschädigt' : `par2-Reparatur fehlgeschlagen (Code ${r.code})`);
+          onStage('verify');
+          repairBackupsBefore = new Set(await topFiles(dir));
+          const v = await runTool(tools.par2, buildPar2Args(caps, 'v', mainPath), { cwd: dir, label: 'par2', log, onOutput: par2ProgressParser(onProgress) });
+          if (v.error) {
+            log(`par2 nicht startbar: ${v.error}`);
+            return await finish(false, `par2 nicht startbar: ${v.error}`);
           }
-          result.repaired = true;
-          notes.push('repariert');
+          const vo = interpretPar2(v.code, v.output);
+          if (vo.state === 'ok') notes.push('par2 geprüft');
+          else if (vo.state === 'impossible') {
+            return await finish(false, 'Reparatur nicht möglich: zu viele Blöcke fehlen oder sind beschädigt');
+          } else {
+            onStage('repair');
+            const r = await runTool(tools.par2, buildPar2Args(caps, 'r', mainPath), { cwd: dir, label: 'par2', log, onOutput: par2ProgressParser(onProgress) });
+            if (r.code !== 0) {
+              const ro = interpretPar2(r.code, r.output);
+              return await finish(false, ro.state === 'impossible' ? 'Reparatur nicht möglich: zu viele Blöcke fehlen oder sind beschädigt' : `par2-Reparatur fehlgeschlagen (Code ${r.code})`);
+            }
+            result.repaired = true;
+            notes.push('repariert');
+          }
         }
       }
     } else if (cfg.par2 && !main) {

@@ -101,7 +101,7 @@ function view(): StateView {
   const left = queue.reduce((a, j) => a + (j.totalBytes - j.doneBytes), 0);
   const speed = queue.reduce((a, j) => a + j.speedBps, 0);
   return {
-    version: '0.2.0-mock', paused, speedBps: speed, speedLimitBps: config.speedLimitBps, queueBytesLeft: left,
+    version: '0.3.0-mock', paused, speedBps: speed, speedLimitBps: config.speedLimitBps, queueBytesLeft: left,
     etaSec: speed > 0 ? Math.round(left / speed) : null, diskFreeBytes: 412 * 1024 * MB,
     queue, history,
     servers: config.servers.map((s) => ({ id: s.id, name: s.name, enabled: s.enabled, activeConnections: paused ? 0 : 8, errors: 0, lastError: null })),

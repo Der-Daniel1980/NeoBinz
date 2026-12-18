@@ -53,6 +53,7 @@ interface JobFile {
   opening: Promise<FileHandle> | null;
   writes: number;               // laufende Schreibvorgänge
   checking: boolean;            // evtl. schon vorhanden: erst nur Segment 0 laden und gegen par2 prüfen
+  md5ok: boolean;               // vollständige MD5 stimmt mit dem par2-Index überein (übernommene Datei)
 }
 
 interface Job {
@@ -79,6 +80,8 @@ interface Job {
   postPct: number | null;
   postDetail: string | null;
   adoptDirs: string[];          // Ordner mit evtl. schon vorhandenen Dateien (früherer/abgebrochener Versuch)
+  checkTotal?: number;          // Anzahl Dateien, die zu Beginn der Prüfung offen waren
+  postQueued?: boolean;         // steht in der Nachbearbeitung (nicht doppelt einreihen)
   par2Entries: Par2FileEntry[] | null; // Dateiliste mit MD5 aus der par2-Indexdatei
   existing: Array<{ path: string; size: number }> | null;
   spaceIgnore: boolean;         // Nutzer: trotz Platzwarnung laden
@@ -415,7 +418,11 @@ export class Engine extends EventEmitter {
     else { f.failedBytes += b; f.segFailed++; }
     if (crcError) f.crcErrors++;
     this.dirty = true;
-    if (f.checking && s === 0) this.tryAdopt(job, f).catch((e) => this.log('warn', `Prüfung vorhandener Datei: ${e?.message ?? e}`, job));
+    if (f.checking && s === 0) {
+      // Datei besteht nur aus diesem Artikel: ist damit ohnehin komplett – nichts mehr zu sparen
+      if (f.segDone + f.segFailed === f.status.length) this.endCheck(job, f);
+      else this.tryAdopt(job, f).catch((e) => { this.log('warn', `Prüfung vorhandener Datei: ${e?.message ?? e}`, job); this.endCheck(job, f); });
+    }
     if (f.segDone + f.segFailed === f.status.length) this.completeFile(job, f).catch((e) => this.log('error', `Datei abschließen: ${e?.message ?? e}`, job));
   }
 
@@ -533,7 +540,9 @@ export class Engine extends EventEmitter {
 
   // ---------------------------------------------------------------- Nachbearbeitung
   enqueuePost(job: Job): void {
-    if (this.postQueue.includes(job)) return;
+    // nur einmal: übernommene Dateien und par2-Index können fast gleichzeitig „fertig“ melden
+    if (job.postQueued || job.deleted || !this.jobs.includes(job)) return;
+    job.postQueued = true;
     job.status = 'postprocessing';
     job.message = 'Wartet auf Nachbearbeitung';
     this.postQueue.push(job);
@@ -565,7 +574,8 @@ export class Engine extends EventEmitter {
     try {
       await fs.mkdir(job.dir, { recursive: true });
       result = await runPostProcess(
-        { id: job.id, name: job.name, dir: job.dir, targetDir: target, password: job.password },
+        { id: job.id, name: job.name, dir: job.dir, targetDir: target, password: job.password,
+          verifiedFiles: job.files.filter((f) => f.md5ok && f.finalName).map((f) => f.finalName!) },
         this.cfg.post, this.tools,
         (m) => this.log('info', m, job),
         (s) => { job.status = stageMap[s] ?? 'postprocessing'; job.postPct = null; job.postDetail = null; },
@@ -577,6 +587,7 @@ export class Engine extends EventEmitter {
     // Reparatur fehlgeschlagen, aber übersprungene Reparaturdaten vorhanden → nachladen und erneut versuchen
     if (!result.ok && !job.postRetried && job.files.some((f) => f.skipped)) {
       job.postRetried = true;
+      job.postQueued = false; // nach dem Nachladen darf die Nachbearbeitung erneut laufen
       this.unholdRecovery(job, `${result.message} – lade Reparaturdaten nach`);
       return;
     }
@@ -598,6 +609,7 @@ export class Engine extends EventEmitter {
     if (this.history.length > 500) this.history.length = 500;
     this.jobs = this.jobs.filter((j) => j !== job);
     if (result.ok) {
+      await this.cleanupAdoptLeftovers(job);
       await removeIfEmpty(job.dir);
       await fs.rm(join(dataDir(), 'nzb', `${job.id}.nzb`), { force: true }).catch(() => {});
     }
@@ -663,7 +675,7 @@ export class Engine extends EventEmitter {
         cursor: 0, doneBytes: 0, failedBytes: 0, segDone: 0, segFailed: 0, crcErrors: 0,
         totalBytes: nf.segments.reduce((a, s) => a + s.bytes, 0),
         isPar2, isRecovery, held: false, skipped: false, finished: false, finalName: null,
-        handle: null, opening: null, writes: 0, checking: false,
+        handle: null, opening: null, writes: 0, checking: false, md5ok: false,
       };
     });
     // Reihenfolge: par2-Index zuerst (für Deobfuskierung), dann Daten, Recovery-par2 nur bei Bedarf
@@ -1003,7 +1015,8 @@ export class Engine extends EventEmitter {
       n++;
     }
     if (n) {
-      job.message = 'Prüfe vorhandene Dateien …';
+      job.checkTotal = n;
+      this.checkMessage(job);
       this.log('info', `Vorhandene Dateien gefunden (${job.adoptDirs.join(', ')}) – sie werden per par2-Prüfsumme geprüft statt neu geladen`, job);
     }
   }
@@ -1017,7 +1030,12 @@ export class Engine extends EventEmitter {
       try { this.addEntries(job, parsePar2File(join(job.dir, f.finalName)).files); } catch { /* keine gültige par2 */ }
     }
     if (!job.par2Entries) job.par2Entries = [];
-    for (const f of job.files) if (f.checking) await this.tryAdopt(job, f);
+    for (const f of job.files) {
+      if (!f.checking) continue;
+      // ein Fehler bei einer Datei darf den Abschluss des Jobs nicht blockieren
+      try { await this.tryAdopt(job, f); }
+      catch (e: any) { this.log('warn', `Prüfung vorhandener Datei: ${e?.message ?? e}`, job); this.endCheck(job, f); }
+    }
   }
 
   async existingFiles(job: Job): Promise<Array<{ path: string; size: number }>> {
@@ -1038,16 +1056,51 @@ export class Engine extends EventEmitter {
     return list;
   }
 
+  /** Statuszeile während der Prüfung: „Prüfe vorhandene Dateien … 12 von 181“ */
+  checkMessage(job: Job): void {
+    const open = job.files.filter((x) => x.checking).length;
+    const total = Math.max(job.checkTotal || 0, open);
+    job.message = total > 1 ? `Prüfe vorhandene Dateien … ${total - open} von ${total}` : 'Prüfe vorhandene Dateien …';
+  }
+
   endCheck(job: Job, f: JobFile): void {
     if (!f.checking) return;
     f.checking = false;
+    if (job.message?.startsWith('Prüfe vorhandene Dateien …')) this.checkMessage(job);
     if (!job.files.some((x) => x.checking)) {
-      if (job.message === 'Prüfe vorhandene Dateien …') job.message = null;
+      if (job.message?.startsWith('Prüfe vorhandene Dateien …')) job.message = null;
       this.cleanupAdoptDirs(job).catch(() => {});
     }
     this.dirty = true;
     this.wake();
     this.emit('change');
+  }
+
+  /**
+   * Nach erfolgreichem Abschluss: Ordner früherer Versuche, in denen nur noch par2-Dateien liegen
+   * (deren Daten ja übernommen wurden), wegräumen – sofern par2-Dateien ohnehin gelöscht werden sollen.
+   */
+  async cleanupAdoptLeftovers(job: Job): Promise<void> {
+    if (!this.cfg.post.deletePar2) return;
+    for (const d of job.adoptDirs) {
+      if (resolve(d).toLowerCase() === resolve(job.dir).toLowerCase()) continue;
+      let names: string[];
+      try { names = await fs.readdir(d); } catch { continue; }
+      const files: string[] = [];
+      let onlyPar2 = true;
+      for (const n of names) {
+        const p = join(d, n);
+        let st;
+        try { st = await fs.stat(p); } catch { continue; }
+        if (!st.isFile()) { onlyPar2 = false; break; }
+        if (n.endsWith('.neobinz-part') || /\.par2$/i.test(n) || (await isPar2File(p))) files.push(p);
+        else { onlyPar2 = false; break; }
+      }
+      if (!onlyPar2) continue;
+      for (const p of files) await fs.rm(p, { force: true }).catch(() => {});
+      await fs.rmdir(d).catch(() => {});
+      if (files.length) this.log('info', `Reste des früheren Versuchs entfernt (${files.length} par2-Dateien in ${d})`, job);
+    }
   }
 
   /** Leere Ordner früherer Versuche entfernen (nur wenn wirklich leer). */
@@ -1067,6 +1120,7 @@ export class Engine extends EventEmitter {
     this.adoptBusy.add(f);
     try {
       while (f.writes > 0) await sleep(5);
+      if (f.finished) { this.endCheck(job, f); return; }
       // Kennung der Datei aus dem ersten Artikel: MD5 der ersten 16 KiB
       const head = Buffer.alloc(16384);
       let n = 0;
@@ -1085,7 +1139,8 @@ export class Engine extends EventEmitter {
           } catch { continue; }
           if (!f.checking || job.deleted) return;
           await this.adoptFile(job, f, e, c.path);
-          list.splice(list.indexOf(c), 1);
+          const at = list.indexOf(c);
+          if (at >= 0) list.splice(at, 1);
           return;
         }
       }
@@ -1094,14 +1149,14 @@ export class Engine extends EventEmitter {
       this.adoptBusy.delete(f);
       if (this.adoptAgain.has(f)) {
         this.adoptAgain.delete(f);
-        this.tryAdopt(job, f).catch((e) => this.log('warn', `Prüfung vorhandener Datei: ${e?.message ?? e}`, job));
+        this.tryAdopt(job, f).catch((e) => { this.log('warn', `Prüfung vorhandener Datei: ${e?.message ?? e}`, job); this.endCheck(job, f); });
       }
     }
   }
 
   async adoptFile(job: Job, f: JobFile, e: Par2FileEntry, src: string): Promise<void> {
-    f.checking = false;
-    f.finished = true;
+    // „fertig“ erst nach dem Verschieben setzen – sonst kann die Nachbearbeitung starten, während die
+    // Datei (bei anderem Laufwerk: kopiert) noch unterwegs ist. f.checking hält den Download so lange an.
     await this.closeFile(f);
     await fs.rm(this.partPath(job, f), { force: true });
     let name: string;
@@ -1112,11 +1167,14 @@ export class Engine extends EventEmitter {
       name = await uniqueName(job.dir, sanitizeFilename(e.name, `datei${f.index}`));
       await moveFile(src, join(job.dir, name));
     }
+    if (job.deleted) return;
+    f.finished = true;
     f.status.fill(DONE);
     f.segDone = f.status.length; f.doneBytes = f.totalBytes;
     f.segFailed = 0; f.failedBytes = 0; f.crcErrors = 0;
     f.fileSize = e.size;
     f.finalName = name;
+    f.md5ok = true;
     job.retry = job.retry.filter((r) => r.f !== f);
     this.log('info', `${name}: schon vorhanden und per MD5 bestätigt – wird nicht neu geladen`, job);
     this.endCheck(job, f);
@@ -1136,7 +1194,7 @@ export class Engine extends EventEmitter {
       started: j.started, paused: j.paused, dir: j.dir, recoveryUnheld: j.recoveryUnheld, postRetried: j.postRetried, spaceIgnore: j.spaceIgnore,
       files: j.files.map((f) => ({
         index: f.index, yencName: f.yencName, fileSize: f.fileSize, held: f.held, skipped: f.skipped,
-        finished: f.finished, finalName: f.finalName, crcErrors: f.crcErrors,
+        finished: f.finished, finalName: f.finalName, crcErrors: f.crcErrors, md5ok: f.md5ok || undefined,
         status: Buffer.from(f.status.map((x) => (x === ACTIVE ? PENDING : x))).toString('base64'),
         tried: Buffer.from(f.tried.buffer, f.tried.byteOffset, f.tried.byteLength).toString('base64'),
       })),
@@ -1172,7 +1230,7 @@ export class Engine extends EventEmitter {
         for (const sf of sj.files) {
           const f = byIndex.get(sf.index);
           if (!f) continue;
-          Object.assign(f, { yencName: sf.yencName, fileSize: sf.fileSize, held: sf.held, skipped: sf.skipped, finished: sf.finished, finalName: sf.finalName, crcErrors: sf.crcErrors ?? 0 });
+          Object.assign(f, { yencName: sf.yencName, fileSize: sf.fileSize, held: sf.held, skipped: sf.skipped, finished: sf.finished, finalName: sf.finalName, crcErrors: sf.crcErrors ?? 0, md5ok: !!sf.md5ok });
           const st = Buffer.from(sf.status, 'base64');
           if (st.length === f.status.length) f.status.set(st);
           const tr = Buffer.from(sf.tried ?? '', 'base64');

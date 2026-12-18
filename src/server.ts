@@ -14,6 +14,7 @@ import { searchIndexers, fetchNzb, testIndexer, indexerCategories, IndexerError 
 import { testServer } from './nntp.ts';
 import { registerNzbHandler, findNzbMonkeyConfig, configureNzbMonkey, bundledNzbMonkey } from './integration.ts';
 import { importAltBinz } from './altbinz-import.ts';
+import { mcpLaunchInfo } from './mcp.ts';
 
 const UI_DIR = fileURLToPath(new URL('../ui/', import.meta.url));
 const MAX_BODY = 200 * 1024 * 1024;
@@ -258,6 +259,7 @@ export function startHttpServer(ctx: AppContext): Promise<Server> {
         }
         return sendJson(res, r.found ? 200 : 404, r.found ? { summary: r.summary } : { error: r.summary[0] });
       }
+      case 'GET /integration/mcp': return sendJson(res, 200, mcpLaunchInfo(join(UI_DIR, '..')));
       case 'GET /integration/nzbmonkey': {
         const b = bundledNzbMonkey(join(UI_DIR, '..', '..'));
         const bundled = !!b && existsSync(b.exe);

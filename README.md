@@ -95,6 +95,20 @@ Weitere Indexer mit Newznab-Schnittstelle (wie in Radarr/Sonarr) gehen über „
 
 Vor dem Start prüft NeoBinz, ob der Download samt Entpacken auf die Platte passt (Download- und Zielordner werden getrennt betrachtet, wenn sie auf verschiedenen Laufwerken liegen). Passt er nicht, wartet der Job mit einem Hinweis und startet von selbst, sobald genug frei ist – oder sofort mit **Trotzdem laden**. Unter „Mindestens freier Speicher“ (Standard 1 GB) pausiert NeoBinz alle Downloads.
 
+## KI-Zugriff (MCP)
+
+NeoBinz bringt eine MCP-Schnittstelle (Model Context Protocol) mit. Damit kann ein KI-Assistent wie
+Claude NeoBinz bedienen: „Such mal nach …“ sucht über die eingerichteten Indexer, „Lade Nummer 2“
+legt den Treffer in die Warteschlange, außerdem Status, Verlauf, Protokoll, Pausieren, Reihenfolge,
+Geschwindigkeitslimit. Der Assistent sieht keine Passwörter oder API-Schlüssel.
+
+Den fertigen Einrichtungsbefehl zeigt *Einstellungen → Integration → KI-Zugriff* (mit Kopieren-Knopf):
+
+- Claude Code: `claude mcp add --scope user neobinz -- <node> <Programmordner>/app/src/main.ts --mcp`
+- Claude Desktop und andere Clients: `{"mcpServers":{"neobinz":{"command":"<node>","args":["…/src/main.ts","--mcp"]}}}`
+
+Läuft NeoBinz gerade nicht, startet die Schnittstelle es im Hintergrund (ohne Fenster).
+
 ## Daten & Ordner
 
 - Einstellungen/Warteschlange: Windows `%APPDATA%\NeoBinz`, Linux `~/.config/neobinz`
@@ -110,6 +124,8 @@ Vor dem Start prüft NeoBinz, ob der Download samt Entpacken auf die Platte pass
   (z. B. von einem gelöschten oder fehlgeschlagenen Versuch), prüft NeoBinz die vorhandenen Dateien
   gegen die MD5-Prüfsummen aus den par2-Dateien. Exakt passende Dateien werden übernommen, nur
   beschädigte oder fehlende werden neu geladen. Ohne par2-Daten wird nichts ungeprüft übernommen.
+  Pro Datei wird dafür nur der erste Artikel geladen; der Fortschritt steht am Job („Prüfe vorhandene
+  Dateien … 12 von 181“). Sind alle Dateien so bestätigt, entfällt die zweite par2-Prüfung.
 
 ## Sicherheit
 
