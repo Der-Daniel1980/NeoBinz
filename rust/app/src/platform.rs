@@ -23,6 +23,64 @@ pub fn spawn_detached(cmd: impl AsRef<std::ffi::OsStr>, args: &[String]) -> std:
     c.spawn().map(|_| ())
 }
 
+/// Startoptionen für das App-Fenster. Die beiden `--disable-…`-Schalter verhindern, dass Edge/Chrome
+/// in das eigene Profil Zusatzkomponenten lädt (Wallet, Shopping, Filterlisten, Modelle – mehrere 100 MB).
+pub fn window_args(app_url: &str, profile: &Path) -> Vec<String> {
+    vec![
+        format!("--app={app_url}"),
+        format!("--user-data-dir={}", profile.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-component-update".into(),
+        "--disable-background-networking".into(),
+        "--disk-cache-size=33554432".into(),
+        "--window-size=1200,800".into(),
+    ]
+}
+
+/// Ist das Fensterprofil gerade von einem laufenden Browser belegt?
+fn profile_in_use(profile: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // Chromium hält „lockfile“ ohne Löschfreigabe offen, solange es läuft
+        match std::fs::remove_file(profile.join("lockfile")) {
+            Ok(()) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(profile.join("SingletonLock")).is_ok()
+    }
+}
+
+/// Räumt das Fensterprofil auf, solange kein Fenster offen ist: Nur „Default“ (Fenstergröße,
+/// Einstellungen) und die Dateien der obersten Ebene bleiben, alle anderen Ordner sind
+/// heruntergeladene Browser-Komponenten und Zwischenspeicher, die der Browser bei Bedarf neu anlegt.
+/// Gibt die Zahl der gelöschten Ordner zurück.
+pub fn tidy_window_profile(profile: &Path) -> usize {
+    if !profile.is_dir() || profile_in_use(profile) {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(profile) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let keep = e.file_name().to_string_lossy().eq_ignore_ascii_case("Default");
+        if !keep && e.file_type().is_ok_and(|t| t.is_dir()) && std::fs::remove_dir_all(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(profile.join("Default")) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if matches!(name.as_str(), "cache" | "code cache" | "gpucache" | "dawngraphitecache" | "dawnwebgpucache") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    n
+}
+
 /// Öffnet die Oberfläche als App-Fenster (Edge/Chrome/Chromium/Brave), sonst im Standardbrowser.
 pub fn open_window(url: &str, profile: &Path) {
     let mut candidates: Vec<PathBuf> = vec![];
@@ -49,16 +107,10 @@ pub fn open_window(url: &str, profile: &Path) {
     }
     let app_url = format!("{}/?app=1", url.trim_end_matches('/'));
     let res = match candidates.iter().find(|c| c.is_file()) {
-        Some(b) => spawn_detached(
-            b,
-            &[
-                format!("--app={app_url}"),
-                format!("--user-data-dir={}", profile.display()),
-                "--no-first-run".into(),
-                "--no-default-browser-check".into(),
-                "--window-size=1200,800".into(),
-            ],
-        ),
+        Some(b) => {
+            tidy_window_profile(profile);
+            spawn_detached(b, &window_args(&app_url, profile))
+        }
         None if cfg!(windows) => spawn_detached("cmd.exe", &["/c".into(), "start".into(), String::new(), url.to_string()]),
         None => spawn_detached(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, &[url.to_string()]),
     };
@@ -172,4 +224,54 @@ pub fn bring_window_to_front() -> bool {
     }
     #[cfg(not(windows))]
     false
+}
+
+#[cfg(test)]
+mod window_profile_tests {
+    use super::*;
+    use std::fs;
+
+    fn profile() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for sub in ["Default/Cache/x", "Default/Local Storage", "component_crx_cache/a", "ProvenanceData/2025/b", "Edge Wallet/1"] {
+            fs::create_dir_all(d.path().join(sub)).unwrap();
+        }
+        fs::write(d.path().join("Local State"), "{}").unwrap();
+        fs::write(d.path().join("Default/Preferences"), "{}").unwrap();
+        fs::write(d.path().join("component_crx_cache/a/big.crx"), vec![0u8; 1000]).unwrap();
+        d
+    }
+
+    #[test]
+    fn tidies_components_keeps_settings() {
+        let d = profile();
+        assert_eq!(tidy_window_profile(d.path()), 3);
+        assert!(d.path().join("Local State").is_file());
+        assert!(d.path().join("Default/Preferences").is_file());
+        assert!(d.path().join("Default/Local Storage").is_dir());
+        assert!(!d.path().join("Default/Cache").exists());
+        assert!(!d.path().join("component_crx_cache").exists());
+        assert!(!d.path().join("ProvenanceData").exists());
+    }
+
+    #[test]
+    fn leaves_profile_alone_while_browser_runs() {
+        let d = profile();
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(1).open(d.path().join("lockfile")).unwrap()
+        };
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink("host-123", d.path().join("SingletonLock")).unwrap();
+        assert_eq!(tidy_window_profile(d.path()), 0);
+        assert!(d.path().join("component_crx_cache/a/big.crx").is_file());
+    }
+
+    #[test]
+    fn args_disable_component_downloads() {
+        let a = window_args("http://127.0.0.1:6790/?app=1", Path::new("/p"));
+        assert!(a.contains(&"--disable-component-update".to_string()));
+        assert!(a.iter().any(|x| x == "--app=http://127.0.0.1:6790/?app=1"));
+    }
 }

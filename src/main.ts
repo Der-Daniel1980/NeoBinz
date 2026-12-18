@@ -13,6 +13,7 @@ import { importAltBinz } from './altbinz-import.ts';
 import { ensureBundledNzbMonkey } from './integration.ts';
 import { Engine, VERSION } from './engine.ts';
 import { startHttpServer } from './server.ts';
+import { tidyWindowProfile, windowArgs } from './window.ts';
 import { registerNzbHandler } from './integration.ts';
 import { runMcpServer, spawnDetached } from './mcp.ts';
 import type { Config } from './types.ts';
@@ -194,7 +195,8 @@ export function openWindow(url: string): void {
   const profile = join(dataDir(), 'fenster');
   try {
     if (browser) {
-      spawn(browser, [`--app=${url.replace(/\/?$/, '/')}?app=1`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--window-size=1200,800'], { detached: true, stdio: 'ignore' }).unref();
+      tidyWindowProfile(profile);
+      spawn(browser, windowArgs(`${url.replace(/\/?$/, '/')}?app=1`, profile), { detached: true, stdio: 'ignore' }).unref();
     } else if (process.platform === 'win32') {
       spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
     } else {
