@@ -1,0 +1,77 @@
+# NeoBinz in Rust: Regeln für die Portierung
+
+Die Rust-Ausgabe übernimmt das Verhalten der Node/TypeScript-Ausgabe (`C:\Claude\NeoBinz\src`, Tests in
+`C:\Claude\NeoBinz\tests`). **Das TS-Verhalten und die TS-Tests sind die Spezifikation.** Jede exportierte
+Funktion bekommt ein Rust-Gegenstück (snake_case). Jeder TS-Test bekommt einen Rust-Test mit denselben
+Eingaben und Erwartungen. Was im TS-Test über Mock-Server oder echte Werkzeuge läuft, läuft auch in Rust so.
+
+## Aufbau
+
+```
+rust/
+  Cargo.toml              Workspace; gemeinsame Abhängigkeiten unter [workspace.dependencies]
+  crates/nb-core          Typen (types.rs), Konfiguration (config.rs), Helfer (util.rs) – fertig
+  crates/nb-nzb           nzb.ts + yenc.ts
+  crates/nb-nntp          nntp.ts (tokio + rustls)
+  crates/nb-par2          par2.ts
+  crates/nb-post          postprocess.ts + diskspace.ts
+  crates/nb-indexer       indexer.ts (reqwest)
+  crates/nb-integration   integration.ts + altbinz-import.ts
+  app/                    engine.ts, server.ts, mcp.ts, main.ts, decode-pool.ts (Binary „neobinz“)
+```
+
+## Bauen und testen
+
+Rust läuft in WSL (Ubuntu). Aus der Windows-Bash (Git Bash) **immer mit `MSYS_NO_PATHCONV=1`**:
+
+```
+MSYS_NO_PATHCONV=1 wsl -e bash /mnt/c/Claude/NeoBinz/rust/tools/cargo.sh <NAME> test -p <crate>
+MSYS_NO_PATHCONV=1 wsl -e bash /mnt/c/Claude/NeoBinz/rust/tools/cargo-win.sh <NAME> test -p <crate>
+```
+
+- `<NAME>` ist dein eigener Build-Ordnername (z. B. `proto`, `post`, `web`). So blockieren sich
+  parallele Builds nicht.
+- `cargo.sh` baut und testet unter Linux.
+- `cargo-win.sh` baut für `x86_64-pc-windows-gnu` (Linker: zig) und führt die Tests über die
+  WSL-Interop als echte Windows-Programme aus.
+- Beide müssen grün sein.
+
+Werkzeuge für Tests:
+- **Windows:** par2 liegt unter `C:\Claude\NeoBinz\tools\par2\par2.exe` (par2cmdline-turbo),
+  7-Zip unter `C:\Program Files\7-Zip\7z.exe`.
+- **WSL:** dort gibt es kein par2 und kein 7z. Tests, die sie brauchen, überspringen sich selbst, wenn das
+  Werkzeug fehlt, so wie die TS-Tests (`hasPar2`).
+- **Testdateien:** Du kannst sie unter Windows mit par2.exe erzeugen und unter
+  `crates/<crate>/tests/data/` ablegen (klein halten, < 200 KB).
+
+## Regeln
+
+1. **Nur in deinen eigenen Crates arbeiten.**
+   - Root-`Cargo.toml`, `Cargo.lock`-Konflikte, `nb-core` und fremde Crates nicht anfassen.
+   - Fehlt etwas in nb-core, schreib es lokal in dein Crate und erwähne es im Bericht.
+2. **Abhängigkeiten:** Die vorhandenen Workspace-Abhängigkeiten nutzt du über `name.workspace = true`.
+   - Siehe root Cargo.toml: tokio, serde, serde_json, thiserror, quick-xml, reqwest (rustls), rustls,
+     tokio-rustls, webpki-roots, crc32fast, md-5, hex, base64, rand, regex, tempfile, fs4, libc,
+     windows-sys, winreg, url, percent-encoding.
+   - Weitere Abhängigkeiten trägst du nur in **deine** Crate-Cargo.toml mit fester Version ein.
+   - Wenige, verbreitete Crates. Keine C-Bibliotheken, die gebaut werden müssen (außer ring über rustls).
+   - Cargo.toml-Syntax sorgfältig halten: Eine kaputte Member-Manifest-Datei bricht den Build aller.
+3. **Asynchron:** Netzwerk und Prozesse laufen mit tokio. Reine Rechenfunktionen (Parser, Dekodierer)
+   bleiben synchron und ohne tokio.
+4. **Fehler:** Pro Crate ein `Error`-Typ mit thiserror.
+   - Meldungen auf Deutsch wie im TS-Code, wörtlich übernehmen, wo die UI sie anzeigt.
+5. **Pfade und Plattform:**
+   - `std::path`, keine fest verdrahteten Trenner.
+   - Windows-spezifisches mit `#[cfg(windows)]`.
+   - Unix-Ausführrechte mit `#[cfg(unix)]`.
+6. **Keine Panics bei fremden Eingaben** (NZB, yEnc, par2, Serverantworten, Indexer-JSON):
+   - kein `unwrap()` auf Daten von außen,
+   - Längen prüfen,
+   - Pfade immer über `nb_core::util::sanitize_filename`.
+7. **Serde:** JSON-Formate, die die UI oder die Dateien sehen, behalten camelCase.
+8. **Code:** `cargo clippy` sauber halten (Warnungen beheben). Kurze deutsche Doku-Kommentare an
+   öffentlichen Funktionen.
+9. **Bericht am Ende:**
+   - öffentliche API, je Funktion eine Zeile Signatur und Zweck,
+   - Abweichungen vom TS-Verhalten mit Grund,
+   - Testergebnis Linux und Windows (Anzahl bestanden).

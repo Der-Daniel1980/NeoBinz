@@ -145,6 +145,7 @@ const M = {
   'settings.saved': ['Einstellungen gespeichert', 'Settings saved'],
   'settings.saveFail': ['Speichern fehlgeschlagen', 'Saving failed'],
   'settings.unsaved': ['Ungespeicherte Änderungen', 'Unsaved changes'],
+  'set.nav': ['Bereiche der Einstellungen', 'Settings sections'],
   'set.servers': ['Usenet-Server', 'Usenet servers'],
   'set.serversHint': ['Mindestens ein Server wird benötigt. Backup-Server werden nur bei fehlenden Artikeln verwendet.', 'At least one server is required. Backup servers are only used for missing articles.'],
   'srv.add': ['Server hinzufügen', 'Add server'],

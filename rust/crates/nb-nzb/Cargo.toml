@@ -1,0 +1,15 @@
+[package]
+name = "nb-nzb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-core.workspace = true
+thiserror.workspace = true
+crc32fast.workspace = true
+regex.workspace = true
+memchr = "2.8.4"
+
+[dev-dependencies]
+rand.workspace = true

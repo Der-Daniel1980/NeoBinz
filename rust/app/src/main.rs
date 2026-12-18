@@ -1,0 +1,395 @@
+// NeoBinz – Einstiegspunkt.
+//   neobinz                    Dienst starten (+ App-Fenster)
+//   neobinz datei.nzb ...      NZBs hinzufügen (an laufende Instanz oder neu starten)
+//   neobinz --no-window        ohne Fenster (Server/Headless, z. B. Linux-Server)
+//   neobinz --register         .nzb-Dateien mit NeoBinz verknüpfen
+//   neobinz --mcp              MCP-Server (stdio) für KI-Assistenten wie Claude
+//   neobinz --nzblnk <link>    nzblnk:-Link über den mitgelieferten NZB-Monkey (Windows)
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod compat;
+mod engine;
+mod http;
+mod lock;
+mod mcp;
+mod platform;
+mod server;
+mod views;
+
+use engine::{Engine, VERSION};
+use nb_core::config::{config_path, data_dir, default_config, load_config, save_config};
+use nb_core::Config;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn base_url(cfg: &Config) -> String {
+    let h = if cfg.ui.host == "0.0.0.0" || cfg.ui.host == "::" { "127.0.0.1" } else { cfg.ui.host.as_str() };
+    if h.contains(':') { format!("http://[{h}]:{}", cfg.ui.port) } else { format!("http://{h}:{}", cfg.ui.port) }
+}
+
+fn exe_path() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.canonicalize().ok().or(Some(p))).map(strip_verbatim).unwrap_or_else(|| PathBuf::from("neobinz"))
+}
+
+/// \\?\C:\… → C:\… (lesbarer, und so mögen es Registry und Verknüpfungen)
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+/// Programmordner: dort liegen tools\ und nzbmonkey\ (Windows-Installation) bzw. /opt/neobinz.
+fn app_dir() -> PathBuf {
+    exe_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Startfehler ausgeben, in startfehler.txt ablegen und (mit Fenster) anzeigen.
+fn fatal(msg: &str, show: bool) -> ! {
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(data_dir().join("startfehler.txt"), msg);
+    if show {
+        platform::message_box(msg);
+    } else {
+        eprintln!("{msg}");
+    }
+    std::process::exit(1)
+}
+
+async fn ping_info(cfg: &Config) -> Option<usize> {
+    let c = http::local_client(Duration::from_millis(1500));
+    let j: serde_json::Value = c.get(format!("{}/api/ping", base_url(cfg))).send().await.ok()?.json().await.ok()?;
+    (j.get("app").and_then(|a| a.as_str()) == Some("neobinz")).then(|| j.get("windows").and_then(|w| w.as_u64()).unwrap_or(0) as usize)
+}
+
+async fn ping(cfg: &Config) -> bool {
+    ping_info(cfg).await.is_some()
+}
+
+async fn send_files(cfg: &Config, files: &[PathBuf]) {
+    let c = http::local_client(Duration::from_secs(120));
+    for f in files {
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let data = match std::fs::read(f) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{}: {e}", f.display());
+                continue;
+            }
+        };
+        let url = format!("{}/api/add?name={}", base_url(cfg), percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC));
+        match c.post(url).header("X-NeoBinz", "1").header("Content-Type", "application/x-nzb").body(data).send().await {
+            Ok(r) if r.status().is_success() => println!("Hinzugefügt: {}", f.display()),
+            Ok(r) => {
+                let s = r.status().as_u16();
+                let e = r.json::<serde_json::Value>().await.ok().and_then(|j| j.get("error").and_then(|e| e.as_str()).map(str::to_string));
+                eprintln!("{}: {}", f.display(), e.unwrap_or_else(|| s.to_string()));
+            }
+            Err(e) => eprintln!("{}: {e}", f.display()),
+        }
+    }
+}
+
+/// Es läuft schon eine Instanz: Dateien übergeben und das vorhandene Fenster nach vorne holen –
+/// ein neues Fenster gibt es nur, wenn keins offen ist.
+async fn hand_over(cfg: &Config, files: &[PathBuf], no_window: bool) {
+    if !files.is_empty() {
+        send_files(cfg, files).await;
+    }
+    if no_window {
+        return;
+    }
+    match ping_info(cfg).await {
+        Some(n) if n > 0 => {
+            if !platform::bring_window_to_front() {
+                let c = http::local_client(Duration::from_millis(1500));
+                let _ = c.post(format!("{}/api/focus", base_url(cfg))).header("X-NeoBinz", "1").send().await;
+            }
+        }
+        _ => platform::open_window(&base_url(cfg), &data_dir().join("fenster")),
+    }
+}
+
+fn port_opt(v: &Option<String>) -> Option<u16> {
+    v.as_deref().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p > 0)
+}
+
+/// nzblnk:-Link → NeoBinz (falls nötig im Hintergrund) starten, dann mitgelieferten NZB-Monkey aufrufen.
+async fn handle_nzblnk(cfg: &Config, link: &str) -> i32 {
+    let dir = app_dir().join("nzbmonkey");
+    let exe = dir.join(if cfg!(windows) { "nzb-monkey-go.exe" } else { "nzb-monkey-go" });
+    if !exe.is_file() {
+        platform::message_box("Der mitgelieferte NZB-Monkey fehlt. Bitte NeoBinz neu installieren.");
+        return 1;
+    }
+    if !ping(cfg).await {
+        let _ = platform::spawn_detached(exe_path(), &["--no-window".into()]);
+        for _ in 0..60 {
+            if ping(cfg).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !ping(cfg).await {
+            platform::message_box("NeoBinz konnte nicht gestartet werden – der NZB-Monkey-Link wurde nicht verarbeitet.");
+            return 1;
+        }
+    }
+    // NZB-Monkey im eigenen Konsolenfenster (zeigt Suche und Ergebnis, schließt sich selbst)
+    let mut c = std::process::Command::new(&exe);
+    c.arg("--config").arg(dir.join("config.txt")).arg(link).current_dir(&dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        c.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    match c.spawn() {
+        Ok(_) => 0,
+        Err(e) => {
+            platform::message_box(&format!("NZB-Monkey konnte nicht gestartet werden:\n{e}"));
+            1
+        }
+    }
+}
+
+/// Protokoll zusätzlich in Datei (für Fehlersuche, max. ~5 MB mit einer Vorgängerdatei).
+fn spawn_log_file(engine: &Engine) {
+    let mut rx = engine.subscribe();
+    let path = data_dir().join("neobinz.log");
+    tokio::spawn(async move {
+        use std::io::Write;
+        let mut size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        loop {
+            match rx.recv().await {
+                Ok(engine::Event::Log(e)) => {
+                    let when = chrono::DateTime::from_timestamp_millis(e.time).map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default();
+                    let line = format!("{when} {} {}\n", e.level.to_uppercase(), e.msg);
+                    size += line.len() as u64;
+                    if size > 5 * 1024 * 1024 {
+                        size = 0;
+                        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+                    }
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = f.write_all(line.as_bytes());
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn help() -> String {
+    format!(
+        "NeoBinz {VERSION}\n\nneobinz [datei.nzb ...] [--no-window] [--register] [--mcp] [--data <ordner>] [--port <port>]\n"
+    )
+}
+
+fn main() {
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let has = |a: &[String], f: &str| a.iter().any(|x| x == f);
+    if has(&argv, "--version") || has(&argv, "-V") || has(&argv, "--help") || has(&argv, "-h") || has(&argv, "--register") {
+        platform::attach_console();
+    }
+    if has(&argv, "--version") || has(&argv, "-V") {
+        println!("{VERSION}");
+        return;
+    }
+    if has(&argv, "--help") || has(&argv, "-h") {
+        println!("{}", help());
+        return;
+    }
+    let mut opt = |name: &str| -> Option<String> {
+        let i = argv.iter().position(|a| a == name)?;
+        if i + 1 < argv.len() {
+            let v = argv.remove(i + 1);
+            argv.remove(i);
+            Some(v)
+        } else {
+            None
+        }
+    };
+    let data_opt = opt("--data");
+    let port = opt("--port");
+    let nzblnk = opt("--nzblnk");
+    if let Some(d) = &data_opt {
+        let abs = std::path::absolute(d).unwrap_or_else(|_| PathBuf::from(d));
+        // SAFETY: vor dem Start weiterer Threads
+        unsafe { std::env::set_var("NEOBINZ_HOME", abs) };
+    }
+    let no_window = has(&argv, "--no-window") || has(&argv, "--headless");
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+    rt.block_on(async_main(argv, data_opt, port, nzblnk, no_window));
+}
+
+async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<String>, nzblnk: Option<String>, no_window: bool) {
+    let has = |f: &str| argv.iter().any(|x| x == f);
+    if has("--mcp") {
+        // KI-Schnittstelle: spricht mit der laufenden Instanz, startet sie bei Bedarf ohne Fenster.
+        // config.json nicht selbst anlegen – sonst entfiele beim ersten echten Start der Alt.Binz-Import.
+        let mut c = if config_path().exists() { load_config() } else { default_config() };
+        if let Some(p) = port_opt(&port) {
+            c.ui.port = p;
+        }
+        let mut extra = vec!["--no-window".to_string()];
+        if let Some(d) = &data_opt {
+            extra.push("--data".into());
+            extra.push(std::path::absolute(d).unwrap_or_else(|_| d.into()).to_string_lossy().into_owned());
+        }
+        if let Some(p) = &port {
+            extra.push("--port".into());
+            extra.push(p.clone());
+        }
+        let exe = exe_path();
+        let start: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = platform::spawn_detached(&exe, &extra);
+        });
+        mcp::run_mcp_server(base_url(&c), VERSION, start).await;
+        return;
+    }
+
+    let files: Vec<PathBuf> = argv
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a)))
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("nzb")) && p.is_file())
+        .collect();
+
+    let first_run = !config_path().exists();
+    let mut cfg = load_config();
+    let mut import_summary: Vec<String> = vec![];
+    if first_run && cfg!(windows) {
+        // Erster Start: vorhandene Alt.Binz-Einstellungen übernehmen (ohne Passwörter)
+        let r = compat::import_altbinz(&cfg).await;
+        if r.found {
+            cfg = r.config;
+            import_summary = r.summary;
+            let _ = save_config(&cfg);
+        }
+    }
+    if let Some(p) = port_opt(&port) {
+        cfg.ui.port = p;
+    }
+
+    if let Some(link) = nzblnk {
+        std::process::exit(handle_nzblnk(&cfg, &link).await);
+    }
+    if has("--register") {
+        match compat::register_nzb_handler(&exe_path()).await {
+            Ok(m) => println!("{m}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    // Einzelinstanz: läuft schon eine? Dann nur Dateien übergeben / Fenster zeigen.
+    if ping(&cfg).await {
+        hand_over(&cfg, &files, no_window).await;
+        return;
+    }
+    // Sperrdatei: verhindert, dass zwei Instanzen gleichzeitig dieselbe Warteschlange laden
+    let _lock = match lock::acquire(|| ping(&cfg)).await {
+        Some(l) => l,
+        None => {
+            hand_over(&cfg, &files, no_window).await;
+            return;
+        }
+    };
+
+    let addr = format!("{}:{}", cfg.ui.host, cfg.ui.port);
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::AddrInUse && ping(&cfg).await {
+                // Zwei Starts gleichzeitig: die andere Instanz hat gewonnen
+                hand_over(&cfg, &files, no_window).await;
+                return;
+            }
+            let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                format!(
+                    "Port {} ist belegt (läuft ein anderes Programm darauf?). Bitte in {} unter \"ui\" einen anderen \"port\" eintragen.",
+                    cfg.ui.port,
+                    config_path().display()
+                )
+            } else {
+                format!("HTTP-Server konnte nicht starten: {e}")
+            };
+            drop(_lock); // process::exit überspringt Drop
+            fatal(&msg, !no_window);
+        }
+    };
+
+    let engine = Engine::new(cfg.clone(), app_dir());
+    spawn_log_file(&engine);
+    if let Err(e) = engine.start().await {
+        drop(_lock);
+        fatal(&format!("NeoBinz konnte nicht starten: {e}"), !no_window);
+    }
+    for l in &import_summary {
+        engine.log("info", format!("Alt.Binz-Import: {l}"));
+    }
+    server::sync_monkey(&engine, &app_dir(), &cfg).await;
+    let ctx = server::Ctx::new(engine.clone(), exe_path(), app_dir());
+    server::spawn_event_bridge(ctx.clone());
+    let app = server::router(ctx.clone());
+
+    let url = base_url(&cfg);
+    println!("NeoBinz {VERSION} läuft: {url}");
+    for f in &files {
+        match std::fs::read(f) {
+            Ok(b) => {
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if let Err(e) = engine.add_nzb(&String::from_utf8_lossy(&b), &name, None, None, None, false).await {
+                    eprintln!("{}: {e}", f.display());
+                }
+            }
+            Err(e) => eprintln!("{}: {e}", f.display()),
+        }
+    }
+    if !no_window && cfg.ui.open_window {
+        platform::open_window(&url, &data_dir().join("fenster"));
+    }
+
+    let stop = ctx.clone();
+    let shutdown = async move {
+        tokio::select! {
+            _ = stop.shutdown.notified() => {}
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term_signal() => {}
+        }
+    };
+    // Offene Live-Verbindungen (SSE) der Fenster würden das sanfte Beenden endlos aufhalten:
+    // nach dem Signal höchstens 3 s auf laufende Anfragen warten.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).with_graceful_shutdown(async move { let _ = stop_rx.await; }).await;
+    });
+    shutdown.await;
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(3), serve).await;
+    println!("NeoBinz wird beendet …");
+    let _ = tokio::time::timeout(Duration::from_secs(10), engine.stop()).await;
+    drop(_lock);
+    std::process::exit(0);
+}
+
+#[cfg(unix)]
+async fn term_signal() {
+    if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        s.recv().await;
+    } else {
+        std::future::pending::<()>().await
+    }
+}
+#[cfg(not(unix))]
+async fn term_signal() {
+    std::future::pending::<()>().await
+}

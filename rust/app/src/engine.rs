@@ -1,0 +1,2769 @@
+//! Download-Engine: Warteschlange, Verteilung der Artikel auf Server/Verbindungen,
+//! Zusammenbau der Dateien, Persistenz und Übergabe an die Nachbearbeitung.
+//!
+//! Aufbau: Der gesamte Zustand liegt in `State` hinter einem (kurz gehaltenen) Mutex. Synchrone
+//! Zustandsänderungen sammeln Folgeaufgaben in `State::fx`; `Engine::with` führt sie nach dem
+//! Entsperren aus (Workers wecken, Datei abschließen, Prüfung vorhandener Dateien, …). Ein- und
+//! Ausgabe passiert nie unter der Sperre.
+use crate::compat::{self, Par2FileEntry, YencPart};
+use crate::views::*;
+use base64::Engine as _;
+use nb_core::config::{data_dir, write_json_atomic};
+use nb_core::util::{format_bytes, new_id, now_ms, sanitize_filename, TokenBucket};
+use nb_core::{Config, FoundTools, NzbDocument, NzbFile, PostResult, PostStage, ServerConfig};
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, Notify};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const PENDING: u8 = 0;
+const ACTIVE: u8 = 1;
+const DONE: u8 = 2;
+const FAILED: u8 = 3;
+/// Verbindungsfehler pro Segment & Server, danach wie „nicht gefunden“
+const MAX_SOFT_ERRORS: u8 = 4;
+const NO_LEVEL: u32 = u32::MAX;
+
+#[derive(Debug, Clone)]
+pub struct AppError {
+    pub status: u16,
+    pub msg: String,
+}
+impl AppError {
+    pub fn new(status: u16, msg: impl Into<String>) -> Self {
+        Self { status, msg: msg.into() }
+    }
+    pub fn bad(msg: impl Into<String>) -> Self {
+        Self::new(400, msg)
+    }
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self::new(500, msg)
+    }
+}
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+impl From<std::io::Error> for AppError {
+    fn from(e: std::io::Error) -> Self {
+        Self::internal(e.to_string())
+    }
+}
+pub type AResult<T> = Result<T, AppError>;
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    Log(LogEntry),
+    Tick,
+    Change,
+    Config,
+}
+
+struct JobFile {
+    index: usize,
+    nzb: NzbFile,
+    subject_name: Option<String>,
+    yenc_name: Option<String>,
+    /// aus yEnc
+    file_size: Option<u64>,
+    status: Vec<u8>,
+    /// Bitmaske der Server, die „nicht gefunden“ meldeten
+    tried: Vec<u32>,
+    soft_errors: Vec<u8>,
+    cursor: usize,
+    done_bytes: u64,
+    failed_bytes: u64,
+    total_bytes: u64,
+    seg_done: usize,
+    seg_failed: usize,
+    crc_errors: u32,
+    is_par2: bool,
+    is_recovery: bool,
+    /// Recovery-par2 wird nur bei Bedarf geladen
+    held: bool,
+    /// nicht benötigt
+    skipped: bool,
+    finished: bool,
+    final_name: Option<String>,
+    handle: Option<Arc<std::fs::File>>,
+    /// laufende Schreibvorgänge
+    writes: usize,
+    /// evtl. schon vorhanden: erst nur Segment 0 laden und gegen par2 prüfen
+    checking: bool,
+    /// vollständige MD5 stimmt mit dem par2-Index überein (übernommene Datei)
+    md5ok: bool,
+    adopt_busy: bool,
+    adopt_again: bool,
+    /// fertig geladen, aber noch nicht umbenannt – Nachbearbeitung muss warten
+    finalizing: bool,
+}
+
+impl JobFile {
+    fn seg_count(&self) -> usize {
+        self.status.len()
+    }
+}
+
+struct Job {
+    id: String,
+    name: String,
+    password: Option<String>,
+    category: Option<String>,
+    added: i64,
+    started: Option<i64>,
+    paused: bool,
+    status: JobStatus,
+    message: Option<String>,
+    dir: PathBuf,
+    nzb: NzbDocument,
+    files: Vec<JobFile>,
+    /// Segmente (Position in files, Segment), die ein Backup-Server versuchen soll
+    retry: Vec<(usize, usize)>,
+    active: u32,
+    deleted: bool,
+    recovery_unheld: bool,
+    post_retried: bool,
+    post_queued: bool,
+    bytes_window: u64,
+    speed_bps: u64,
+    log: VecDeque<String>,
+    post_pct: Option<f64>,
+    post_detail: Option<String>,
+    /// Ordner mit evtl. schon vorhandenen Dateien (früherer/abgebrochener Versuch)
+    adopt_dirs: Vec<PathBuf>,
+    check_total: usize,
+    /// Dateiliste mit MD5 aus der par2-Indexdatei
+    par2_entries: Option<Vec<Par2FileEntry>>,
+    existing: Option<Vec<(PathBuf, u64)>>,
+    space_ignore: bool,
+    space_blocked: bool,
+    space_note: Option<String>,
+    space_checked: bool,
+}
+
+struct Task {
+    job: String,
+    fi: usize,
+    s: usize,
+    bytes: u64,
+    message_id: String,
+}
+
+struct ServerRuntime {
+    cfg: ServerConfig,
+    bit: u32,
+    active: u32,
+    errors: u32,
+    last_error: Option<String>,
+    blocked_until: i64,
+    /// letzter erfolgreich geladener Artikel / letzte erfolgreiche Anmeldung
+    last_ok: i64,
+    limit_logged: i64,
+    /// angemeldete, offene Verbindungen
+    live: u32,
+    /// aktiviert und vollständig konfiguriert
+    usable: bool,
+}
+
+enum Fx {
+    Wake,
+    Emit(Event),
+    CompleteFile(String, usize),
+    TryAdopt(String, usize),
+    CleanupAdoptDirs(String),
+    RunPostQueue,
+    RecheckSpace,
+}
+
+struct State {
+    cfg: Config,
+    jobs: Vec<Job>,
+    history: Vec<HistoryView>,
+    logs: VecDeque<LogEntry>,
+    servers: Vec<ServerRuntime>,
+    paused: bool,
+    pause_reason: Option<String>,
+    running: bool,
+    epoch: u64,
+    tools: FoundTools,
+    speed_bps: u64,
+    disk_free: Option<u64>,
+    post_queue: VecDeque<String>,
+    post_running: bool,
+    dirty: bool,
+    last_save: i64,
+    space_pending: bool,
+    fx: Vec<Fx>,
+}
+
+struct Inner {
+    st: Mutex<State>,
+    notify: Notify,
+    events: broadcast::Sender<Event>,
+    bucket: TokenBucket,
+    bytes_window: AtomicU64,
+    save_lock: tokio::sync::Mutex<()>,
+    app_dir: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct Engine(Arc<Inner>);
+
+fn local_time() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+fn level_for(servers: &[ServerRuntime], tried: u32) -> u32 {
+    servers
+        .iter()
+        .filter(|s| s.usable && tried & s.bit == 0)
+        .map(|s| s.cfg.priority)
+        .min()
+        .unwrap_or(NO_LEVEL)
+}
+
+fn rank(f: &JobFile) -> u8 {
+    if f.is_par2 && !f.is_recovery {
+        0
+    } else if f.is_recovery {
+        2
+    } else {
+        1
+    }
+}
+
+fn is_recovery_name(lower: &str) -> bool {
+    // \.vol\d+[+-]\d+\.par2$
+    let Some(stem) = lower.strip_suffix(".par2") else { return false };
+    let Some(pos) = stem.rfind(".vol") else { return false };
+    let rest = &stem[pos + 4..];
+    let Some(sep) = rest.find(['+', '-']) else { return false };
+    let (a, b) = (&rest[..sep], &rest[sep + 1..]);
+    !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn looks_obfuscated(n: &str) -> bool {
+    let (stem, ext) = match n.rfind('.') {
+        Some(d) => (&n[..d], &n[d + 1..]),
+        None => (n, ""),
+    };
+    let hexy = stem.len() >= 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+    let good_ext = n.contains('.') && (1..=6).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    hexy || !good_ext
+}
+
+fn choose_name(f: &JobFile) -> String {
+    let fallback = format!("datei{}", f.index);
+    let cands: Vec<&String> = [f.subject_name.as_ref(), f.yenc_name.as_ref()].into_iter().flatten().collect();
+    let good = cands.iter().find(|n| !looks_obfuscated(n)).or(cands.first());
+    sanitize_filename(good.map(|s| s.as_str()).unwrap_or(&fallback), &fallback)
+}
+
+fn path_key(p: &Path) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = abs.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
+/// Zielnamen, die gerade vergeben, aber noch nicht umbenannt sind. Dateien werden parallel
+/// fertiggestellt; ohne Reservierung könnten zwei denselben freien Namen wählen und `rename`
+/// würde die erste Datei stillschweigend ersetzen.
+static RESERVED_NAMES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Hält einen Namen reserviert, bis die Datei dort liegt (Drop gibt ihn frei).
+pub struct NameReservation(PathBuf);
+
+impl Drop for NameReservation {
+    fn drop(&mut self) {
+        let mut r = RESERVED_NAMES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = r.iter().position(|p| *p == self.0) {
+            r.swap_remove(i);
+        }
+    }
+}
+
+/// Freier Dateiname in `dir` („a.txt“, sonst „a (1).txt“ …), bis zum Drop der Reservierung exklusiv.
+pub fn reserve_unique_name(dir: &Path, name: &str) -> (String, NameReservation) {
+    let mut r = RESERVED_NAMES.lock().unwrap_or_else(|p| p.into_inner());
+    let free = |n: &str| {
+        let p = dir.join(n);
+        !p.exists() && !r.iter().any(|q| path_key(q) == path_key(&p))
+    };
+    let chosen = if free(name) {
+        name.to_string()
+    } else {
+        let (stem, ext) = match name.rfind('.') {
+            Some(d) if d > 0 => (&name[..d], &name[d..]),
+            _ => (name, ""),
+        };
+        (1..).map(|i| format!("{stem} ({i}){ext}")).find(|n| free(n)).unwrap()
+    };
+    let p = dir.join(&chosen);
+    r.push(p.clone());
+    (chosen, NameReservation(p))
+}
+
+pub fn unique_dir(parent: &Path, name: &str) -> PathBuf {
+    let mut p = parent.join(name);
+    let mut i = 1;
+    while p.exists() {
+        p = parent.join(format!("{name} ({i})"));
+        i += 1;
+    }
+    p
+}
+
+fn remove_if_empty(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let rest = rd
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().ends_with(".neobinz-part"))
+            .count();
+        if rest == 0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn md5_file(p: &Path) -> std::io::Result<String> {
+    use md5::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(p)?;
+    let mut h = md5::Md5::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // anderes Laufwerk: kopieren und Original löschen
+            std::fs::copy(from, to)?;
+            std::fs::remove_file(from)
+        }
+    }
+}
+
+fn write_at(f: &std::fs::File, data: &[u8], pos: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.write_all_at(data, pos)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0usize;
+        while done < data.len() {
+            let n = f.seek_write(&data[done..], pos + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "Schreiben fehlgeschlagen"));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+fn read_head(p: &Path, n: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(p)?;
+    let mut buf = Vec::with_capacity(n);
+    f.take(n as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn md5_hex(b: &[u8]) -> String {
+    use md5::Digest;
+    hex::encode(md5::Md5::digest(b))
+}
+
+fn drive_root(dir: &str) -> String {
+    Path::new(dir)
+        .ancestors()
+        .last()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| dir.to_string())
+}
+
+// ======================================================================= State (synchron)
+impl State {
+    fn wake(&mut self) {
+        self.fx.push(Fx::Wake);
+    }
+    fn emit(&mut self, e: Event) {
+        self.fx.push(Fx::Emit(e));
+    }
+
+    fn log(&mut self, level: &'static str, msg: impl Into<String>, job: Option<&str>) {
+        let msg = msg.into();
+        let mut full = msg.clone();
+        if let Some(jid) = job
+            && let Some(j) = self.jobs.iter_mut().find(|j| j.id == jid) {
+                full = format!("[{}] {}", j.name, msg);
+                j.log.push_back(format!("{} {}", local_time(), msg));
+                while j.log.len() > 300 {
+                    j.log.pop_front();
+                }
+            }
+        let e = LogEntry { time: now_ms(), level, msg: full };
+        self.logs.push_back(e.clone());
+        while self.logs.len() > 500 {
+            self.logs.pop_front();
+        }
+        self.emit(Event::Log(e));
+    }
+
+    fn job_mut(&mut self, id: &str) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|j| j.id == id)
+    }
+    fn job(&self, id: &str) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+    fn get_job(&mut self, id: &str) -> AResult<&mut Job> {
+        self.job_mut(id).ok_or_else(|| AppError::new(404, "Job nicht gefunden"))
+    }
+
+    // ------------------------------------------------------------ Verteilung
+    fn pick_task(&mut self, si: usize) -> Option<Task> {
+        let primary = level_for(&self.servers, 0);
+        let (bit, prio) = (self.servers[si].bit, self.servers[si].cfg.priority);
+        let servers = &self.servers;
+        let mut chosen: Option<(usize, usize, usize)> = None; // (job, file, seg)
+        'jobs: for (ji, job) in self.jobs.iter_mut().enumerate() {
+            if job.paused
+                || job.space_blocked
+                || !job.space_checked
+                || job.deleted
+                || matches!(job.status, JobStatus::Done | JobStatus::Failed)
+                || job.status.is_post()
+            {
+                continue;
+            }
+            // 1. Retry-Liste (Segmente, die ein anderer Server nicht hatte)
+            let mut i = 0;
+            while i < job.retry.len() {
+                let (fi, s) = job.retry[i];
+                let tried = job.files[fi].tried[s];
+                if tried & bit != 0 || level_for(servers, tried) != prio {
+                    i += 1;
+                    continue;
+                }
+                job.retry.remove(i);
+                if job.files[fi].status[s] != PENDING {
+                    continue;
+                }
+                chosen = Some((ji, fi, s));
+                break 'jobs;
+            }
+            // 2. Neue Segmente – nur Server der höchsten Priorität
+            if prio != primary {
+                continue;
+            }
+            for (fi, f) in job.files.iter_mut().enumerate() {
+                if f.finished || f.held || f.skipped {
+                    continue;
+                }
+                if f.checking {
+                    if f.status[0] == PENDING && f.tried[0] == 0 {
+                        chosen = Some((ji, fi, 0));
+                        break 'jobs;
+                    }
+                    continue;
+                }
+                let mut s = f.cursor;
+                while s < f.status.len() {
+                    if f.status[s] == PENDING && f.tried[s] == 0 {
+                        if s == f.cursor {
+                            f.cursor = s + 1;
+                        }
+                        chosen = Some((ji, fi, s));
+                        break 'jobs;
+                    }
+                    if s == f.cursor && f.status[s] != PENDING {
+                        f.cursor = s + 1;
+                    }
+                    s += 1;
+                }
+            }
+        }
+        let (ji, fi, s) = chosen?;
+        Some(self.claim(ji, fi, s))
+    }
+
+    fn claim(&mut self, ji: usize, fi: usize, s: usize) -> Task {
+        let job = &mut self.jobs[ji];
+        let f = &mut job.files[fi];
+        f.status[s] = ACTIVE;
+        if job.started.is_none() {
+            job.started = Some(now_ms());
+        }
+        if job.status == JobStatus::Queued {
+            job.status = JobStatus::Downloading;
+        }
+        let seg = &f.nzb.segments[s];
+        Task { job: job.id.clone(), fi, s, bytes: seg.bytes, message_id: seg.message_id.clone() }
+    }
+
+    fn release_segment(&mut self, t: &Task) {
+        let Some(job) = self.job_mut(&t.job) else { return };
+        let f = &mut job.files[t.fi];
+        if f.status[t.s] != ACTIVE {
+            return;
+        }
+        f.status[t.s] = PENDING;
+        if f.tried[t.s] == 0 {
+            f.cursor = f.cursor.min(t.s);
+        } else {
+            job.retry.push((t.fi, t.s));
+        }
+        self.wake();
+    }
+
+    /// Laufzeitdaten des Servers `si` – nur solange die Worker-Generation `epoch` aktuell ist
+    /// (nach einer Serveränderung zeigt ein alter Index sonst auf einen anderen oder keinen Server).
+    fn srv(&mut self, si: usize, epoch: u64) -> Option<&mut ServerRuntime> {
+        if self.epoch != epoch {
+            return None;
+        }
+        self.servers.get_mut(si)
+    }
+
+    fn mark_not_found(&mut self, t: &Task, si: usize, epoch: u64) {
+        let Some(bit) = self.srv(si, epoch).map(|s| s.bit) else {
+            self.release_segment(t);
+            return;
+        };
+        let Some(ji) = self.jobs.iter().position(|j| j.id == t.job) else { return };
+        let tried = {
+            let f = &mut self.jobs[ji].files[t.fi];
+            f.tried[t.s] |= bit;
+            f.tried[t.s]
+        };
+        if level_for(&self.servers, tried) == NO_LEVEL {
+            self.finish_segment(t, FAILED, false);
+        } else {
+            let job = &mut self.jobs[ji];
+            job.files[t.fi].status[t.s] = PENDING;
+            job.retry.push((t.fi, t.s));
+            self.wake();
+        }
+    }
+
+    fn requeue_failed_for_new_servers(&mut self) {
+        let servers = &self.servers;
+        for job in self.jobs.iter_mut() {
+            for (fi, f) in job.files.iter().enumerate() {
+                if f.finished {
+                    continue;
+                }
+                for s in 0..f.status.len() {
+                    if f.status[s] == PENDING && f.tried[s] != 0 && level_for(servers, f.tried[s]) != NO_LEVEL {
+                        job.retry.push((fi, s));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_segment(&mut self, t: &Task, result: u8, crc_error: bool) {
+        let Some(job) = self.job_mut(&t.job) else { return };
+        let jid = job.id.clone();
+        let f = &mut job.files[t.fi];
+        if f.status[t.s] == DONE || f.status[t.s] == FAILED {
+            return;
+        }
+        f.status[t.s] = result;
+        let b = f.nzb.segments[t.s].bytes;
+        if result == DONE {
+            f.done_bytes += b;
+            f.seg_done += 1;
+        } else {
+            f.failed_bytes += b;
+            f.seg_failed += 1;
+        }
+        if crc_error {
+            f.crc_errors += 1;
+        }
+        let complete = f.seg_done + f.seg_failed == f.seg_count();
+        let checking0 = f.checking && t.s == 0;
+        self.dirty = true;
+        if checking0 {
+            // Datei besteht nur aus diesem Artikel: ist damit ohnehin komplett
+            if complete {
+                self.end_check(&jid, t.fi);
+            } else {
+                self.fx.push(Fx::TryAdopt(jid.clone(), t.fi));
+            }
+        }
+        if complete {
+            self.fx.push(Fx::CompleteFile(jid, t.fi));
+        }
+    }
+
+    fn check_job_progress(&mut self, jid: &str) {
+        let post_par2 = self.cfg.post.par2;
+        let Some(job) = self.job_mut(jid) else { return };
+        if !job.files.iter().filter(|f| !f.held && !f.skipped).all(|f| f.finished && !f.finalizing) {
+            return;
+        }
+        let held = job.files.iter().filter(|f| f.held).count();
+        let damaged = job.files.iter().any(|f| f.seg_failed > 0 || f.crc_errors > 0);
+        if held > 0 && damaged && post_par2 {
+            self.unhold_recovery(jid, "Artikel fehlen – lade Reparaturdaten (par2)");
+            return;
+        }
+        for f in job.files.iter_mut().filter(|f| f.held) {
+            f.held = false;
+            f.skipped = true;
+        }
+        if held > 0 {
+            self.log("info", format!("Reparaturdaten nicht nötig – {held} par2-Dateien übersprungen"), Some(jid));
+        }
+        self.enqueue_post(jid);
+    }
+
+    fn unhold_recovery(&mut self, jid: &str, reason: &str) {
+        let Some(job) = self.job_mut(jid) else { return };
+        let mut n = 0;
+        for f in job.files.iter_mut().filter(|f| (f.held || f.skipped) && !f.finished) {
+            f.held = false;
+            f.skipped = false;
+            f.cursor = 0;
+            n += 1;
+        }
+        if n == 0 {
+            return;
+        }
+        job.recovery_unheld = true;
+        job.status = JobStatus::Queued;
+        self.log("info", format!("{reason} ({n} Dateien)"), Some(jid));
+        self.dirty = true;
+        self.wake();
+    }
+
+    fn enqueue_post(&mut self, jid: &str) {
+        // nur einmal: übernommene Dateien und par2-Index können fast gleichzeitig „fertig“ melden
+        let Some(job) = self.job_mut(jid) else { return };
+        if job.post_queued || job.deleted {
+            return;
+        }
+        job.post_queued = true;
+        job.status = JobStatus::Postprocessing;
+        job.message = Some("Wartet auf Nachbearbeitung".into());
+        self.post_queue.push_back(jid.to_string());
+        self.fx.push(Fx::RunPostQueue);
+    }
+
+    fn check_message(job: &mut Job) {
+        let open = job.files.iter().filter(|x| x.checking).count();
+        let total = job.check_total.max(open);
+        job.message = Some(if total > 1 {
+            format!("Prüfe vorhandene Dateien … {} von {}", total - open, total)
+        } else {
+            "Prüfe vorhandene Dateien …".into()
+        });
+    }
+
+    fn end_check(&mut self, jid: &str, fi: usize) {
+        let Some(job) = self.job_mut(jid) else { return };
+        if !job.files[fi].checking {
+            return;
+        }
+        job.files[fi].checking = false;
+        let checking_msg = job.message.as_deref().is_some_and(|m| m.starts_with("Prüfe vorhandene Dateien …"));
+        if checking_msg {
+            State::check_message(job);
+        }
+        if !job.files.iter().any(|x| x.checking) {
+            if checking_msg {
+                job.message = None;
+            }
+            self.fx.push(Fx::CleanupAdoptDirs(jid.to_string()));
+        }
+        self.dirty = true;
+        self.wake();
+        self.emit(Event::Change);
+    }
+
+    fn index_pending(job: &Job) -> bool {
+        let mut index = job.files.iter().filter(|f| f.is_par2 && !f.is_recovery).peekable();
+        index.peek().is_some() && !index.all(|f| f.finished)
+    }
+
+    fn add_entries(job: &mut Job, entries: Vec<Par2FileEntry>) {
+        let list = job.par2_entries.get_or_insert_with(Vec::new);
+        let mut seen: HashSet<String> = list.iter().map(|e| e.file_id.clone()).collect();
+        for e in entries {
+            if seen.insert(e.file_id.clone()) {
+                list.push(e);
+            }
+        }
+    }
+
+    fn set_paused(&mut self, p: bool, reason: Option<String>) {
+        self.paused = p;
+        self.pause_reason = if p { reason.clone() } else { None };
+        let msg = if p {
+            match &reason {
+                Some(r) => format!("Downloads pausiert: {r}"),
+                None => "Downloads pausiert".into(),
+            }
+        } else {
+            "Downloads fortgesetzt".into()
+        };
+        self.log("info", msg, None);
+        self.wake();
+        self.emit(Event::Change);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_job(&self, jid: String, name: String, doc: NzbDocument, password: Option<String>, category: Option<String>, added: i64, paused: bool) -> Job {
+        let mut files: Vec<JobFile> = doc
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, nf)| {
+                let n = nf.segments.len();
+                let subject_name = compat::filename_from_subject(&nf.subject);
+                let lower = subject_name.as_deref().unwrap_or("").to_lowercase();
+                let is_par2 = lower.ends_with(".par2");
+                let is_recovery = is_par2 && is_recovery_name(&lower);
+                JobFile {
+                    index,
+                    nzb: nf.clone(),
+                    subject_name,
+                    yenc_name: None,
+                    file_size: None,
+                    status: vec![PENDING; n],
+                    tried: vec![0; n],
+                    soft_errors: vec![0; n],
+                    cursor: 0,
+                    done_bytes: 0,
+                    failed_bytes: 0,
+                    total_bytes: nf.segments.iter().map(|s| s.bytes).sum(),
+                    seg_done: 0,
+                    seg_failed: 0,
+                    crc_errors: 0,
+                    is_par2,
+                    is_recovery,
+                    held: false,
+                    skipped: false,
+                    finished: false,
+                    final_name: None,
+                    handle: None,
+                    writes: 0,
+                    checking: false,
+                    md5ok: false,
+                    adopt_busy: false,
+                    adopt_again: false,
+                    finalizing: false,
+                }
+            })
+            .collect();
+        // Reihenfolge: par2-Index zuerst (für Deobfuskierung), dann Daten, Recovery-par2 nur bei Bedarf
+        files.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.index.cmp(&b.index)));
+        let has_index = files.iter().any(|f| f.is_par2 && !f.is_recovery);
+        let mut smallest: Option<usize> = None;
+        for (i, f) in files.iter_mut().enumerate() {
+            if f.is_recovery {
+                f.held = true;
+                smallest = match smallest {
+                    None => Some(i),
+                    Some(s) => Some(s), // wird unten genau bestimmt
+                };
+            }
+        }
+        if !has_index {
+            // keine Index-par2 → kleinste Recovery-Datei sofort laden
+            if let Some(si) = files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.is_recovery)
+                .min_by_key(|(_, f)| f.total_bytes)
+                .map(|(i, _)| i)
+            {
+                files[si].held = false;
+            }
+        }
+        let _ = smallest;
+        Job {
+            dir: PathBuf::from(&self.cfg.download_dir).join(format!("{name}.{jid}")),
+            id: jid,
+            name,
+            password,
+            category,
+            added,
+            started: None,
+            paused,
+            status: JobStatus::Queued,
+            message: None,
+            nzb: doc,
+            files,
+            retry: vec![],
+            active: 0,
+            deleted: false,
+            recovery_unheld: false,
+            post_retried: false,
+            post_queued: false,
+            bytes_window: 0,
+            speed_bps: 0,
+            log: VecDeque::new(),
+            post_pct: None,
+            post_detail: None,
+            adopt_dirs: vec![],
+            check_total: 0,
+            par2_entries: None,
+            existing: None,
+            space_ignore: false,
+            space_blocked: false,
+            space_note: None,
+            space_checked: false,
+        }
+    }
+
+    fn job_view(&self, j: &Job) -> JobView {
+        let (mut total, mut done, mut failed) = (0u64, 0u64, 0u64);
+        let files: Vec<FileView> = j
+            .files
+            .iter()
+            .filter(|f| !f.skipped)
+            .map(|f| {
+                total += f.total_bytes;
+                done += f.done_bytes;
+                failed += f.failed_bytes;
+                FileView {
+                    name: f
+                        .final_name
+                        .clone()
+                        .or_else(|| f.subject_name.clone())
+                        .or_else(|| f.yenc_name.clone())
+                        .unwrap_or_else(|| format!("Datei {}", f.index + 1)),
+                    total_bytes: f.total_bytes,
+                    done_bytes: f.done_bytes,
+                    segments_total: f.seg_count(),
+                    segments_done: f.seg_done,
+                    segments_failed: f.seg_failed,
+                    is_par2: f.is_par2,
+                }
+            })
+            .collect();
+        let held: u64 = j.files.iter().filter(|f| f.held).map(|f| f.total_bytes).sum();
+        let eff_total = total.saturating_sub(held).max(1);
+        let left = eff_total.saturating_sub(done + failed);
+        let mut status = j.status;
+        if j.paused && !status.is_post() {
+            status = JobStatus::Paused;
+        }
+        let post = j.status.is_post();
+        JobView {
+            id: j.id.clone(),
+            name: j.name.clone(),
+            status,
+            total_bytes: eff_total,
+            done_bytes: done,
+            failed_bytes: failed,
+            progress: ((done + failed) as f64 / eff_total as f64).min(1.0),
+            speed_bps: j.speed_bps,
+            eta_sec: if j.speed_bps > 0 { Some((left as f64 / j.speed_bps as f64).round() as u64) } else { None },
+            password: j.password.clone(),
+            category: j.category.clone(),
+            added: j.added,
+            message: j.message.clone(),
+            post_progress: if post { j.post_pct } else { None },
+            post_detail: if post { j.post_detail.clone() } else { None },
+            space_note: j.space_note.clone(),
+            space_blocked: j.space_blocked,
+            files,
+        }
+    }
+
+    fn state_view(&self) -> StateView {
+        let queue: Vec<JobView> = self.jobs.iter().map(|j| self.job_view(j)).collect();
+        let left: u64 = queue
+            .iter()
+            .filter(|j| !j.status.is_post())
+            .map(|j| j.total_bytes.saturating_sub(j.done_bytes + j.failed_bytes))
+            .sum();
+        StateView {
+            version: VERSION,
+            paused: self.paused,
+            speed_bps: self.speed_bps,
+            speed_limit_bps: self.cfg.speed_limit_bps,
+            queue_bytes_left: left,
+            eta_sec: if self.speed_bps > 0 { Some((left as f64 / self.speed_bps as f64).round() as u64) } else { None },
+            disk_free_bytes: self.disk_free,
+            queue,
+            history: self.history.clone(),
+            servers: self
+                .servers
+                .iter()
+                .map(|s| ServerView {
+                    id: s.cfg.id.clone(),
+                    name: s.cfg.name.clone(),
+                    enabled: s.cfg.enabled,
+                    active_connections: s.active,
+                    errors: s.errors,
+                    last_error: s.last_error.clone(),
+                })
+                .collect(),
+            tools: self.tools.clone(),
+        }
+    }
+
+    fn snapshot_queue(&self) -> Value {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let jobs: Vec<Value> = self
+            .jobs
+            .iter()
+            .map(|j| {
+                let files: Vec<Value> = j
+                    .files
+                    .iter()
+                    .map(|f| {
+                        let st: Vec<u8> = f.status.iter().map(|&x| if x == ACTIVE { PENDING } else { x }).collect();
+                        let tr: Vec<u8> = f.tried.iter().flat_map(|t| t.to_le_bytes()).collect();
+                        let mut o = json!({
+                            "index": f.index, "yencName": f.yenc_name, "fileSize": f.file_size, "held": f.held,
+                            "skipped": f.skipped, "finished": f.finished, "finalName": f.final_name,
+                            "crcErrors": f.crc_errors, "status": b64.encode(st), "tried": b64.encode(tr),
+                        });
+                        if f.md5ok {
+                            o["md5ok"] = json!(true);
+                        }
+                        o
+                    })
+                    .collect();
+                json!({
+                    "id": j.id, "name": j.name, "password": j.password, "category": j.category, "added": j.added,
+                    "started": j.started, "paused": j.paused, "dir": j.dir.to_string_lossy(),
+                    "recoveryUnheld": j.recovery_unheld, "postRetried": j.post_retried, "spaceIgnore": j.space_ignore,
+                    "files": files,
+                })
+            })
+            .collect();
+        json!({ "version": 1, "paused": self.paused, "jobs": jobs })
+    }
+}
+
+// ======================================================================= Engine (asynchron)
+impl Engine {
+    pub fn new(cfg: Config, app_dir: PathBuf) -> Self {
+        let (events, _) = broadcast::channel(1024);
+        let bucket = TokenBucket::new(cfg.speed_limit_bps);
+        Engine(Arc::new(Inner {
+            st: Mutex::new(State {
+                cfg,
+                jobs: vec![],
+                history: vec![],
+                logs: VecDeque::new(),
+                servers: vec![],
+                paused: false,
+                pause_reason: None,
+                running: false,
+                epoch: 0,
+                tools: FoundTools::default(),
+                speed_bps: 0,
+                disk_free: None,
+                post_queue: VecDeque::new(),
+                post_running: false,
+                dirty: false,
+                last_save: 0,
+                space_pending: false,
+                fx: vec![],
+            }),
+            notify: Notify::new(),
+            events,
+            bucket,
+            bytes_window: AtomicU64::new(0),
+            save_lock: tokio::sync::Mutex::new(()),
+            app_dir,
+        }))
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.events.subscribe()
+    }
+
+    /// Zustand ändern; Folgeaufgaben laufen nach dem Entsperren.
+    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let (r, fx) = {
+            let mut st = self.0.st.lock().unwrap();
+            let r = f(&mut st);
+            (r, std::mem::take(&mut st.fx))
+        };
+        self.dispatch(fx);
+        r
+    }
+
+    fn dispatch(&self, fx: Vec<Fx>) {
+        for e in fx {
+            match e {
+                Fx::Wake => self.0.notify.notify_waiters(),
+                Fx::Emit(ev) => {
+                    let _ = self.0.events.send(ev);
+                }
+                Fx::CompleteFile(j, fi) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = me.complete_file(&j, fi).await {
+                            me.log_job("error", format!("Datei abschließen: {e}"), &j);
+                        }
+                    });
+                }
+                Fx::TryAdopt(j, fi) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = me.try_adopt(&j, fi).await {
+                            me.log_job("warn", format!("Prüfung vorhandener Datei: {e}"), &j);
+                            me.with(|st| st.end_check(&j, fi));
+                        }
+                    });
+                }
+                Fx::CleanupAdoptDirs(j) => {
+                    let me = self.clone();
+                    tokio::spawn(async move { me.cleanup_adopt_dirs(&j).await });
+                }
+                Fx::RunPostQueue => {
+                    let me = self.clone();
+                    tokio::spawn(async move { me.run_post_queue().await });
+                }
+                Fx::RecheckSpace => self.recheck_space(),
+            }
+        }
+    }
+
+    pub fn log(&self, level: &'static str, msg: impl Into<String>) {
+        self.with(|st| st.log(level, msg, None));
+    }
+    fn log_job(&self, level: &'static str, msg: impl Into<String>, jid: &str) {
+        self.with(|st| st.log(level, msg, Some(jid)));
+    }
+
+    pub fn config(&self) -> Config {
+        self.0.st.lock().unwrap().cfg.clone()
+    }
+    pub fn state(&self) -> StateView {
+        self.0.st.lock().unwrap().state_view()
+    }
+    pub fn logs(&self) -> Vec<LogEntry> {
+        self.0.st.lock().unwrap().logs.iter().cloned().collect()
+    }
+
+    async fn wait_for_work(&self, ms: u64) {
+        let _ = tokio::time::timeout(Duration::from_millis(ms), self.0.notify.notified()).await;
+    }
+
+    // ------------------------------------------------------------ Start/Stop
+    pub async fn start(&self) -> AResult<()> {
+        let cfg = self.with(|st| {
+            st.running = true;
+            st.cfg.clone()
+        });
+        std::fs::create_dir_all(&cfg.download_dir)?;
+        std::fs::create_dir_all(&cfg.complete_dir)?;
+        std::fs::create_dir_all(data_dir().join("nzb"))?;
+        let tools = compat::find_tools(&cfg.tools, &self.0.app_dir).await;
+        self.with(|st| st.tools = tools.clone());
+        self.load_state().await;
+        self.start_workers();
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(1));
+            let mut n: u64 = 0;
+            loop {
+                t.tick().await;
+                if !me.0.st.lock().unwrap().running {
+                    break;
+                }
+                me.tick().await;
+                n += 1;
+                if n.is_multiple_of(5) {
+                    me.scan_watch_dir().await;
+                }
+                if n.is_multiple_of(10) {
+                    me.check_disk().await;
+                }
+            }
+        });
+        self.check_disk().await;
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let ok = |o: &Option<String>| if o.is_some() { "ok" } else { "fehlt" };
+        self.log(
+            "info",
+            format!(
+                "NeoBinz {VERSION} gestartet – par2: {}, 7-Zip: {}, unrar: {}, Decoder-Threads: {threads}",
+                ok(&tools.par2),
+                ok(&tools.seven_zip),
+                ok(&tools.unrar)
+            ),
+        );
+        let ids: Vec<String> = self.with(|st| st.jobs.iter().map(|j| j.id.clone()).collect());
+        for id in ids {
+            self.with(|st| st.check_job_progress(&id));
+        }
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        self.with(|st| {
+            st.running = false;
+            st.epoch += 1;
+            st.wake();
+        });
+        self.save_now().await;
+        self.with(|st| {
+            for j in st.jobs.iter_mut() {
+                for f in j.files.iter_mut() {
+                    f.handle = None;
+                }
+            }
+        });
+    }
+
+    pub async fn apply_config(&self, cfg: Config) {
+        let changed = self.with(|st| {
+            let changed = cfg.servers != st.cfg.servers;
+            st.cfg = cfg.clone();
+            changed
+        });
+        self.0.bucket.set_rate(cfg.speed_limit_bps);
+        let _ = std::fs::create_dir_all(&cfg.download_dir);
+        let _ = std::fs::create_dir_all(&cfg.complete_dir);
+        let tools = compat::find_tools(&cfg.tools, &self.0.app_dir).await;
+        self.with(|st| {
+            st.tools = tools;
+            st.wake();
+        });
+        if changed {
+            self.start_workers();
+        }
+        self.recheck_space();
+    }
+
+    pub async fn rescan_tools(&self) -> FoundTools {
+        let cfg = self.config();
+        let tools = compat::find_tools(&cfg.tools, &self.0.app_dir).await;
+        self.with(|st| st.tools = tools.clone());
+        tools
+    }
+
+    // ------------------------------------------------------------ Worker
+    fn start_workers(&self) {
+        let (epoch, plan) = self.with(|st| {
+            st.epoch += 1;
+            st.servers = st
+                .cfg
+                .servers
+                .iter()
+                .take(32)
+                .enumerate()
+                .map(|(i, cfg)| ServerRuntime {
+                    bit: 1u32 << i,
+                    active: 0,
+                    errors: 0,
+                    last_error: if cfg.enabled && !cfg.username.is_empty() && cfg.password.is_empty() {
+                        Some("Passwort fehlt – bitte unter Einstellungen → Server eintragen".into())
+                    } else {
+                        None
+                    },
+                    blocked_until: 0,
+                    last_ok: 0,
+                    limit_logged: 0,
+                    live: 0,
+                    usable: cfg.enabled && !(!cfg.username.is_empty() && cfg.password.is_empty()),
+                    cfg: cfg.clone(),
+                })
+                .collect();
+            // Nach Serveränderung dürfen „nicht gefunden“-Segmente neu versucht werden
+            st.requeue_failed_for_new_servers();
+            st.wake();
+            let plan: Vec<(usize, u32)> =
+                st.servers.iter().enumerate().filter(|(_, s)| s.usable).map(|(i, s)| (i, s.cfg.connections)).collect();
+            (st.epoch, plan)
+        });
+        for (si, conns) in plan {
+            for c in 0..conns {
+                let me = self.clone();
+                tokio::spawn(async move {
+                    // gestaffelt verbinden, um den Server nicht zu fluten
+                    tokio::time::sleep(Duration::from_millis(c as u64 * 50)).await;
+                    me.run_worker(si, epoch).await;
+                });
+            }
+        }
+    }
+
+    fn alive(&self, epoch: u64) -> bool {
+        let st = self.0.st.lock().unwrap();
+        st.running && st.epoch == epoch
+    }
+
+    async fn run_worker(&self, si: usize, epoch: u64) {
+        let mut conn: Option<compat::Conn> = None;
+        let mut backoff: u64 = 0;
+        let mut idle_since = now_ms();
+        let mut rng_state = (si as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_ms() as u64;
+        let mut rand_ms = move |max: u64| {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            rng_state % max.max(1)
+        };
+        while self.alive(epoch) {
+            let (blocked, task, srv_cfg) = self.with(|st| {
+                if st.epoch != epoch || si >= st.servers.len() {
+                    return (true, None, None);
+                }
+                if now_ms() < st.servers[si].blocked_until {
+                    return (true, None, None);
+                }
+                let task = if st.paused { None } else { st.pick_task(si) };
+                if let Some(t) = &task {
+                    st.servers[si].active += 1;
+                    if let Some(j) = st.job_mut(&t.job) {
+                        j.active += 1;
+                    }
+                }
+                (false, task, Some(st.servers[si].cfg.clone()))
+            });
+            if blocked {
+                self.wait_for_work(1000).await;
+                continue;
+            }
+            let Some(task) = task else {
+                if conn.is_some() && now_ms() - idle_since > 60_000
+                    && let Some(c) = conn.take() {
+                        self.with(|st| {
+                            if let Some(s) = st.srv(si, epoch) {
+                                s.live = s.live.saturating_sub(1)
+                            }
+                        });
+                        tokio::spawn(async move { c.quit().await });
+                    }
+                self.wait_for_work(1000).await;
+                continue;
+            };
+            let srv = srv_cfg.unwrap();
+            idle_since = now_ms();
+            let outcome = self.process_task(&mut conn, si, epoch, &srv, &task).await;
+            // Zähler zurücksetzen (finally)
+            self.with(|st| {
+                if let Some(s) = st.srv(si, epoch) {
+                    s.active = s.active.saturating_sub(1);
+                }
+                if let Some(j) = st.job_mut(&task.job) {
+                    j.active = j.active.saturating_sub(1);
+                }
+            });
+            match outcome {
+                Ok(()) => backoff = 0,
+                Err(WorkErr::NotFound) => {
+                    self.with(|st| st.mark_not_found(&task, si, epoch));
+                }
+                Err(WorkErr::Conn { msg, code, limit }) => {
+                    let had_conn = conn.take().is_some();
+                    let auth_fail = matches!(code, Some(481 | 482 | 502));
+                    // Verbindungslimit: der Server meldet es so, oder andere Verbindungen laden gerade
+                    // erfolgreich (dann können die Zugangsdaten nicht falsch sein).
+                    let (is_limit, log_limit) = self.with(|st| {
+                        let Some(s) = st.srv(si, epoch) else { return (false, false) };
+                        if had_conn {
+                            s.live = s.live.saturating_sub(1);
+                        }
+                        let is_limit = limit || (auth_fail && (s.live > 0 || now_ms() - s.last_ok < 5 * 60_000));
+                        let mut log_limit = false;
+                        if is_limit {
+                            st.release_segment(&task);
+                            let s = &mut st.servers[si];
+                            if now_ms() - s.limit_logged > 5 * 60_000 {
+                                s.limit_logged = now_ms();
+                                log_limit = true;
+                            }
+                        }
+                        (is_limit, log_limit)
+                    });
+                    if is_limit {
+                        if log_limit {
+                            let (name, n) = (srv.name.clone(), srv.connections);
+                            self.log("warn", format!("Server {name}: Anbieter lässt gerade nicht alle {n} Verbindungen zu ({msg}) – überzählige Verbindungen versuchen es später erneut"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(20_000 + rand_ms(20_000))).await;
+                        continue;
+                    }
+                    let log_auth = self.with(|st| {
+                        let mut give_up = false;
+                        if let Some(j) = st.job_mut(&task.job) {
+                            let se = &mut j.files[task.fi].soft_errors[task.s];
+                            *se += 1;
+                            if *se >= MAX_SOFT_ERRORS {
+                                *se = 0;
+                                give_up = true;
+                            }
+                        }
+                        if give_up {
+                            st.mark_not_found(&task, si, epoch);
+                        } else {
+                            st.release_segment(&task);
+                        }
+                        let Some(s) = st.srv(si, epoch) else { return false };
+                        s.errors += 1;
+                        s.last_error = Some(msg.clone());
+                        if auth_fail && now_ms() - s.limit_logged > 60_000 {
+                            s.limit_logged = now_ms();
+                            return true;
+                        }
+                        false
+                    });
+                    if auth_fail {
+                        // nur diese Verbindung pausiert; laufende Verbindungen des Servers laden weiter
+                        if log_auth {
+                            self.log("error", format!("Server {}: {msg} – neuer Versuch in 60 s", srv.name));
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    } else {
+                        backoff = if backoff == 0 { 1000 } else { (backoff * 2).min(30_000) };
+                        if backoff >= 8000 {
+                            self.log("warn", format!("Server {}: {msg} – warte {} s", srv.name, backoff / 1000));
+                        }
+                        tokio::time::sleep(Duration::from_millis(backoff)).await;
+                    }
+                }
+            }
+        }
+        if let Some(c) = conn.take() {
+            self.with(|st| {
+                if let Some(s) = st.srv(si, epoch) {
+                    s.live = s.live.saturating_sub(1)
+                }
+            });
+            c.quit().await;
+        }
+    }
+
+    async fn process_task(&self, conn: &mut Option<compat::Conn>, si: usize, epoch: u64, srv: &ServerConfig, task: &Task) -> Result<(), WorkErr> {
+        if conn.as_ref().is_none_or(|c| !c.connected()) {
+            *conn = None;
+            let c = compat::Conn::connect(srv, 60_000).await?;
+            *conn = Some(c);
+            self.with(|st| {
+                if let Some(s) = st.srv(si, epoch) {
+                    s.last_ok = now_ms(); // Anmeldung klappt – Zugangsdaten sind richtig
+                    s.live += 1;
+                    s.last_error = None;
+                }
+            });
+        }
+        let c = conn.as_mut().unwrap();
+        self.0.bucket.take(task.bytes).await;
+        let body = c.body(&task.message_id).await?;
+        let n = body.len() as u64;
+        self.0.bytes_window.fetch_add(n, Ordering::Relaxed);
+        self.with(|st| {
+            if let Some(j) = st.job_mut(&task.job) {
+                j.bytes_window += n;
+            }
+        });
+        let part = tokio::task::spawn_blocking(move || compat::decode_yenc(&body))
+            .await
+            .map_err(|_| WorkErr::NotFound)?
+            .map_err(|_| WorkErr::NotFound)?; // Dekodierfehler: wie „nicht gefunden“
+        let crc_bad = part.crc_ok == Some(false);
+        self.write_part(task, part).await?;
+        self.with(|st| {
+            st.finish_segment(task, DONE, crc_bad);
+            if let Some(s) = st.srv(si, epoch) {
+                s.last_ok = now_ms();
+                s.last_error = None; // Server funktioniert wieder
+            }
+        });
+        Ok(())
+    }
+
+    fn part_path(dir: &Path, index: usize) -> PathBuf {
+        dir.join(format!("{index:04}.neobinz-part"))
+    }
+
+    async fn open_file(&self, jid: &str, fi: usize) -> AResult<Arc<std::fs::File>> {
+        let (existing, dir, index) = self.with(|st| {
+            let j = st.job(jid).filter(|j| !j.deleted).ok_or_else(|| AppError::new(404, "Job nicht gefunden"))?;
+            let f = &j.files[fi];
+            Ok::<_, AppError>((f.handle.clone(), j.dir.clone(), f.index))
+        })?;
+        if let Some(h) = existing {
+            return Ok(h);
+        }
+        let h = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(Self::part_path(&dir, index))
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))??;
+        let h = Arc::new(h);
+        Ok(self.with(|st| match st.job_mut(jid) {
+            Some(j) => j.files[fi].handle.get_or_insert(h).clone(),
+            None => h,
+        }))
+    }
+
+    async fn write_part(&self, t: &Task, part: YencPart) -> Result<(), WorkErr> {
+        let decode_err = |m: &str| WorkErr::Conn { msg: m.to_string(), code: None, limit: false };
+        let pos = {
+            let mut skip = false;
+            let mut out_of_range = false;
+            let pos = self.with(|st| {
+                let Some(job) = st.job_mut(&t.job) else {
+                    skip = true;
+                    return 0;
+                };
+                let deleted = job.deleted;
+                let f = &mut job.files[t.fi];
+                if deleted || (f.finished && f.final_name.is_some()) {
+                    skip = true;
+                    return 0;
+                }
+                if !part.name.is_empty() && f.yenc_name.is_none() {
+                    f.yenc_name = Some(part.name.clone());
+                }
+                if part.file_size > 0 && f.file_size.is_none() {
+                    f.file_size = Some(part.file_size);
+                }
+                let mut pos = part.begin.max(1) - 1;
+                if part.begin == 0 && part.part.unwrap_or(0) > 1 {
+                    // ohne =ypart: Position aus Segmentgrößen schätzen
+                    pos = (part.part.unwrap_or(1) as u64 - 1) * part.data.len() as u64;
+                }
+                if let Some(fs) = f.file_size
+                    && pos + part.data.len() as u64 > fs {
+                        out_of_range = true;
+                        return pos;
+                    }
+                // im selben Lock wie die deleted-Prüfung: delete_job wartet auf laufende Schreibvorgänge
+                f.writes += 1;
+                pos
+            });
+            if skip {
+                return Ok(());
+            }
+            if out_of_range {
+                return Err(WorkErr::NotFound); // „Teil liegt außerhalb der Dateigröße“ – wie Dekodierfehler
+            }
+            pos
+        };
+        let res = match self.open_file(&t.job, t.fi).await {
+            Ok(h) => tokio::task::spawn_blocking(move || write_at(&h, &part.data, pos)).await,
+            Err(err) => Ok(Err(std::io::Error::other(err.msg))),
+        };
+        let gone = self.with(|st| st.job(&t.job).is_none_or(|j| j.deleted));
+        self.with(|st| {
+            if let Some(j) = st.job_mut(&t.job) {
+                let f = &mut j.files[t.fi];
+                f.writes = f.writes.saturating_sub(1);
+            }
+        });
+        match res {
+            Ok(Ok(())) => Ok(()),
+            _ if gone => Ok(()), // Job wurde inzwischen gelöscht – kein Serverfehler
+            Ok(Err(e)) => Err(decode_err(&format!("Schreiben fehlgeschlagen: {e}"))),
+            Err(e) => Err(decode_err(&e.to_string())),
+        }
+    }
+
+    async fn wait_writes(&self, jid: &str, fi: usize) {
+        loop {
+            let busy = self.with(|st| st.job(jid).map(|j| j.files[fi].writes > 0).unwrap_or(false));
+            if !busy {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn complete_file(&self, jid: &str, fi: usize) -> AResult<()> {
+        let go = self.with(|st| {
+            let Some(j) = st.job_mut(jid) else { return false };
+            let f = &mut j.files[fi];
+            if f.finished {
+                return false;
+            }
+            f.finished = true;
+            f.finalizing = true;
+            true
+        });
+        if !go {
+            return Ok(());
+        }
+        self.wait_writes(jid, fi).await;
+        let info = self.with(|st| {
+            let j = st.job_mut(jid)?;
+            let deleted = j.deleted;
+            let dir = j.dir.clone();
+            let f = &mut j.files[fi];
+            let h = f.handle.take();
+            Some((deleted, dir, f.index, f.seg_done, f.file_size, h, choose_name(f), f.subject_name.clone()))
+        });
+        let Some((deleted, dir, index, seg_done, file_size, handle, name, subject)) = info else { return Ok(()) };
+        if deleted {
+            return Ok(());
+        }
+        let part = Self::part_path(&dir, index);
+        if seg_done == 0 {
+            drop(handle);
+            let _ = std::fs::remove_file(&part);
+            self.log_job("warn", format!("{}: keine Artikel verfügbar", subject.unwrap_or_else(|| "Datei".into())), jid);
+        } else {
+            let renamed = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+                if let (Some(h), Some(sz)) = (&handle, file_size) {
+                    let _ = h.set_len(sz);
+                }
+                drop(handle);
+                let (n, _reserved) = reserve_unique_name(&dir, &name);
+                std::fs::rename(&part, dir.join(&n))?;
+                Ok(n)
+            })
+            .await;
+            let final_name = match renamed {
+                Ok(Ok(n)) => n,
+                other => {
+                    self.with(|st| {
+                        if let Some(j) = st.job_mut(jid) {
+                            j.files[fi].finalizing = false;
+                        }
+                    });
+                    return Err(match other {
+                        Ok(Err(e)) => e.into(),
+                        Err(e) => AppError::internal(e.to_string()),
+                        Ok(Ok(_)) => unreachable!(),
+                    });
+                }
+            };
+            let warn = self.with(|st| {
+                let j = st.job_mut(jid)?;
+                let f = &mut j.files[fi];
+                f.final_name = Some(final_name.clone());
+                (f.seg_failed > 0).then(|| format!("{final_name}: {} von {} Artikeln fehlen", f.seg_failed, f.seg_count()))
+            });
+            if let Some(w) = warn {
+                self.log_job("warn", w, jid);
+            }
+        }
+        let is_index = self.with(|st| {
+            st.dirty = true;
+            let Some(j) = st.job_mut(jid) else { return false };
+            j.files[fi].finalizing = false;
+            j.files[fi].is_par2 && !j.files[fi].is_recovery
+        });
+        if is_index {
+            self.on_index_done(jid).await;
+        }
+        self.with(|st| st.check_job_progress(jid));
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ Nachbearbeitung
+    async fn run_post_queue(&self) {
+        let go = self.with(|st| {
+            if st.post_running {
+                return false;
+            }
+            st.post_running = true;
+            true
+        });
+        if !go {
+            return;
+        }
+        loop {
+            let next = self.with(|st| st.post_queue.pop_front());
+            let Some(jid) = next else { break };
+            let deleted = self.with(|st| st.job(&jid).map(|j| j.deleted).unwrap_or(true));
+            if deleted {
+                continue;
+            }
+            self.post_process(&jid).await;
+        }
+        self.with(|st| st.post_running = false);
+        // falls während des Abschlusses noch etwas eingereiht wurde
+        let more = self.with(|st| !st.post_queue.is_empty());
+        if more {
+            Box::pin(self.run_post_queue()).await;
+        }
+    }
+
+    async fn post_process(&self, jid: &str) {
+        let prep = self.with(|st| {
+            let complete = st.cfg.complete_dir.clone();
+            let post = st.cfg.post.clone();
+            let tools = st.tools.clone();
+            let j = st.job_mut(jid)?;
+            j.message = None;
+            let verified: Vec<String> = j.files.iter().filter(|f| f.md5ok).filter_map(|f| f.final_name.clone()).collect();
+            Some((complete, post, tools, j.name.clone(), j.dir.clone(), j.password.clone(), verified))
+        });
+        let Some((complete, post, tools, name, dir, password, verified)) = prep else { return };
+        let target = unique_dir(Path::new(&complete), &sanitize_filename(&name, "download"));
+        let _ = std::fs::create_dir_all(&dir);
+        let pj = nb_core::PostJob {
+            id: jid.to_string(),
+            name: name.clone(),
+            dir: dir.to_string_lossy().into_owned(),
+            target_dir: target.to_string_lossy().into_owned(),
+            password,
+            verified_files: verified,
+        };
+        let me = self.clone();
+        let j1 = jid.to_string();
+        let log_fn: compat::LogFn = Arc::new(move |m: String| me.log_job("info", m, &j1));
+        let me = self.clone();
+        let j2 = jid.to_string();
+        let stage_fn: compat::StageFn = Arc::new(move |s: PostStage| {
+            me.with(|st| {
+                if let Some(j) = st.job_mut(&j2) {
+                    j.status = match s {
+                        PostStage::Verify => JobStatus::Verifying,
+                        PostStage::Repair => JobStatus::Repairing,
+                        PostStage::Extract => JobStatus::Extracting,
+                        _ => JobStatus::Postprocessing,
+                    };
+                    j.post_pct = None;
+                    j.post_detail = None;
+                }
+            })
+        });
+        let me = self.clone();
+        let j3 = jid.to_string();
+        let progress_fn: compat::ProgressFn = Arc::new(move |p: Option<f64>, d: Option<String>| {
+            me.with(|st| {
+                if let Some(j) = st.job_mut(&j3) {
+                    j.post_pct = p.map(|x| (x * 10.0).round() / 10.0);
+                    if let Some(d) = d {
+                        j.post_detail = Some(d);
+                    }
+                }
+            })
+        });
+        let result: PostResult = compat::run_post_process(pj, &post, &tools, log_fn, stage_fn, progress_fn).await.unwrap_or_else(|e| PostResult {
+            ok: false,
+            message: format!("Nachbearbeitung abgebrochen: {e}"),
+            final_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        enum Next {
+            Retry,
+            Done { ok: bool, adopt: Vec<PathBuf>, dir: PathBuf, delete_par2: bool },
+            Gone,
+        }
+        let next = self.with(|st| {
+            let delete_par2 = st.cfg.post.delete_par2;
+            let Some(j) = st.job_mut(jid) else { return Next::Gone };
+            if j.deleted {
+                return Next::Gone;
+            }
+            // Reparatur fehlgeschlagen, aber übersprungene Reparaturdaten vorhanden → nachladen und erneut versuchen
+            if !result.ok && !j.post_retried && j.files.iter().any(|f| f.skipped) {
+                j.post_retried = true;
+                j.post_queued = false;
+                st.unhold_recovery(jid, &format!("{} – lade Reparaturdaten nach", result.message));
+                return Next::Retry;
+            }
+            let failed_segs: usize = j.files.iter().map(|f| f.seg_failed).sum();
+            let size: u64 = j.files.iter().filter(|f| !f.skipped).map(|f| f.total_bytes).sum();
+            let started = j.started.unwrap_or(j.added);
+            let mut message = result.message.clone();
+            if failed_segs > 0 && result.ok {
+                message.push_str(&format!(" ({failed_segs} fehlende Artikel repariert)"));
+            }
+            let entry = HistoryView {
+                id: j.id.clone(),
+                name: j.name.clone(),
+                status: if result.ok { "done".into() } else { "failed".into() },
+                size_bytes: size,
+                completed_at: now_ms(),
+                duration_sec: ((now_ms() - started) as f64 / 1000.0).round() as i64,
+                path: result.final_dir.clone(),
+                message,
+                log: j.log.iter().rev().take(100).rev().cloned().collect(),
+            };
+            let adopt = j.adopt_dirs.clone();
+            let dir = j.dir.clone();
+            let ok = result.ok;
+            st.log(
+                if ok { "info" } else { "error" },
+                format!("{}: {}", if ok { "Fertig" } else { "Fehlgeschlagen" }, result.message),
+                Some(jid),
+            );
+            st.history.insert(0, entry);
+            st.history.truncate(500);
+            st.jobs.retain(|x| x.id != jid);
+            st.dirty = true;
+            Next::Done { ok, adopt, dir, delete_par2 }
+        });
+        if let Next::Done { ok, adopt, dir, delete_par2 } = next {
+            if ok {
+                if delete_par2 {
+                    self.cleanup_adopt_leftovers(jid, &adopt, &dir).await;
+                }
+                remove_if_empty(&dir);
+                let _ = std::fs::remove_file(data_dir().join("nzb").join(format!("{jid}.nzb")));
+            }
+            self.save_now().await;
+            self.with(|st| st.emit(Event::Change));
+        }
+    }
+
+    // ------------------------------------------------------------ Jobs hinzufüepoch
+    pub async fn add_nzb(&self, xml: &str, file_name: &str, password: Option<String>, category: Option<String>, name: Option<String>, paused: bool) -> AResult<String> {
+        let doc = compat::parse_nzb(xml).map_err(AppError::bad)?;
+        if doc.files.is_empty() {
+            return Err(AppError::bad("Die NZB enthält keine Dateien"));
+        }
+        let fname = if file_name.is_empty() { "download" } else { file_name };
+        let base_full = Path::new(fname).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
+        let mut base = strip_nzb_ext(&base_full).to_string();
+        let mut password = password.filter(|p| !p.is_empty());
+        if let Some(start) = base.find("{{")
+            && let Some(len) = base[start + 2..].find("}}").filter(|&l| l > 0) {
+                let pw = base[start + 2..start + 2 + len].to_string();
+                password = password.or(Some(pw));
+                base = format!("{}{}", &base[..start], &base[start + 2 + len + 2..]).trim().to_string();
+            }
+        let password = password.or_else(|| doc.meta_first("password").map(str::to_string));
+        let title = name.filter(|n| !n.is_empty()).or_else(|| doc.meta_first("title").map(str::to_string)).filter(|t| !t.is_empty());
+        let job_name = sanitize_filename(title.as_deref().unwrap_or(if base.is_empty() { "download" } else { &base }), "download");
+        let category = category.or_else(|| doc.meta_first("category").map(str::to_string));
+        let jid = new_id();
+        let xml_out = compat::serialize_nzb(&doc);
+        let nzb_path = data_dir().join("nzb").join(format!("{jid}.nzb"));
+        if let Some(p) = nzb_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(&nzb_path, xml_out)?;
+        let job = self.with(|st| st.build_job(jid.clone(), job_name, doc, password.clone(), category, now_ms(), paused));
+        let job = self.start_adopt_check(job, &[]).await;
+        let (count, total) = (job.files.len(), job.files.iter().map(|f| f.total_bytes).sum::<u64>());
+        self.with(|st| st.jobs.push(job));
+        self.evaluate_space(None).await;
+        self.with(|st| {
+            st.log(
+                "info",
+                format!(
+                    "Hinzugefügt: {count} Dateien, {}{}",
+                    format_bytes(total as f64),
+                    if password.is_some() { ", mit Passwort" } else { "" }
+                ),
+                Some(&jid),
+            );
+            st.dirty = true;
+            st.wake();
+            st.emit(Event::Change);
+        });
+        Ok(jid)
+    }
+
+    pub async fn add_url(&self, url: &str, name: Option<String>) -> AResult<String> {
+        let u = url::Url::parse(url).map_err(|_| AppError::bad("Ungültige URL"))?;
+        if u.scheme() != "http" && u.scheme() != "https" {
+            return Err(AppError::bad("Nur http/https-Links werden unterstützt"));
+        }
+        let client = crate::http::client(Duration::from_secs(60));
+        let res = client.get(u.clone()).send().await.map_err(|e| AppError::new(502, format!("Download der NZB fehlgeschlagen: {e}")))?;
+        if !res.status().is_success() {
+            return Err(AppError::new(502, format!("Download der NZB fehlgeschlagen: HTTP {}", res.status().as_u16())));
+        }
+        if res.content_length().unwrap_or(0) > 200 * 1024 * 1024 {
+            return Err(AppError::bad("NZB ist zu groß"));
+        }
+        let cd = res.headers().get("content-disposition").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let text = res.text().await.map_err(|e| AppError::new(502, e.to_string()))?;
+        let mut fname = name.filter(|n| !n.is_empty());
+        if fname.is_none()
+            && let Some(cd) = cd {
+                fname = crate::http::content_disposition_filename(&cd);
+            }
+        let fname = fname.unwrap_or_else(|| {
+            let last = u.path_segments().and_then(|mut s| s.next_back()).unwrap_or("").to_string();
+            let dec = percent_encoding::percent_decode_str(&last).decode_utf8_lossy().into_owned();
+            if dec.is_empty() { "download.nzb".into() } else { dec }
+        });
+        self.add_nzb(&text, &fname, None, None, None, false).await
+    }
+
+    // ------------------------------------------------------------ Steuerung
+    pub fn set_paused(&self, p: bool) {
+        self.with(|st| st.set_paused(p, None));
+    }
+
+    pub fn set_speed_limit(&self, bps: u64) {
+        self.0.bucket.set_rate(bps);
+        self.with(|st| {
+            st.cfg.speed_limit_bps = bps;
+            st.emit(Event::Config);
+        });
+    }
+
+    pub fn pause_job(&self, jid: &str, p: bool) -> AResult<()> {
+        self.with(|st| {
+            let j = st.get_job(jid)?;
+            j.paused = p;
+            if !p {
+                j.space_checked = false; // vor dem Weiterladen erst den Platz prüfen
+            }
+            if !j.status.is_post() {
+                j.status = if p { JobStatus::Paused } else { JobStatus::Queued };
+            }
+            st.dirty = true;
+            st.fx.push(Fx::RecheckSpace);
+            st.wake();
+            Ok(())
+        })
+    }
+
+    pub fn move_job(&self, jid: &str, index: f64) -> AResult<()> {
+        self.with(|st| {
+            let pos = st.jobs.iter().position(|x| x.id == jid).ok_or_else(|| AppError::new(404, "Job nicht gefunden"))?;
+            let j = st.jobs.remove(pos);
+            let at = if index.is_finite() { index.round().max(0.0) as usize } else { 0 };
+            let at = at.min(st.jobs.len());
+            st.jobs.insert(at, j);
+            st.dirty = true;
+            st.fx.push(Fx::RecheckSpace);
+            Ok(())
+        })
+    }
+
+    pub fn update_job(&self, jid: &str, p: &Value) -> AResult<()> {
+        self.with(|st| {
+            let j = st.get_job(jid)?;
+            if let Some(n) = p.get("name").and_then(Value::as_str)
+                && !n.trim().is_empty() {
+                    j.name = sanitize_filename(n.trim(), &j.name.clone());
+                }
+            if let Some(v) = p.get("password") {
+                j.password = match v {
+                    Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    Value::Null | Value::String(_) | Value::Bool(false) => None,
+                    other => Some(other.to_string()),
+                };
+            }
+            if let Some(v) = p.get("category") {
+                j.category = match v {
+                    Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    Value::Null | Value::String(_) | Value::Bool(false) => None,
+                    other => Some(other.to_string()),
+                };
+            }
+            st.dirty = true;
+            Ok(())
+        })
+    }
+
+    pub async fn delete_job(&self, jid: &str, delete_files: bool) -> AResult<()> {
+        let pos_ok = self.with(|st| {
+            let pos = st.jobs.iter().position(|x| x.id == jid);
+            if let Some(p) = pos {
+                st.jobs[p].deleted = true;
+            }
+            pos.is_some()
+        });
+        if !pos_ok {
+            return Err(AppError::new(404, "Job nicht gefunden"));
+        }
+        // laufende Schreibvorgänge abwarten, dann Dateien schließen
+        loop {
+            let busy = self.with(|st| st.job(jid).map(|j| j.files.iter().any(|f| f.writes > 0)).unwrap_or(false));
+            if !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let job = self.with(|st| {
+            let pos = st.jobs.iter().position(|x| x.id == jid)?;
+            let mut j = st.jobs.remove(pos);
+            st.post_queue.retain(|x| x != jid);
+            for f in j.files.iter_mut() {
+                f.handle = None;
+            }
+            Some(j)
+        });
+        let Some(job) = job else { return Ok(()) };
+        if delete_files {
+            let _ = std::fs::remove_dir_all(&job.dir);
+        }
+        let _ = std::fs::remove_file(data_dir().join("nzb").join(format!("{jid}.nzb")));
+        // Protokoll-Eintrag mit Jobnamen (der Job ist schon entfernt)
+        self.log("info", format!("[{}] Gelöscht{}", job.name, if delete_files { " (inkl. Dateien)" } else { "" }));
+        self.with(|st| {
+            st.dirty = true;
+            st.fx.push(Fx::RecheckSpace);
+        });
+        self.save_now().await;
+        Ok(())
+    }
+
+    pub fn export_nzb(&self, jid: &str) -> AResult<(String, String)> {
+        self.with(|st| {
+            let j = st.get_job(jid)?;
+            let mut doc = j.nzb.clone();
+            doc.meta.retain(|(k, _)| !k.eq_ignore_ascii_case("title"));
+            doc.meta.push(("title".into(), vec![j.name.clone()]));
+            if let Some(pw) = &j.password {
+                doc.meta.retain(|(k, _)| !k.eq_ignore_ascii_case("password"));
+                doc.meta.push(("password".into(), vec![pw.clone()]));
+            }
+            Ok((format!("{}.nzb", j.name), compat::serialize_nzb(&doc)))
+        })
+    }
+
+    pub async fn retry_history(&self, hid: &str) -> AResult<String> {
+        let h = self
+            .with(|st| st.history.iter().find(|x| x.id == hid).cloned())
+            .ok_or_else(|| AppError::new(404, "Eintrag nicht gefunden"))?;
+        let p = data_dir().join("nzb").join(format!("{hid}.nzb"));
+        if !p.exists() {
+            return Err(AppError::bad("Die NZB dieses Eintrags ist nicht mehr vorhanden"));
+        }
+        let xml = std::fs::read_to_string(&p)?;
+        self.with(|st| st.history.retain(|x| x.id != hid));
+        let nid = self.add_nzb(&xml, &format!("{}.nzb", h.name), None, None, Some(h.name.clone()), false).await?;
+        let _ = std::fs::remove_file(&p);
+        Ok(nid)
+    }
+
+    pub fn delete_history(&self, hid: Option<&str>) {
+        let removed: Vec<String> = self.with(|st| {
+            let ids: Vec<String> = st.history.iter().filter(|x| hid.is_none_or(|h| x.id == h)).map(|x| x.id.clone()).collect();
+            st.history.retain(|x| !ids.contains(&x.id));
+            st.dirty = true;
+            ids
+        });
+        for id in removed {
+            let _ = std::fs::remove_file(data_dir().join("nzb").join(format!("{id}.nzb")));
+        }
+    }
+
+    pub fn ignore_space(&self, jid: &str) -> AResult<()> {
+        self.with(|st| {
+            let j = st.get_job(jid)?;
+            j.space_ignore = true;
+            j.space_blocked = false;
+            st.log("warn", "Speicherwarnung übergangen – lade trotzdem", Some(jid));
+            st.dirty = true;
+            st.wake();
+            st.emit(Event::Change);
+            Ok(())
+        })
+    }
+
+    // ------------------------------------------------------------ Takt
+    async fn tick(&self) {
+        let save = self.with(|st| {
+            st.speed_bps = self.0.bytes_window.swap(0, Ordering::Relaxed);
+            for j in st.jobs.iter_mut() {
+                j.speed_bps = j.bytes_window;
+                j.bytes_window = 0;
+                if j.status == JobStatus::Downloading && j.active == 0 {
+                    j.status = JobStatus::Queued; // claim() setzt es wieder
+                }
+            }
+            st.emit(Event::Tick);
+            st.dirty && now_ms() - st.last_save >= 3000
+        });
+        if save {
+            self.save_now().await;
+        }
+    }
+
+    async fn check_disk(&self) {
+        let cfg = self.config();
+        let min = cfg.min_free_space_mb * 1024 * 1024;
+        if let Some(v) = compat::volume_info(Path::new(&cfg.download_dir)) {
+            let free = v.free;
+            self.with(|st| {
+                st.disk_free = Some(free);
+                if min > 0 && free < min && !st.paused {
+                    st.set_paused(true, Some(format!("Wenig freier Speicher ({})", format_bytes(free as f64))));
+                } else if st.paused
+                    && st.pause_reason.as_deref().is_some_and(|r| r.starts_with("Wenig freier Speicher"))
+                    && (free as f64) > min as f64 * 1.2
+                {
+                    st.set_paused(false, None);
+                }
+            });
+        }
+        self.evaluate_space(Some(min)).await;
+    }
+
+    /// Vorabprüfung: Reicht der Speicher für die Jobs in der Warteschlange (inkl. Entpacken)?
+    async fn evaluate_space(&self, reserve: Option<u64>) {
+        let (cfg, input, ids) = self.with(|st| {
+            let input: Vec<compat::SpaceJob> = st
+                .jobs
+                .iter()
+                .filter(|j| !j.paused && !j.deleted && !j.status.is_post() && !matches!(j.status, JobStatus::Done | JobStatus::Failed))
+                .map(|j| {
+                    let (mut remaining, mut total, mut archive) = (0u64, 0u64, 0u64);
+                    for f in j.files.iter().filter(|f| !f.skipped) {
+                        if !f.held {
+                            remaining += f.total_bytes.saturating_sub(f.done_bytes + f.failed_bytes);
+                        }
+                        if f.is_par2 {
+                            continue;
+                        }
+                        total += f.total_bytes;
+                        let n = f.final_name.as_deref().or(f.subject_name.as_deref()).or(f.yenc_name.as_deref());
+                        if compat::looks_like_archive(n) {
+                            archive += f.total_bytes;
+                        }
+                    }
+                    compat::SpaceJob {
+                        id: j.id.clone(),
+                        started: j.started.is_some(),
+                        remaining,
+                        total,
+                        archive_bytes: archive,
+                        ignore: j.space_ignore,
+                    }
+                })
+                .collect();
+            let ids: Vec<String> = st.jobs.iter().map(|j| j.id.clone()).collect();
+            (st.cfg.clone(), input, ids)
+        });
+        let reserve = reserve.unwrap_or(cfg.min_free_space_mb * 1024 * 1024);
+        let mark_checked = |me: &Engine| {
+            me.with(|st| {
+                for j in st.jobs.iter_mut().filter(|j| ids.contains(&j.id)) {
+                    j.space_checked = true;
+                }
+                st.wake();
+            })
+        };
+        let dl = compat::volume_info(Path::new(&cfg.download_dir));
+        let Some(dl) = dl else {
+            mark_checked(self);
+            return;
+        };
+        let comp = compat::volume_info(Path::new(&cfg.complete_dir));
+        let verdicts = compat::plan_space(
+            input,
+            dl.free,
+            comp.as_ref().map(|c| c.free).unwrap_or(dl.free),
+            comp.as_ref().is_none_or(|c| c.dev == dl.dev),
+            reserve,
+            cfg.post.extract,
+            cfg.post.delete_archives,
+        );
+        self.with(|st| {
+            let mut changed = false;
+            let extract = st.cfg.post.extract;
+            let (dl_dir, comp_dir) = (st.cfg.download_dir.clone(), st.cfg.complete_dir.clone());
+            let mut logs: Vec<(&'static str, String, String)> = vec![];
+            for j in st.jobs.iter_mut().filter(|j| ids.contains(&j.id)) {
+                let v = verdicts.iter().find(|v| v.id == j.id);
+                let block = v.is_some_and(|v| v.block);
+                let note = v.map(|v| {
+                    let at_dl = v.where_download;
+                    let drive = drive_root(if at_dl { &dl_dir } else { &comp_dir });
+                    let amounts = format!("benötigt ca. {}, frei {} auf {drive}", format_bytes(v.need as f64), format_bytes(v.free as f64));
+                    if v.extract_only {
+                        format!("Speicher reicht zum Laden, aber vermutlich nicht zum Entpacken ({amounts})")
+                    } else {
+                        format!("Nicht genug Speicherplatz ({amounts}{})", if extract && at_dl { ", inkl. Entpacken" } else { "" })
+                    }
+                });
+                if block && !j.space_blocked {
+                    logs.push(("warn", format!("{} – Download startet, sobald genug Platz frei ist", note.clone().unwrap_or_default()), j.id.clone()));
+                } else if !block && j.space_blocked {
+                    logs.push(("info", "Genug Speicherplatz frei – Download geht weiter".into(), j.id.clone()));
+                } else if let Some(n) = &note
+                    && !block && Some(n) != j.space_note.as_ref() && j.space_note.is_none() {
+                        logs.push(("warn", n.clone(), j.id.clone()));
+                    }
+                if block != j.space_blocked || note != j.space_note {
+                    changed = true;
+                }
+                j.space_blocked = block;
+                j.space_note = note;
+                j.space_checked = true;
+            }
+            for (l, m, id) in logs {
+                st.log(l, m, Some(&id));
+            }
+            st.wake();
+            if changed {
+                st.emit(Event::Change);
+            }
+        });
+    }
+
+    /// Nach Änderungen an der Warteschlange den Platz neu bewerten (gebündelt).
+    fn recheck_space(&self) {
+        let go = {
+            let mut st = self.0.st.lock().unwrap();
+            if st.space_pending {
+                false
+            } else {
+                st.space_pending = true;
+                true
+            }
+        };
+        if go {
+            let me = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                me.0.st.lock().unwrap().space_pending = false;
+                me.evaluate_space(None).await;
+            });
+        }
+    }
+
+    async fn scan_watch_dir(&self) {
+        let dir = self.config().watch_dir;
+        if dir.is_empty() {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !e.file_type().map(|t| t.is_file()).unwrap_or(false) || !name.to_lowercase().ends_with(".nzb") {
+                continue;
+            }
+            let p = e.path();
+            let fresh = e.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|d| d < Duration::from_secs(2));
+            if fresh {
+                continue; // wird evtl. noch geschrieben
+            }
+            let res = match std::fs::read(&p) {
+                Ok(b) => self.add_nzb(&String::from_utf8_lossy(&b), &name, None, None, None, false).await.map(|_| ()),
+                Err(e) => Err(AppError::from(e)),
+            };
+            match res {
+                Ok(()) => {
+                    let _ = std::fs::rename(&p, format!("{}.hinzugefuegt", p.display()));
+                }
+                Err(err) => {
+                    self.log("error", format!("Überwachter Ordner: {name}: {err}"));
+                    let _ = std::fs::rename(&p, format!("{}.fehler", p.display()));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ Vorhandene Dateien übernehmen
+    // Liegen von einem früheren oder abgebrochenen Versuch schon Dateien im Download-Ordner, werden
+    // sie gegen die MD5-Prüfsummen aus der par2-Indexdatei geprüft und nur bei exakter Übereinstimmung
+    // übernommen. Pro Datei wird dafür nur der erste Artikel geladen (erste 16 KiB = par2-Kennung).
+    fn find_adopt_dirs(&self, job: &Job, also_used: &[PathBuf]) -> Vec<PathBuf> {
+        let (download_dir, mut used): (String, HashSet<String>) = {
+            let st = self.0.st.lock().unwrap();
+            (
+                st.cfg.download_dir.clone(),
+                st.jobs.iter().filter(|j| j.id != job.id).map(|j| path_key(&j.dir)).collect(),
+            )
+        };
+        used.extend(also_used.iter().map(|p| path_key(p)));
+        used.remove(&path_key(&job.dir));
+        let has_files = |d: &Path| {
+            std::fs::read_dir(d)
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        e.file_type().map(|t| t.is_file()).unwrap_or(false) && !e.file_name().to_string_lossy().ends_with(".neobinz-part")
+                    })
+                })
+                .unwrap_or(false)
+        };
+        let mut out = vec![];
+        if has_files(&job.dir) {
+            out.push(job.dir.clone());
+        }
+        let lname = job.name.to_lowercase();
+        if let Ok(rd) = std::fs::read_dir(&download_dir) {
+            for e in rd.flatten() {
+                if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                if n != lname && !n.starts_with(&format!("{lname}.")) {
+                    continue;
+                }
+                let d = e.path();
+                if path_key(&d) == path_key(&job.dir) || used.contains(&path_key(&d)) {
+                    continue;
+                }
+                if has_files(&d) {
+                    out.push(d);
+                }
+            }
+        }
+        out
+    }
+
+    fn existing_files_of(job: &mut Job) -> Vec<(PathBuf, u64)> {
+        if let Some(e) = &job.existing {
+            return e.clone();
+        }
+        let (dirs, own) = Self::existing_scan_input(job);
+        let list = Self::scan_existing(&dirs, &own);
+        job.existing = Some(list.clone());
+        list
+    }
+
+    fn existing_scan_input(job: &Job) -> (Vec<PathBuf>, HashSet<String>) {
+        let own: HashSet<String> =
+            job.files.iter().filter(|f| f.finished).filter_map(|f| f.final_name.as_ref()).map(|n| path_key(&job.dir.join(n))).collect();
+        (job.adopt_dirs.clone(), own)
+    }
+
+    /// Liest die Übernahme-Ordner (Dateisystem – nicht unter der Engine-Sperre aufrufen).
+    fn scan_existing(dirs: &[PathBuf], own: &HashSet<String>) -> Vec<(PathBuf, u64)> {
+        let mut list = vec![];
+        for d in dirs {
+            let Ok(rd) = std::fs::read_dir(d) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !e.file_type().map(|t| t.is_file()).unwrap_or(false) || name.ends_with(".neobinz-part") {
+                    continue;
+                }
+                let p = e.path();
+                if own.contains(&path_key(&p)) {
+                    continue;
+                }
+                if let Ok(m) = e.metadata() {
+                    list.push((p, m.len()));
+                }
+            }
+        }
+        list
+    }
+
+    /// Prüft vor dem Einreihen (bzw. beim Wiederherstellen), ob schon Dateien vorliegen.
+    async fn start_adopt_check(&self, mut job: Job, also_used: &[PathBuf]) -> Job {
+        job.adopt_dirs = self.find_adopt_dirs(&job, also_used);
+        if job.adopt_dirs.is_empty() {
+            return job;
+        }
+        // par2-Dateien des früheren Versuchs liefern die Prüfsummen (auch bei verschleierten Namen)
+        for (p, _) in Self::existing_files_of(&mut job) {
+            if !compat::is_par2_file(&p) {
+                continue;
+            }
+            if let Ok(entries) = compat::parse_par2_file(&p) {
+                State::add_entries(&mut job, entries);
+            }
+        }
+        if job.par2_entries.as_ref().is_none_or(|e| e.is_empty()) && !job.files.iter().any(|f| f.is_par2 && !f.is_recovery) {
+            job.adopt_dirs.clear();
+            job.existing = None;
+            return job;
+        }
+        let mut n = 0;
+        for f in job.files.iter_mut() {
+            if f.is_par2 || f.finished || f.held || f.skipped || f.seg_done > 0 || f.seg_failed > 0 {
+                continue;
+            }
+            f.checking = true;
+            n += 1;
+        }
+        if n > 0 {
+            job.check_total = n;
+            State::check_message(&mut job);
+            let dirs: Vec<String> = job.adopt_dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect();
+            let msg = format!("Vorhandene Dateien gefunden ({}) – sie werden per par2-Prüfsumme geprüft statt neu geladen", dirs.join(", "));
+            job.log.push_back(format!("{} {}", local_time(), msg));
+            let full = format!("[{}] {}", job.name, msg);
+            self.with(|st| {
+                let e = LogEntry { time: now_ms(), level: "info", msg: full };
+                st.logs.push_back(e.clone());
+                st.emit(Event::Log(e));
+            });
+        }
+        job
+    }
+
+    async fn on_index_done(&self, jid: &str) {
+        let todo = self.with(|st| {
+            let j = st.job_mut(jid)?;
+            if j.adopt_dirs.is_empty() || !j.files.iter().any(|f| f.checking) {
+                return None;
+            }
+            let index: Vec<&JobFile> = j.files.iter().filter(|f| f.is_par2 && !f.is_recovery).collect();
+            if !index.iter().all(|f| f.finished) {
+                return None;
+            }
+            let paths: Vec<PathBuf> = index.iter().filter_map(|f| f.final_name.as_ref()).map(|n| j.dir.join(n)).collect();
+            Some(paths)
+        });
+        let Some(paths) = todo else { return };
+        let mut found = vec![];
+        for p in paths {
+            if let Ok(e) = compat::parse_par2_file(&p) {
+                found.push(e);
+            }
+        }
+        let checking: Vec<usize> = self.with(|st| {
+            let Some(j) = st.job_mut(jid) else { return vec![] };
+            for e in found {
+                State::add_entries(j, e);
+            }
+            if j.par2_entries.is_none() {
+                j.par2_entries = Some(vec![]);
+            }
+            j.files.iter().enumerate().filter(|(_, f)| f.checking).map(|(i, _)| i).collect()
+        });
+        for fi in checking {
+            // ein Fehler bei einer Datei darf den Abschluss des Jobs nicht blockieren
+            if let Err(e) = self.try_adopt(jid, fi).await {
+                self.log_job("warn", format!("Prüfung vorhandener Datei: {e}"), jid);
+                self.with(|st| st.end_check(jid, fi));
+            }
+        }
+    }
+
+    fn try_adopt<'a>(&'a self, jid: &'a str, fi: usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = AResult<()>> + Send + 'a>> {
+        Box::pin(self.try_adopt_impl(jid, fi))
+    }
+
+    async fn try_adopt_impl(&self, jid: &str, fi: usize) -> AResult<()> {
+        enum Step {
+            Stop,
+            End,
+            Go(PathBuf, Vec<Par2FileEntry>),
+        }
+        let step = self.with(|st| {
+            let Some(j) = st.job_mut(jid) else { return Step::Stop };
+            let deleted = j.deleted;
+            let index_pending = State::index_pending(j);
+            let has_entries = j.par2_entries.is_some();
+            let f = &mut j.files[fi];
+            if !f.checking || f.finished || deleted {
+                return Step::Stop;
+            }
+            if f.adopt_busy {
+                f.adopt_again = true;
+                return Step::Stop;
+            }
+            if f.status[0] == FAILED {
+                return Step::End;
+            }
+            if f.status[0] != DONE {
+                return Step::Stop; // auf Segment 0 warten
+            }
+            if !has_entries {
+                return if index_pending { Step::Stop } else { Step::End };
+            }
+            f.adopt_busy = true;
+            let part = Self::part_path(&j.dir, f.index);
+            Step::Go(part, j.par2_entries.clone().unwrap_or_default())
+        });
+        let (part, entries) = match step {
+            Step::Stop => return Ok(()),
+            Step::End => {
+                self.with(|st| st.end_check(jid, fi));
+                return Ok(());
+            }
+            Step::Go(p, e) => (p, e),
+        };
+        let result = self.try_adopt_inner(jid, fi, &part, &entries).await;
+        let again = self.with(|st| {
+            let Some(j) = st.job_mut(jid) else { return false };
+            let f = &mut j.files[fi];
+            f.adopt_busy = false;
+            std::mem::take(&mut f.adopt_again)
+        });
+        if again {
+            let me = self.clone();
+            let j = jid.to_string();
+            tokio::spawn(async move {
+                if let Err(e) = me.try_adopt(&j, fi).await {
+                    me.log_job("warn", format!("Prüfung vorhandener Datei: {e}"), &j);
+                    me.with(|st| st.end_check(&j, fi));
+                }
+            });
+        }
+        result
+    }
+
+    async fn try_adopt_inner(&self, jid: &str, fi: usize, part: &Path, entries: &[Par2FileEntry]) -> AResult<()> {
+        self.wait_writes(jid, fi).await;
+        let finished = self.with(|st| st.job(jid).map(|j| j.files[fi].finished).unwrap_or(true));
+        if finished {
+            self.with(|st| st.end_check(jid, fi));
+            return Ok(());
+        }
+        // Kennung der Datei aus dem ersten Artikel: MD5 der ersten 16 KiB
+        let p = part.to_path_buf();
+        let head = tokio::task::spawn_blocking(move || read_head(&p, 16384)).await.map_err(|e| AppError::internal(e.to_string()))??;
+        let n = head.len() as u64;
+        let h16 = if n >= 16384 { Some(md5_hex(&head)) } else { None };
+        let matches: Vec<&Par2FileEntry> = entries
+            .iter()
+            .filter(|e| {
+                if e.size >= 16384 {
+                    h16.as_deref() == Some(e.md5_16k.as_str())
+                } else {
+                    n >= e.size && md5_hex(&head[..e.size as usize]) == e.md5_16k
+                }
+            })
+            .collect();
+        for e in matches {
+            let cached = self.with(|st| st.job(jid).map(|j| j.existing.clone().ok_or_else(|| Self::existing_scan_input(j))));
+            let list = match cached {
+                None => Vec::new(),
+                Some(Ok(l)) => l,
+                Some(Err((dirs, own))) => {
+                    // Ordner außerhalb der Sperre lesen (langsame Laufwerke blockieren sonst alles)
+                    let l = tokio::task::spawn_blocking(move || Self::scan_existing(&dirs, &own)).await.unwrap_or_default();
+                    self.with(|st| st.job_mut(jid).map(|j| j.existing.get_or_insert(l).clone()).unwrap_or_default())
+                }
+            };
+            let mut cands: Vec<PathBuf> = list.iter().filter(|(_, s)| *s == e.size).map(|(p, _)| p.clone()).collect();
+            cands.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy() != e.name).unwrap_or(true));
+            for c in cands {
+                let (c2, e16, emd5) = (c.clone(), e.md5_16k.clone(), e.md5.clone());
+                let ok = tokio::task::spawn_blocking(move || {
+                    let Ok((m16, _)) = compat::md5_first_16k(&c2) else { return false };
+                    if m16 != e16 {
+                        return false;
+                    }
+                    md5_file(&c2).map(|m| m == emd5).unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+                if !ok {
+                    continue;
+                }
+                let still = self.with(|st| st.job(jid).is_some_and(|j| !j.deleted && j.files[fi].checking));
+                if !still {
+                    return Ok(());
+                }
+                self.adopt_file(jid, fi, e, &c).await?;
+                self.with(|st| {
+                    if let Some(j) = st.job_mut(jid)
+                        && let Some(list) = j.existing.as_mut() {
+                            list.retain(|(p, _)| p != &c);
+                        }
+                });
+                return Ok(());
+            }
+        }
+        // sonst auf den par2-Index der NZB warten
+        self.with(|st| {
+            let pending = st.job(jid).map(State::index_pending).unwrap_or(false);
+            if !pending {
+                st.end_check(jid, fi);
+            }
+        });
+        Ok(())
+    }
+
+    async fn adopt_file(&self, jid: &str, fi: usize, e: &Par2FileEntry, src: &Path) -> AResult<()> {
+        // „fertig“ erst nach dem Verschieben setzen – sonst kann die Nachbearbeitung starten, während
+        // die Datei (bei anderem Laufwerk: kopiert) noch unterwegs ist. f.checking hält den Download an.
+        let info = self.with(|st| {
+            let j = st.job_mut(jid)?;
+            let dir = j.dir.clone();
+            let f = &mut j.files[fi];
+            f.handle = None;
+            Some((dir, f.index))
+        });
+        let Some((dir, index)) = info else { return Ok(()) };
+        let _ = std::fs::remove_file(Self::part_path(&dir, index));
+        let same_dir = src.parent().map(path_key) == Some(path_key(&dir));
+        let name = if same_dir {
+            src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            std::fs::create_dir_all(&dir)?;
+            let (n, reserved) = reserve_unique_name(&dir, &sanitize_filename(&e.name, &format!("datei{index}")));
+            let (s, t) = (src.to_path_buf(), dir.join(&n));
+            tokio::task::spawn_blocking(move || move_file(&s, &t)).await.map_err(|e| AppError::internal(e.to_string()))??;
+            drop(reserved);
+            n
+        };
+        let size = e.size;
+        self.with(|st| {
+            let Some(j) = st.job_mut(jid) else { return };
+            if j.deleted {
+                return;
+            }
+            let f = &mut j.files[fi];
+            f.finished = true;
+            f.status.fill(DONE);
+            f.seg_done = f.status.len();
+            f.done_bytes = f.total_bytes;
+            f.seg_failed = 0;
+            f.failed_bytes = 0;
+            f.crc_errors = 0;
+            f.file_size = Some(size);
+            f.final_name = Some(name.clone());
+            f.md5ok = true;
+            j.retry.retain(|(x, _)| *x != fi);
+            st.log("info", format!("{name}: schon vorhanden und per MD5 bestätigt – wird nicht neu geladen"), Some(jid));
+            st.end_check(jid, fi);
+            st.check_job_progress(jid);
+        });
+        Ok(())
+    }
+
+    /// Nach erfolgreichem Abschluss: Ordner früherer Versuche, in denen nur noch par2-Dateien liegen,
+    /// wegräumen (nur wenn par2-Dateien ohnehin gelöscht werden sollen).
+    async fn cleanup_adopt_leftovers(&self, jid: &str, adopt: &[PathBuf], job_dir: &Path) {
+        for d in adopt {
+            if path_key(d) == path_key(job_dir) {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(d) else { continue };
+            let mut files = vec![];
+            let mut only_par2 = true;
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let p = e.path();
+                let Ok(ft) = e.file_type() else { continue };
+                if !ft.is_file() {
+                    only_par2 = false;
+                    break;
+                }
+                if n.ends_with(".neobinz-part") || n.to_lowercase().ends_with(".par2") || compat::is_par2_file(&p) {
+                    files.push(p);
+                } else {
+                    only_par2 = false;
+                    break;
+                }
+            }
+            if !only_par2 {
+                continue;
+            }
+            for p in &files {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_dir(d);
+            if !files.is_empty() {
+                // Job ist schon aus der Liste entfernt: Name aus der Historie
+                let name = self.with(|st| st.history.iter().find(|h| h.id == jid).map(|h| h.name.clone())).unwrap_or_default();
+                self.log("info", format!("[{name}] Reste des früheren Versuchs entfernt ({} par2-Dateien in {})", files.len(), d.display()));
+            }
+        }
+    }
+
+    /// Leere Ordner früherer Versuche entfernen (nur wenn wirklich leer).
+    async fn cleanup_adopt_dirs(&self, jid: &str) {
+        let Some((dirs, own)) = self.with(|st| st.job(jid).map(|j| (j.adopt_dirs.clone(), j.dir.clone()))) else { return };
+        for d in dirs {
+            if path_key(&d) == path_key(&own) {
+                continue;
+            }
+            if std::fs::read_dir(&d).map(|mut r| r.next().is_none()).unwrap_or(false) {
+                let _ = std::fs::remove_dir(&d);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ Persistenz
+    pub async fn save_now(&self) {
+        let _g = self.0.save_lock.lock().await;
+        let (queue, history) = self.with(|st| {
+            st.dirty = false;
+            st.last_save = now_ms();
+            (st.snapshot_queue(), serde_json::to_value(&st.history).unwrap_or(Value::Array(vec![])))
+        });
+        let dir = data_dir();
+        let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            write_json_atomic(&dir.join("queue.json"), &queue)?;
+            write_json_atomic(&dir.join("history.json"), &history)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.log("error", format!("Speichern fehlgeschlagen: {e}")),
+            Err(e) => self.log("error", format!("Speichern fehlgeschlagen: {e}")),
+        }
+    }
+
+    async fn load_state(&self) {
+        let dir = data_dir();
+        if let Some(Value::Array(h)) = nb_core::config::read_json(&dir.join("history.json")) {
+            let hist: Vec<HistoryView> = h.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
+            self.with(|st| st.history = hist);
+        }
+        let Some(q) = nb_core::config::read_json(&dir.join("queue.json")) else { return };
+        let Some(jobs) = q.get("jobs").and_then(Value::as_array) else { return };
+        let all_dirs: Vec<PathBuf> = jobs.iter().filter_map(|j| j.get("dir").and_then(Value::as_str)).map(PathBuf::from).collect();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        for sj in jobs {
+            let sname = sj.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            match self.restore_job(sj, &dir, &all_dirs, &b64).await {
+                Ok(()) => {}
+                Err(e) => self.log("error", format!("Job „{sname}“ konnte nicht wiederhergestellt werden: {e}")),
+            }
+        }
+        if q.get("paused").and_then(Value::as_bool) == Some(true) {
+            self.with(|st| st.paused = true);
+        }
+    }
+
+    async fn restore_job(&self, sj: &Value, dir: &Path, all_dirs: &[PathBuf], b64: &base64::engine::GeneralPurpose) -> AResult<()> {
+        let s = |k: &str| sj.get(k).and_then(Value::as_str).map(str::to_string);
+        let id = s("id").ok_or_else(|| AppError::bad("ID fehlt"))?;
+        let xml = std::fs::read_to_string(dir.join("nzb").join(format!("{id}.nzb")))?;
+        let doc = compat::parse_nzb(&xml).map_err(AppError::bad)?;
+        let paused = sj.get("paused").and_then(Value::as_bool).unwrap_or(false);
+        let added = sj.get("added").and_then(Value::as_i64).unwrap_or_else(now_ms);
+        let mut job = self.with(|st| st.build_job(id.clone(), s("name").unwrap_or_default(), doc, s("password"), s("category"), added, paused));
+        if let Some(d) = s("dir") {
+            job.dir = PathBuf::from(d);
+        }
+        job.started = sj.get("started").and_then(Value::as_i64);
+        let flag = |k: &str| sj.get(k).and_then(Value::as_bool).unwrap_or(false);
+        job.recovery_unheld = flag("recoveryUnheld");
+        job.post_retried = flag("postRetried");
+        job.space_ignore = flag("spaceIgnore");
+        let empty = vec![];
+        for sf in sj.get("files").and_then(Value::as_array).unwrap_or(&empty) {
+            let Some(idx) = sf.get("index").and_then(Value::as_u64) else { continue };
+            let Some(fi) = job.files.iter().position(|f| f.index as u64 == idx) else { continue };
+            let jdir = job.dir.clone();
+            let f = &mut job.files[fi];
+            f.yenc_name = sf.get("yencName").and_then(Value::as_str).map(str::to_string);
+            f.file_size = sf.get("fileSize").and_then(Value::as_u64);
+            f.held = sf.get("held").and_then(Value::as_bool).unwrap_or(false);
+            f.skipped = sf.get("skipped").and_then(Value::as_bool).unwrap_or(false);
+            f.finished = sf.get("finished").and_then(Value::as_bool).unwrap_or(false);
+            f.final_name = sf.get("finalName").and_then(Value::as_str).map(str::to_string);
+            f.crc_errors = sf.get("crcErrors").and_then(Value::as_u64).unwrap_or(0) as u32;
+            f.md5ok = sf.get("md5ok").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(st) = sf.get("status").and_then(Value::as_str).and_then(|t| b64.decode(t).ok())
+                && st.len() == f.status.len() {
+                    f.status.copy_from_slice(&st);
+                }
+            if let Some(tr) = sf.get("tried").and_then(Value::as_str).and_then(|t| b64.decode(t).ok())
+                && tr.len() == f.tried.len() * 4 {
+                    for (i, c) in tr.as_chunks::<4>().0.iter().enumerate() {
+                        f.tried[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                }
+            // Wurde eine Teildatei gelöscht? Dann alle „fertig“-Segmente zurücksetzen
+            if !f.finished && !Self::part_path(&jdir, f.index).exists() {
+                // Absturz zwischen Umbenennen und Speichern? Dann liegt die fertige Datei schon da.
+                let nm = choose_name(f);
+                let size = std::fs::metadata(jdir.join(&nm)).map(|m| m.len()).ok();
+                if f.file_size.is_some() && size == f.file_size {
+                    for x in f.status.iter_mut() {
+                        if *x != FAILED {
+                            *x = DONE;
+                        }
+                    }
+                    f.finished = true;
+                    f.final_name = Some(nm);
+                } else {
+                    f.status.fill(PENDING);
+                }
+            }
+            for s in 0..f.status.len() {
+                let b = f.nzb.segments[s].bytes;
+                match f.status[s] {
+                    DONE => {
+                        f.seg_done += 1;
+                        f.done_bytes += b;
+                    }
+                    FAILED => {
+                        f.seg_failed += 1;
+                        f.failed_bytes += b;
+                    }
+                    _ => {
+                        f.status[s] = PENDING;
+                        if f.tried[s] != 0 {
+                            job.retry.push((fi, s));
+                        }
+                    }
+                }
+            }
+        }
+        if job.paused {
+            job.status = JobStatus::Paused;
+        }
+        let job = self.start_adopt_check(job, all_dirs).await;
+        let index_done = job.files.iter().any(|x| x.is_par2 && !x.is_recovery) && job.files.iter().all(|x| !x.is_par2 || x.is_recovery || x.finished);
+        self.with(|st| st.jobs.push(job));
+        if index_done {
+            self.on_index_done(&id).await;
+        }
+        Ok(())
+    }
+}
+
+/// Fehlerarten beim Laden eines Artikels.
+pub enum WorkErr {
+    /// Artikel fehlt/defekt auf diesem Server (430/423, Dekodierfehler)
+    NotFound,
+    /// Verbindungs-/Protokollfehler
+    Conn { msg: String, code: Option<u16>, limit: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_names() {
+        assert!(is_recovery_name("film.vol00+01.par2"));
+        assert!(is_recovery_name("film.vol003-007.par2"));
+        assert!(!is_recovery_name("film.par2"));
+        assert!(!is_recovery_name("film.volx+01.par2"));
+    }
+
+    #[test]
+    fn obfuscation() {
+        assert!(looks_obfuscated("0123456789abcdef0123.mkv"));
+        assert!(looks_obfuscated("noextension"));
+        assert!(!looks_obfuscated("Film.2024.mkv"));
+        assert!(looks_obfuscated("datei.toolongext"));
+    }
+
+    #[test]
+    fn unique_names() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(reserve_unique_name(d.path(), "a.txt").0, "a.txt");
+        std::fs::write(d.path().join("a.txt"), b"x").unwrap();
+        assert_eq!(reserve_unique_name(d.path(), "a.txt").0, "a (1).txt");
+        // gleichzeitig vergebene Namen kollidieren nicht
+        let (n1, _r1) = reserve_unique_name(d.path(), "b.rar");
+        let (n2, r2) = reserve_unique_name(d.path(), "b.rar");
+        assert_eq!((n1.as_str(), n2.as_str()), ("b.rar", "b (1).rar"));
+        drop(r2);
+        assert_eq!(reserve_unique_name(d.path(), "b.rar").0, "b (1).rar");
+        std::fs::create_dir(d.path().join("x")).unwrap();
+        assert_eq!(unique_dir(d.path(), "x"), d.path().join("x (1)"));
+    }
+}
+
+/// Entfernt eine Endung „.nzb“ (beliebige Schreibweise). Byteweise verglichen, damit Namen wie
+/// „Söhne“ nicht mitten in einem Umlaut geschnitten werden.
+pub fn strip_nzb_ext(name: &str) -> &str {
+    let b = name.as_bytes();
+    if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".nzb") { &name[..name.len() - 4] } else { name }
+}
+
+#[cfg(test)]
+mod nzb_ext_tests {
+    use super::strip_nzb_ext;
+    #[test]
+    fn umlaute_und_endung() {
+        assert_eq!(strip_nzb_ext("Söhne"), "Söhne");
+        assert_eq!(strip_nzb_ext("Kälte"), "Kälte");
+        assert_eq!(strip_nzb_ext("Größe.NZB"), "Größe");
+        assert_eq!(strip_nzb_ext("ö"), "ö");
+        assert_eq!(strip_nzb_ext(".nzb"), "");
+    }
+}

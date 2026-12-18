@@ -1,0 +1,20 @@
+[package]
+name = "nb-par2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+md-5.workspace = true
+hex.workspace = true
+regex.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rand.workspace = true

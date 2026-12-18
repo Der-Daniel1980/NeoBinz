@@ -1,0 +1,381 @@
+//! Konfiguration laden, prüfen und atomar speichern (kompatibel zu config.json der Node-Ausgabe).
+use crate::types::*;
+use crate::util::new_id;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+
+fn home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(p) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(p);
+        }
+    }
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn home() -> PathBuf {
+    home_dir()
+}
+
+/// Datenordner: NEOBINZ_HOME, sonst %APPDATA%\NeoBinz bzw. ~/.config/neobinz
+pub fn data_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("NEOBINZ_HOME").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
+        base.join("NeoBinz")
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".config"));
+        base.join("neobinz")
+    }
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut b = vec![0u8; bytes];
+    rand::fill(&mut b[..]);
+    hex::encode(b)
+}
+
+pub fn default_config() -> Config {
+    let base = home_dir().join("Downloads").join("NeoBinz");
+    Config {
+        servers: vec![],
+        indexers: vec![],
+        download_dir: base.join("unfertig").to_string_lossy().into_owned(),
+        complete_dir: base.join("fertig").to_string_lossy().into_owned(),
+        watch_dir: String::new(),
+        speed_limit_bps: 0,
+        min_free_space_mb: 1024,
+        post: PostConfig {
+            par2: true,
+            extract: true,
+            delete_archives: true,
+            delete_par2: true,
+            strip_root_folder: false,
+            script: String::new(),
+        },
+        tools: ToolPaths::default(),
+        ui: UiConfig {
+            language: "de".into(),
+            host: "127.0.0.1".into(),
+            port: 6790,
+            api_key: random_hex(16),
+            open_window: true,
+        },
+    }
+}
+
+/// Zahl wie JavaScripts Number(v): Zahl, numerischer String, bool; sonst None.
+fn num(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() { Some(0.0) } else { t.parse::<f64>().ok() }
+        }
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::Null => Some(0.0),
+        _ => None,
+    }
+}
+
+pub fn clamp_int(v: Option<&Value>, min: i64, max: i64, def: i64) -> i64 {
+    match num(v) {
+        Some(n) if n.is_finite() => (n.round() as i64).clamp(min, max),
+        _ => def,
+    }
+}
+
+fn s_or(v: Option<&Value>, d: &str) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        _ => d.to_string(),
+    }
+}
+
+/// String(v ?? d) wie in JS (Zahlen/Bools als Text).
+fn js_string(v: Option<&Value>, d: &str) -> String {
+    match v {
+        None | Some(Value::Null) => d.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn b_or(v: Option<&Value>, d: bool) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        _ => d,
+    }
+}
+
+fn not_false(v: Option<&Value>) -> bool {
+    !matches!(v, Some(Value::Bool(false)))
+}
+
+fn truncate_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn id_or_new(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        _ => new_id(),
+    }
+}
+
+pub fn normalize_indexer(s: &Value) -> IndexerConfig {
+    let g = |k: &str| s.get(k);
+    let kind = if g("type").and_then(Value::as_str) == Some("newznab") { "newznab" } else { "treasuremaps" };
+    let mut url = js_string(g("url"), "").trim().to_string();
+    if url.is_empty() && kind == "treasuremaps" {
+        url = "https://treasure-maps.com".into();
+    }
+    if !url.is_empty() {
+        let l = url.to_ascii_lowercase();
+        if !(l.starts_with("http://") || l.starts_with("https://")) {
+            url = format!("https://{url}");
+        }
+    }
+    let mut name = truncate_chars(js_string(g("name"), "").trim(), 100);
+    if name.is_empty() {
+        name = if kind == "treasuremaps" { "Treasure-Maps".into() } else { "Indexer".into() };
+    }
+    IndexerConfig {
+        id: id_or_new(g("id")),
+        name,
+        kind: kind.into(),
+        url,
+        api_key: js_string(g("apiKey"), "").trim().to_string(),
+        enabled: not_false(g("enabled")),
+    }
+}
+
+pub fn normalize_server(s: &Value) -> ServerConfig {
+    let g = |k: &str| s.get(k);
+    let ssl = not_false(g("ssl"));
+    let name_src = match g("name") {
+        Some(v) if !v.is_null() => js_string(Some(v), ""),
+        _ => js_string(g("host"), "Server"),
+    };
+    ServerConfig {
+        id: id_or_new(g("id")),
+        name: truncate_chars(&name_src, 100),
+        host: js_string(g("host"), "").trim().to_string(),
+        port: clamp_int(g("port"), 1, 65535, if ssl { 563 } else { 119 }) as u16,
+        ssl,
+        reject_unauthorized: not_false(g("rejectUnauthorized")),
+        username: js_string(g("username"), ""),
+        password: js_string(g("password"), ""),
+        connections: clamp_int(g("connections"), 1, 100, 10) as u32,
+        priority: clamp_int(g("priority"), 0, 99, 0) as u32,
+        enabled: not_false(g("enabled")),
+    }
+}
+
+fn valid_api_key(s: &str) -> bool {
+    (16..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Führt eine (teilweise) Konfiguration mit den Standardwerten zusammen und prüft Werte.
+pub fn normalize_config(input: &Value, base: &Config) -> Config {
+    let empty = Value::Object(Default::default());
+    let c = if input.is_object() { input } else { &empty };
+    let g = |k: &str| c.get(k);
+    let post = g("post").unwrap_or(&Value::Null);
+    let tools = g("tools").unwrap_or(&Value::Null);
+    let ui = g("ui").unwrap_or(&Value::Null);
+    let non_empty = |v: String, d: &str| if v.is_empty() { d.to_string() } else { v };
+    Config {
+        servers: match g("servers") {
+            Some(Value::Array(a)) => a.iter().map(normalize_server).filter(|s| !s.host.is_empty()).collect(),
+            _ => base.servers.clone(),
+        },
+        indexers: match g("indexers") {
+            Some(Value::Array(a)) => a.iter().map(normalize_indexer).collect(),
+            _ => base.indexers.clone(),
+        },
+        download_dir: non_empty(s_or(g("downloadDir"), &base.download_dir), &base.download_dir),
+        complete_dir: non_empty(s_or(g("completeDir"), &base.complete_dir), &base.complete_dir),
+        watch_dir: s_or(g("watchDir"), &base.watch_dir),
+        speed_limit_bps: clamp_int(g("speedLimitBps"), 0, 9_007_199_254_740_991, base.speed_limit_bps as i64) as u64,
+        min_free_space_mb: clamp_int(g("minFreeSpaceMB"), 0, 10_000_000, base.min_free_space_mb as i64) as u64,
+        post: PostConfig {
+            par2: b_or(post.get("par2"), base.post.par2),
+            extract: b_or(post.get("extract"), base.post.extract),
+            delete_archives: b_or(post.get("deleteArchives"), base.post.delete_archives),
+            delete_par2: b_or(post.get("deletePar2"), base.post.delete_par2),
+            strip_root_folder: b_or(post.get("stripRootFolder"), base.post.strip_root_folder),
+            script: s_or(post.get("script"), &base.post.script),
+        },
+        tools: ToolPaths {
+            par2: s_or(tools.get("par2"), &base.tools.par2),
+            seven_zip: s_or(tools.get("sevenZip"), &base.tools.seven_zip),
+            unrar: s_or(tools.get("unrar"), &base.tools.unrar),
+        },
+        ui: UiConfig {
+            language: match ui.get("language").and_then(Value::as_str) {
+                Some("en") => "en".into(),
+                Some("de") => "de".into(),
+                _ => base.ui.language.clone(),
+            },
+            host: non_empty(s_or(ui.get("host"), &base.ui.host), "127.0.0.1"),
+            port: clamp_int(ui.get("port"), 1, 65535, base.ui.port as i64) as u16,
+            api_key: match ui.get("apiKey").and_then(Value::as_str) {
+                Some(k) if valid_api_key(k) => k.to_string(),
+                _ => base.ui.api_key.clone(),
+            },
+            open_window: b_or(ui.get("openWindow"), base.ui.open_window),
+        },
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    data_dir().join("config.json")
+}
+
+/// Lädt die Konfiguration; legt sie bei Bedarf an. Kaputte Dateien werden gesichert, nicht still überschrieben.
+pub fn load_config() -> Config {
+    let p = config_path();
+    if !p.exists() {
+        let c = default_config();
+        let _ = save_config(&c);
+        return c;
+    }
+    let base = default_config();
+    let parsed = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let Some(v) = parsed {
+        return normalize_config(&v, &base);
+    }
+    let kaputt = PathBuf::from(format!("{}.kaputt", p.display()));
+    let _ = std::fs::copy(&p, &kaputt);
+    let bak = PathBuf::from(format!("{}.bak", p.display()));
+    match std::fs::read_to_string(&bak).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        Some(v) => normalize_config(&v, &base),
+        None => base,
+    }
+}
+
+static WRITE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomar schreiben (tmp + rename), vorherige Version als .bak behalten.
+/// Schreibvorgänge auf dieselbe Datei laufen nacheinander.
+pub fn write_json_atomic<T: serde::Serialize + ?Sized>(p: &Path, data: &T) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(data).map_err(std::io::Error::other)?;
+    write_text_atomic(p, &text)
+}
+
+pub fn write_text_atomic(p: &Path, text: &str) -> std::io::Result<()> {
+    let key = p.to_string_lossy().to_lowercase();
+    let lock = {
+        let mut m = WRITE_LOCKS.lock().unwrap();
+        m.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    };
+    let _g = lock.lock().unwrap();
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let tmp = PathBuf::from(format!("{}.{}.{}.tmp", p.display(), std::process::id(), seq));
+    std::fs::write(&tmp, text)?;
+    if p.exists() {
+        let _ = std::fs::copy(p, format!("{}.bak", p.display()));
+    }
+    match std::fs::rename(&tmp, p) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+pub fn save_config(c: &Config) -> std::io::Result<()> {
+    write_json_atomic(&config_path(), c)
+}
+
+/// JSON-Datei lesen; bei Fehlern die .bak versuchen.
+pub fn read_json(p: &Path) -> Option<Value> {
+    let read = |q: &Path| std::fs::read_to_string(q).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    read(p).or_else(|| read(Path::new(&format!("{}.bak", p.display()))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalizes_partial_config() {
+        let base = default_config();
+        let c = normalize_config(
+            &json!({"servers":[{"host":" news.example.com ","ssl":false,"connections":500},{"host":""}],
+                    "speedLimitBps":"1000","ui":{"language":"en","port":99999,"apiKey":"short"},
+                    "post":{"extract":false}}),
+            &base,
+        );
+        assert_eq!(c.servers.len(), 1);
+        let s = &c.servers[0];
+        assert_eq!(s.host, "news.example.com");
+        assert_eq!(s.port, 119);
+        assert_eq!(s.connections, 100);
+        assert!(s.reject_unauthorized && s.enabled);
+        assert_eq!(c.speed_limit_bps, 1000);
+        assert_eq!(c.ui.language, "en");
+        assert_eq!(c.ui.port, 65535);
+        assert_eq!(c.ui.api_key, base.ui.api_key);
+        assert!(!c.post.extract && c.post.par2);
+    }
+
+    #[test]
+    fn indexer_defaults() {
+        let i = normalize_indexer(&json!({"url":"example.org","type":"newznab"}));
+        assert_eq!(i.url, "https://example.org");
+        assert_eq!(i.name, "Indexer");
+        let t = normalize_indexer(&json!({}));
+        assert_eq!(t.url, "https://treasure-maps.com");
+        assert_eq!(t.kind, "treasuremaps");
+    }
+
+    #[test]
+    fn json_roundtrip_is_camel_case() {
+        let c = default_config();
+        let v = serde_json::to_value(&c).unwrap();
+        assert!(v.get("downloadDir").is_some());
+        assert!(v.get("minFreeSpaceMB").is_some());
+        assert!(v["ui"].get("openWindow").is_some());
+        assert_eq!(normalize_config(&v, &default_config()), c);
+    }
+
+    #[test]
+    fn atomic_write_keeps_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.json");
+        write_json_atomic(&p, &json!({"a":1})).unwrap();
+        write_json_atomic(&p, &json!({"a":2})).unwrap();
+        assert_eq!(read_json(&p).unwrap()["a"], 2);
+        assert_eq!(read_json(&d.path().join("x.json.bak")).unwrap()["a"], 1);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let p = p.clone();
+                s.spawn(move || write_json_atomic(&p, &json!({"i":i})).unwrap());
+            }
+        });
+        assert!(read_json(&p).unwrap().get("i").is_some());
+    }
+}

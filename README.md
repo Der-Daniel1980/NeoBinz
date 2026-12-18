@@ -9,19 +9,29 @@ Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux** – Nachfol
 - **Mehrkern-Nutzung:** yEnc-Dekodierung parallel auf mehreren Kernen, par2 mit allen Kernen (`-t`) und
   mehreren Dateien parallel (`-T`), 7-Zip mit `-mmt`. Nachbearbeitung läuft parallel zum nächsten Download.
 - Passwort aus NZB (`<meta type="password">`) oder aus dem Dateinamen (`Name{{passwort}}.nzb`).
-- Moderne TLS-Verbindung über Node.js (kein veraltetes OpenSSL 1.0.2 wie bei Alt.Binz).
+- Moderne TLS-Verbindung (rustls bzw. Node.js – kein veraltetes OpenSSL 1.0.2 wie bei Alt.Binz).
 - **NZB-Monkey-Integration** über eine SABnzbd-kompatible Schnittstelle.
+
+## Zwei Ausgaben: Rust (empfohlen) und Node
+
+Ab Version 0.4.0 gibt es NeoBinz als **Rust-Programm**: eine einzige ausführbare Datei, keine
+Node-Laufzeit, schneller Start und wenig Speicher. Oberfläche, Bedienung, HTTP-API, NZB-Monkey-
+und KI-Schnittstelle sind identisch; beide Ausgaben nutzen denselben Datenordner (Einstellungen,
+Warteschlange und Verlauf werden übernommen). Die Installationspakete ab 0.4.0 enthalten die
+Rust-Ausgabe; der Node-Quelltext unter `src/` bleibt als Referenz und für Entwicklung erhalten.
+Quelltext der Rust-Ausgabe: [`rust/`](rust/) (Cargo-Workspace).
 
 ## Installation
 
-**Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; Node.js, par2 (mehrkernfähig) und 7-Zip sind enthalten. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
+**Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; par2 (mehrkernfähig), 7-Zip und NZB-Monkey sind enthalten. Eine vorhandene Installation (auch die Node-Ausgabe) wird ersetzt, Einstellungen und Warteschlange bleiben. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
 Beim ersten Start übernimmt NeoBinz vorhandene **Alt.Binz-Einstellungen** (Ordner, Nachbearbeitung, Server – ohne Passwörter). Die Passwörter trägst du unter *Einstellungen → Server* selbst ein.
 
 **Linux (x86_64):**
 - Debian/Ubuntu/Mint: `sudo apt install ./neobinz_<Version>_amd64.deb` (installiert nach `/opt/neobinz`, zieht par2 und 7-Zip als Empfehlung mit)
 - andere Distributionen: `tar xzf neobinz-<Version>-linux-x64.tar.gz && ./neobinz-<Version>-linux-x64/install.sh` (ohne root nach `~/.local`; par2/7-Zip über die Paketverwaltung installieren)
 
-**Pakete selbst bauen:** Windows: `powershell -ExecutionPolicy Bypass -File build\build-windows.ps1` → `dist\NeoBinz-Setup-<Version>.exe`. Linux (auch in WSL): `sh build/linux/build-linux.sh --download` → `.deb` und `.tar.gz` in `dist/` (lädt die Node-Laufzeit von nodejs.org und prüft die Prüfsumme).
+**Pakete selbst bauen (Rust):** Windows: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1` → `dist\NeoBinz-Setup-<Version>.exe`. Linux (auch in WSL): `sh build/linux/build-linux-rust.sh` → `.deb` und `.tar.gz` in `dist/`. Beide bauen über die Rust-Werkzeugkette in WSL (`rust/tools/cargo.sh`, `cargo-win.sh`; Linker zig, glibc ≥ 2.28).
+**Node-Ausgabe:** `build\build-windows.ps1` bzw. `build/linux/build-linux.sh --download` (mit mitgelieferter Node-Laufzeit).
 
 ## Voraussetzungen
 
@@ -104,8 +114,9 @@ Geschwindigkeitslimit. Der Assistent sieht keine Passwörter oder API-Schlüssel
 
 Den fertigen Einrichtungsbefehl zeigt *Einstellungen → Integration → KI-Zugriff* (mit Kopieren-Knopf):
 
-- Claude Code: `claude mcp add --scope user neobinz -- <node> <Programmordner>/app/src/main.ts --mcp`
-- Claude Desktop und andere Clients: `{"mcpServers":{"neobinz":{"command":"<node>","args":["…/src/main.ts","--mcp"]}}}`
+- Claude Code (Rust-Ausgabe): `claude mcp add --scope user neobinz -- "<Programmordner>\NeoBinz.exe" --mcp`
+- Claude Desktop und andere Clients: `{"mcpServers":{"neobinz":{"command":"…/NeoBinz.exe","args":["--mcp"]}}}`
+- Node-Ausgabe: `<node> <Programmordner>/app/src/main.ts --mcp`
 
 Läuft NeoBinz gerade nicht, startet die Schnittstelle es im Hintergrund (ohne Fenster).
 
@@ -138,7 +149,10 @@ Läuft NeoBinz gerade nicht, startet die Schnittstelle es im Hintergrund (ohne F
 ## Entwicklung
 
 ```
-node --test "tests/*.test.ts"     # 95 Tests inkl. End-to-End mit Mock-Usenet-Server
+node --test "tests/*.test.ts"     # Node-Ausgabe, inkl. End-to-End mit Mock-Usenet-Server
+wsl -e bash rust/tools/cargo.sh dev test --workspace       # Rust, Linux
+wsl -e bash rust/tools/cargo-win.sh dev test --workspace   # Rust, als Windows-Programme
+$env:NEOBINZ_BIN="…\neobinz.exe"; node --test tests/rust-binary.test.ts   # Black-Box-Test des Rust-Programms
 node tests/ui-mock-server.ts      # Oberfläche mit Beispieldaten auf Port 6799
 ```
 

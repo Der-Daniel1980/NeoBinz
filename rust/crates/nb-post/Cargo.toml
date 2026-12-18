@@ -1,0 +1,30 @@
+[package]
+name = "nb-post"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-core.workspace = true
+nb-par2.workspace = true
+tokio.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+md-5.workspace = true
+
+# Testprogramm, das sich selbst als Fake-7z/Fake-Skript startet (eigener main ohne libtest).
+[[test]]
+name = "fake_tools"
+harness = false

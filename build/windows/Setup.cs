@@ -122,7 +122,34 @@ static class Setup
         }
         catch { }
         for (int i = 0; i < 40 && Ping(port); i++) Thread.Sleep(250);
-        Thread.Sleep(500); // node.exe Zeit geben, Dateien freizugeben
+        // Programm speichert beim Beenden noch die Warteschlange und gibt dann seine Sperrdatei frei
+        var lockWait = Stopwatch.StartNew();
+        while (File.Exists(Path.Combine(DataDir, "neobinz.lock")) && lockWait.ElapsedMilliseconds < 15000) Thread.Sleep(250);
+        WaitForExit("node", 3000, true);
+        Thread.Sleep(500); // Zeit geben, Dateien freizugeben
+    }
+
+    /// Wartet, bis Prozesse dieses Namens (nur aus dem NeoBinz-Programmordner, falls onlyOurs) beendet sind.
+    static void WaitForExit(string name, int ms, bool onlyOurs = false)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < ms)
+        {
+            bool any = false;
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                try
+                {
+                    if (p.Id == Process.GetCurrentProcess().Id) continue;
+                    if (onlyOurs && p.MainModule.FileName.IndexOf(@"\NeoBinz\", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    any = true;
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+            if (!any) return;
+            Thread.Sleep(250);
+        }
     }
 
 #if !UNINSTALLER
@@ -133,10 +160,18 @@ static class Setup
         string dir = Path.GetFullPath(o.Dir);
         Directory.CreateDirectory(dir);
         // alte Programmdateien ersetzen (Benutzerdaten liegen in %APPDATA%\NeoBinz und bleiben)
-        foreach (string sub in new[] { "app", "runtime" })
+        foreach (string sub in new[] { "app", "runtime", "tools" })
         {
             string p = Path.Combine(dir, sub);
             if (Directory.Exists(p)) { log("Entferne alte Version: " + sub); DeleteDirRetry(p); }
+        }
+        // Eine laufende neobinz.exe (z. B. die KI-Schnittstelle --mcp) sperrt die Datei – umbenennen geht trotzdem.
+        foreach (string old in Directory.GetFiles(dir, "*.alt-*")) { try { File.Delete(old); } catch { } }
+        string mainExe = Path.Combine(dir, "NeoBinz.exe");
+        if (File.Exists(mainExe))
+        {
+            try { File.Delete(mainExe); }
+            catch (Exception) { try { File.Move(mainExe, mainExe + ".alt-" + Guid.NewGuid().ToString("N").Substring(0, 8)); } catch { } }
         }
         log("Entpacke Programmdateien …");
         using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
@@ -330,7 +365,7 @@ static class Setup
         });
         Try(errors, () =>
         {
-            foreach (string sub in new[] { "app", "runtime" }) DeleteDirRetry(Path.Combine(dir, sub));
+            foreach (string sub in new[] { "app", "runtime", "tools", "nzbmonkey" }) DeleteDirRetry(Path.Combine(dir, sub));
             foreach (string f in new[] { "NeoBinz.exe", "Uninstall.exe" })
             {
                 string p = Path.Combine(dir, f);
@@ -340,6 +375,7 @@ static class Setup
                     catch (Exception) { if (i >= 40) throw; Thread.Sleep(250); }
                 }
             }
+            foreach (string old in Directory.GetFiles(dir, "*.alt-*")) { try { File.Delete(old); } catch { } }
             if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir);
         });
         if (removeData) Try(errors, () => DeleteDirRetry(DataDir));

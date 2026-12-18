@@ -1,0 +1,43 @@
+[package]
+name = "neobinz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NeoBinz – Usenet-NZB-Downloader"
+
+[[bin]]
+name = "neobinz"
+path = "src/main.rs"
+
+[dependencies]
+nb-core.workspace = true
+nb-nzb.workspace = true
+nb-nntp.workspace = true
+nb-par2.workspace = true
+nb-post.workspace = true
+nb-indexer.workspace = true
+nb-integration.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+md-5.workspace = true
+hex.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+axum.workspace = true
+include_dir.workspace = true
+futures-util.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+
+[dev-dependencies]
+tempfile.workspace = true

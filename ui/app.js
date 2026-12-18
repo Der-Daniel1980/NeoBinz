@@ -656,7 +656,14 @@ function bindCheck(obj, key, label, after) {
   return h('label', { class: 'check' }, cb, label);
 }
 const field = (label, input, cls = '') => h('label', { class: `field ${cls}` }, h('span', { class: 'lbl' }, label), input);
-const section = (title, hint, ...kids) => h('section', { class: 'card set-section' }, h('h2', {}, title), hint ? h('p', { class: 'hint' }, hint) : null, ...kids);
+const section = (id, title, hint, ...kids) => h('section', { class: 'card set-section', id: `set-${id}`, 'data-title': title }, h('h2', {}, title), hint ? h('p', { class: 'hint' }, hint) : null, ...kids);
+/** Sprungleiste zu den Einstellungsbereichen. */
+function settingsNav(sections) {
+  return h('nav', { class: 'set-nav', 'aria-label': t('set.nav') }, ...sections.map((sec) => h('button', { class: 'chip', type: 'button', onclick: () => {
+    const top = sec.getBoundingClientRect().top + window.scrollY - (document.querySelector('.appbar')?.offsetHeight || 0) - 70;
+    window.scrollTo({ top, behavior: 'smooth' });
+  } }, sec.dataset.title)));
+}
 
 function serverCard(srv, idx) {
   const portI = bindInput(srv, 'port', { type: 'number', int: true, min: 1, max: 65535 });
@@ -686,7 +693,7 @@ function serverCard(srv, idx) {
   prio.addEventListener('change', () => { srv.priority = Number(prio.value); markDirty(); });
   return h('div', { class: `server${srv.enabled ? '' : ' off'}` },
     h('div', { class: 'server-head' }, h('strong', {}, srv.name || srv.host || t('srv.new')),
-      bindCheck(srv, 'enabled', t('srv.enabled')),
+      bindCheck(srv, 'enabled', t('srv.enabled'), (cb) => { cb.closest('.server')?.classList.toggle('off', !cb.checked); }),
       iconBtn(t('srv.delete'), '🗑', async () => {
         const ok = await dialog({ title: t('srv.delete'), danger: true, ok: t('srv.delete'), body: h('p', {}, t('srv.deleteConfirm', { name: srv.name || srv.host || '' })) });
         if (!ok) return;
@@ -696,12 +703,11 @@ function serverCard(srv, idx) {
       field(t('srv.name'), bindInput(srv, 'name', { ph: 'Mein Provider' })),
       field(t('srv.host'), bindInput(srv, 'host', { ph: 'news.example.com' })),
       field(t('srv.port'), portI),
-      h('div', { class: 'field' }, h('span', { class: 'lbl' }, ' '), sslBox),
       field(t('srv.user'), bindInput(srv, 'username')),
       field(t('srv.pass'), h('div', { class: 'inline' }, pw, eye)),
       field(t('srv.conns'), bindInput(srv, 'connections', { type: 'number', int: true, min: 1, max: 100 })),
       field(t('srv.prio'), prio),
-      h('div', { class: 'field' }, bindCheck(srv, 'rejectUnauthorized', t('srv.cert')))),
+      h('div', { class: 'checks' }, sslBox, bindCheck(srv, 'rejectUnauthorized', t('srv.cert')))),
     h('div', { class: 'server-actions' }, testBtn, res));
 }
 
@@ -925,25 +931,25 @@ function renderSettings(force) {
     rescan.disabled = false;
   } }, t('tools.rescan'));
 
-  body.replaceChildren(
-    section(t('set.servers'), t('set.serversHint'), serverList, addSrv),
-    section(t('set.indexers'), t('set.indexersHint'), h('div', {}, ...(d.indexers ||= []).map((x, i) => indexerCard(x, i))),
+  const sections = [
+    section('servers', t('set.servers'), t('set.serversHint'), serverList, addSrv),
+    section('indexers', t('set.indexers'), t('set.indexersHint'), h('div', {}, ...(d.indexers ||= []).map((x, i) => indexerCard(x, i))),
       h('div', { class: 'inline' },
         h('button', { class: 'btn', type: 'button', onclick: () => addIndexer('treasuremaps') }, `+ ${t('ix.addTm')}`),
         h('button', { class: 'btn', type: 'button', onclick: () => addIndexer('newznab') }, `+ ${t('ix.addNz')}`))),
-    section(t('set.folders'), t('set.foldersHint'),
+    section('folders', t('set.folders'), t('set.foldersHint'),
       h('div', { class: 'grid' },
         field(t('dir.download'), bindInput(d, 'downloadDir', { ph: 'C:\\Downloads\\NeoBinz\\temp' }), 'wide'),
         field(t('dir.complete'), bindInput(d, 'completeDir', { ph: 'C:\\Downloads\\NeoBinz' }), 'wide'),
         field(t('dir.watch'), bindInput(d, 'watchDir', { ph: t('dir.watchPh') }), 'wide'),
         field(t('dir.minFree'), bindInput(d, 'minFreeSpaceMB', { type: 'number', int: true, min: 0 })))),
-    section(t('set.post'), t('set.postHint'),
+    section('post', t('set.post'), t('set.postHint'),
       bindCheck(d.post, 'par2', t('post.par2')), bindCheck(d.post, 'extract', t('post.extract')),
       bindCheck(d.post, 'deleteArchives', t('post.delArchives')), bindCheck(d.post, 'deletePar2', t('post.delPar2')),
       bindCheck(d.post, 'stripRootFolder', t('post.strip')),
       field(t('post.script'), bindInput(d.post, 'script', { ph: 'myscript.sh "{dir}" "{name}" {status}' }), 'wide'),
       h('p', { class: 'hint' }, t('post.scriptHint'))),
-    section(t('set.tools'), t('set.toolsHint'),
+    section('tools', t('set.tools'), t('set.toolsHint'),
       toolRow('par2cmdline-turbo (par2)', 'par2', 'par2', ''),
       toolRow('7-Zip', 'sevenZip', 'sevenZip', ''),
       toolRow('UnRAR (optional)', 'unrar', 'unrar', ''),
@@ -952,7 +958,7 @@ function renderSettings(force) {
       h('details', { class: 'howto' }, h('summary', {}, t('tools.howLinux')),
         h('pre', {}, '# Debian/Ubuntu\nsudo apt install p7zip-full par2\n# Fedora\nsudo dnf install p7zip p7zip-plugins par2cmdline\n# Arch\nsudo pacman -S p7zip par2cmdline')),
       rescan),
-    section(t('set.integration'), t('set.integrationHint'),
+    section('integration', t('set.integration'), t('set.integrationHint'),
       h('div', {}, h('button', { class: 'btn', type: 'button', onclick: async () => {
         const r = await act('POST', '/api/integration/nzb-handler');
         if (r) { S.integrationMsg.handler = r.message || t('done'); handlerMsg.textContent = S.integrationMsg.handler; handlerMsg.className = 'testres ok'; toast(S.integrationMsg.handler, 'ok'); }
@@ -982,22 +988,23 @@ function renderSettings(force) {
         const r = await act('POST', '/api/integration/nzbmonkey', { configPath: p });
         if (r) { S.integrationMsg.mk = r.message || t('done'); mkMsg.textContent = S.integrationMsg.mk; mkMsg.className = 'testres ok'; toast(S.integrationMsg.mk, 'ok'); }
       } }, t('mk.setup')), mkMsg),
-      h('h3', { style: 'margin-top:1.2rem' }, t('ai.title')),
+      h('details', { class: 'fold' }, h('summary', {}, t('ai.title')),
       h('p', { class: 'hint' }, t('ai.explain')),
       S.mcp ? h('div', {},
         field(t('ai.claudeCode'), h('div', { class: 'inline' }, h('input', { type: 'text', value: S.mcp.claudeCode, readonly: true, class: 'mono' }), copyBtn(S.mcp.claudeCode)), 'wide'),
         field(t('ai.desktop'), h('div', { class: 'inline' }, h('textarea', { rows: 6, readonly: true, class: 'mono' }, S.mcp.desktopJson), copyBtn(S.mcp.desktopJson)), 'wide'),
-        h('p', { class: 'hint' }, t('ai.tools'))) : null,
-      h('h3', { style: 'margin-top:1.2rem' }, t('mk.manual')),
+        h('p', { class: 'hint' }, t('ai.tools'))) : null),
+      h('details', { class: 'fold' }, h('summary', {}, t('mk.manual')),
       h('div', { class: 'grid' },
         field('Host', h('div', { class: 'inline' }, h('input', { type: 'text', value: host, readonly: true }), copyBtn(host))),
         field('Port', h('div', { class: 'inline' }, h('input', { type: 'text', value: String(ui.port ?? ''), readonly: true }), copyBtn(ui.port))),
-        field('API-Key', h('div', { class: 'inline' }, h('input', { type: 'text', value: ui.apiKey || '', readonly: true }), copyBtn(ui.apiKey || ''))))),
-    section(t('set.ui'), '',
+        field('API-Key', h('div', { class: 'inline' }, h('input', { type: 'text', value: ui.apiKey || '', readonly: true }), copyBtn(ui.apiKey || '')))))),
+    section('ui', t('set.ui'), '',
       h('div', { class: 'grid' }, field(t('ui.language'), langSel), field(t('ui.port'), bindInput(ui, 'port', { type: 'number', int: true, min: 1, max: 65535 }))),
       bindCheck(ui, 'openWindow', t('ui.openWindow')),
       h('p', { class: 'hint' }, t('ui.portHint'))),
-  );
+  ];
+  body.replaceChildren(settingsNav(sections), ...sections);
   window.scrollTo(0, scrollY);
 }
 

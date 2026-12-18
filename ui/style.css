@@ -355,3 +355,21 @@ dialog::backdrop { background: rgba(10, 14, 22, .5); }
 @media (max-width: 640px) { .sr { grid-template-columns: 1fr; } .sr-actions { grid-row: auto; grid-column: 1; } }
 .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .82rem; }
 textarea.mono { width: 100%; resize: vertical; }
+
+/* ---------- Einstellungen: Sprungleiste, eingeklappte Server, Häkchenreihe ---------- */
+.set-nav {
+  position: sticky; top: 3.4rem; z-index: 10;
+  display: flex; flex-wrap: wrap; gap: .4rem; padding: .6rem 0 .8rem;
+  background: var(--bg);
+}
+.chip {
+  font: inherit; font-size: .88rem; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 999px; padding: .3rem .85rem; cursor: pointer;
+}
+.chip:hover { border-color: var(--accent); color: var(--accent); }
+.checks { display: flex; flex-wrap: wrap; gap: .3rem 1.6rem; grid-column: 1 / -1; }
+.server.off .grid, .server.off .server-actions { display: none; }
+.server.off .server-head { margin-bottom: 0; }
+details.fold { margin-top: 1.1rem; border-top: 1px solid var(--border); padding-top: .8rem; }
+details.fold > summary { cursor: pointer; font-weight: 600; font-size: 1rem; }
+details.fold[open] > summary { margin-bottom: .6rem; }
