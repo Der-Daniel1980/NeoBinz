@@ -1,7 +1,7 @@
 #!/bin/sh
 # Baut die Linux-Pakete (x86_64):
-#   dist/neobinz_<Version>_amd64.deb            – Debian/Ubuntu/Mint (apt install ./neobinz_…deb)
-#   dist/neobinz-<Version>-linux-x64.tar.gz     – alle anderen Distributionen (./install.sh, ohne root)
+#   dist/neobinz-node_<Version>_amd64.deb            – Debian/Ubuntu/Mint (apt install ./neobinz-node_…deb)
+#   dist/neobinz-node-<Version>-linux-x64.tar.gz     – alle anderen Distributionen (./install.sh, ohne root)
 # Beide enthalten eine eigene Node.js-Laufzeit, damit keine passende Node-Version installiert sein muss.
 #
 # Benötigt: sh, tar, xz, dpkg-deb (für .deb), sha256sum.
@@ -141,8 +141,8 @@ EOF
   cp "$DEB/DEBIAN/postinst" "$DEB/DEBIAN/postrm"
   chmod 755 "$DEB/DEBIAN/postinst" "$DEB/DEBIAN/postrm"
   find "$DEB" -type d -exec chmod 755 {} +
-  dpkg-deb --root-owner-group -Zxz --build "$DEB" "$OUT/neobinz_${VERSION}_amd64.deb" >/dev/null
-  echo "Fertig: $OUT/neobinz_${VERSION}_amd64.deb"
+  dpkg-deb --root-owner-group -Zxz --build "$DEB" "$OUT/neobinz-node_${VERSION}_amd64.deb" >/dev/null
+  echo "Fertig: $OUT/neobinz-node_${VERSION}_amd64.deb"
 else
   echo "dpkg-deb fehlt – .deb wird übersprungen" >&2
 fi
@@ -209,5 +209,5 @@ command -v update-desktop-database >/dev/null && update-desktop-database -q "$DA
 echo "NeoBinz wurde entfernt. Einstellungen: ${XDG_CONFIG_HOME:-$HOME/.config}/neobinz (bei Bedarf selbst löschen)."
 EOF
 chmod 755 "$TGZ/install.sh" "$TGZ/uninstall.sh"
-tar -C "$WORK" -czf "$OUT/neobinz-$VERSION-linux-x64.tar.gz" "neobinz-$VERSION-linux-x64"
-echo "Fertig: $OUT/neobinz-$VERSION-linux-x64.tar.gz"
+tar -C "$WORK" -czf "$OUT/neobinz-node-$VERSION-linux-x64.tar.gz" "neobinz-$VERSION-linux-x64"
+echo "Fertig: $OUT/neobinz-node-$VERSION-linux-x64.tar.gz"

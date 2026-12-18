@@ -31,7 +31,7 @@ Beim ersten Start übernimmt NeoBinz vorhandene **Alt.Binz-Einstellungen** (Ordn
 - andere Distributionen: `tar xzf neobinz-<Version>-linux-x64.tar.gz && ./neobinz-<Version>-linux-x64/install.sh` (ohne root nach `~/.local`; par2/7-Zip über die Paketverwaltung installieren)
 
 **Pakete selbst bauen (Rust):** Windows: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1` → `dist\NeoBinz-Setup-<Version>.exe`. Linux (auch in WSL): `sh build/linux/build-linux-rust.sh` → `.deb` und `.tar.gz` in `dist/`. Beide bauen über die Rust-Werkzeugkette in WSL (`rust/tools/cargo.sh`, `cargo-win.sh`; Linker zig, glibc ≥ 2.28).
-**Node-Ausgabe:** `build\build-windows.ps1` bzw. `build/linux/build-linux.sh --download` (mit mitgelieferter Node-Laufzeit).
+**Node-Ausgabe:** `build\build-windows.ps1` → `dist\NeoBinz-Node-Setup-<Version>.exe` bzw. `build/linux/build-linux.sh --download` → `neobinz-node_<Version>_amd64.deb` und `neobinz-node-<Version>-linux-x64.tar.gz` (mit mitgelieferter Node-Laufzeit). Die Node-Pakete erscheinen als eigenes Release (Tag `v<Version>-node`) und ersetzen bei der Installation ebenfalls eine vorhandene NeoBinz-Installation.
 
 ## Voraussetzungen
 

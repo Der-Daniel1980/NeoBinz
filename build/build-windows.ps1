@@ -1,4 +1,4 @@
-﻿# Baut dist\NeoBinz-Setup-<Version>.exe (Windows-Installer, ohne externe Build-Werkzeuge).
+﻿# Baut dist\NeoBinz-Node-Setup-<Version>.exe (Windows-Installer, ohne externe Build-Werkzeuge).
 # Benötigt: Node.js (wird als Laufzeit mitgeliefert), .NET Framework 4.x (csc.exe, in Windows enthalten),
 # optional 7-Zip (wird mitgeliefert, damit Entpacken ohne Zusatzinstallation funktioniert).
 $ErrorActionPreference = 'Stop'
@@ -75,7 +75,7 @@ $refs = '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.IO.Co
 $uninst = Join-Path $out 'Uninstall.exe'
 & $csc /nologo /optimize+ /target:winexe /define:UNINSTALLER "/out:$uninst" "/win32icon:$ico" "/win32manifest:$(Join-Path $win 'app.manifest')" @refs (Join-Path $win 'Setup.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Kompilieren von Uninstall.exe fehlgeschlagen' }
-$setup = Join-Path $root "dist\NeoBinz-Setup-$version.exe"
+$setup = Join-Path $root "dist\NeoBinz-Node-Setup-$version.exe"
 & $csc /nologo /optimize+ /target:winexe "/out:$setup" "/win32icon:$ico" "/win32manifest:$(Join-Path $win 'app.manifest')" @refs "/resource:$zip,payload.zip" "/resource:$uninst,Uninstall.exe" (Join-Path $win 'Setup.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Kompilieren von Setup.exe fehlgeschlagen' }
 
