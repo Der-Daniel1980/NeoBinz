@@ -56,5 +56,15 @@ Windows-Installer baut man also weiterhin auf einem Windows-Rechner oder lässt 
 
 ## Einstellungen mitnehmen
 Die eigenen NeoBinz-Einstellungen (Server, Passwörter, Indexer-Schlüssel) sind **nicht** im Repo. Sie stehen in
-`config.json` im Datenordner (Windows `%APPDATA%\NeoBinz`, Linux `~/.config/neobinz`). Ordnerangaben wie `E:\…`
-passen auf einem anderen Betriebssystem nicht und müssen dort in den Einstellungen neu gesetzt werden.
+`config.json` im Datenordner (Windows `%APPDATA%\NeoBinz`, Linux `~/.config/neobinz`).
+
+Ab Version 0.6.0 geht das über die Oberfläche: **Einstellungen → Sichern & Übertragen**.
+1. Auf dem alten Rechner „Einstellungen exportieren…“: Bereiche ankreuzen (Server, Indexer, Ordner, Nachbearbeitung,
+   Werkzeuge, Oberfläche), „Passwörter und API-Schlüssel mitnehmen“ und „Datei mit Passwort verschlüsseln“ wählen.
+   Ergebnis: `neobinz-einstellungen-JJJJ-MM-TT.json` im Download-Ordner des Browsers (z. B. in Nextcloud ablegen).
+2. Auf dem neuen Rechner „Einstellungen importieren…“: Datei wählen, Passwort eingeben, Bereiche wählen.
+   Ordner und Programme, die es dort nicht gibt (etwa `E:\…` unter Linux), werden ausgelassen und in einer
+   Meldung genannt – die bisherigen bleiben. Fehlende Passwörter werden von gleichen Servern übernommen.
+
+Verschlüsselung: PBKDF2-SHA256 (600 000 Runden) + AES-256-GCM. Rust- und Node-Ausgabe lesen gegenseitig ihre Dateien
+(`src/settings-transfer.ts`, `rust/app/src/transfer.rs`, Beispieldateien in `tests/fixtures/`).

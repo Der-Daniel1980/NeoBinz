@@ -235,3 +235,29 @@ test('Aufräumen: Reste früherer Versuche und „Dateien löschen“ im Verlauf
     await engine.stop();
   }
 });
+
+test('HTTP: Einstellungen exportieren und importieren (verschlüsselt)', async () => {
+  const engine = makeEngine([], 'tr');
+  engine.cfg.ui.port = await freePort();
+  engine.cfg.servers = [normalizeServer({ id: 'x1', name: 'Export', host: 'news.example.org', username: 'u', password: 'pw-export' })];
+  await engine.start();
+  let cfg = engine.cfg;
+  const server = await startHttpServer({ engine, getConfig: () => cfg, setConfig: async (c) => { cfg = c; }, launcher: { command: 'x', args: [] } });
+  const base = `http://127.0.0.1:${cfg.ui.port}`;
+  const post = (p: string, b: unknown) => fetch(base + p, { method: 'POST', headers: { 'X-NeoBinz': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
+  try {
+    const short = await post('/api/settings/export', { sections: ['servers'], secrets: true, password: 'kurz' });
+    assert.equal(short.status, 400);
+    const file = await (await post('/api/settings/export', { sections: ['servers', 'post'], secrets: true, password: 'export-pw-123' })).json();
+    assert.equal(file.encrypted, true);
+    assert.ok(!JSON.stringify(file).includes('pw-export'));
+    const need = await (await post('/api/settings/import-preview', { file })).json();
+    assert.equal(need.needPassword, true);
+    assert.equal((await post('/api/settings/import-preview', { file, password: 'falsch-falsch' })).status, 400);
+    cfg = { ...cfg, servers: [] };
+    const r = await (await post('/api/settings/import', { file, password: 'export-pw-123', sections: ['servers'] })).json();
+    assert.deepEqual(r.applied, ['servers']);
+    assert.notEqual(r.config.servers[0].password, 'pw-export', 'Antwort maskiert');
+    assert.equal(cfg.servers[0].password, 'pw-export', 'gespeichert');
+  } finally { server.close(); await engine.stop(); }
+});

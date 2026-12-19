@@ -1,0 +1,15 @@
+{
+  "app": "rust",
+  "cipher": "aes-256-gcm",
+  "data": "tf5SdaIWUFEeFEwARUoT2EyR7Xnup1CiHRNoRZuARC7CDm/9odojh1Q7esvPdoaCWLnq4PU9+U3tGIr1egc6DCtNA8vkvB+4ejgoIK3chCZTE7xJ9W5bsArWhER8cwI4fdc2rksSzpEDsCdv99SZ4L0mKJ0EGPE3gYBR06dmmmTnRjQSyPB0umvjHlG120Oqo+6N57JWhPX0AMC9RerBFjBbAWpcJVob9jCs4g41BSKCrKFRj3+QmxLtTzOGgGXJ4LJjNzxe/jMMxLXcn+wAR5zWaMWCud8q1dauMvJ2Y2JxMX3VdA6E/H0Psc8Lbwk+bxEG+injXKCsprtvq/1zDEjUL3l5qIOBjFQcAkwtRzF2KwtRuA6ukQVmbuefdAiLfdO6bujUHCvZrxT1LG2wRTJ0EroW3tLw9Zfsy1QzlZsMBlMr1hIY/NmQa21I13mXLFcJd+foCODvJhU3oyfvDXvY7DwXAMcTaMN0PpcT7CZJ+Xiyz1SCO0pThP/fuA7DIZS5uLBFFS0VL+b6g/GTMdbXX1rivLIeBJxGgh2KC9BmNZWTXJygVZBKzdVCDszgQT4tTGu2QsAzY3qiNLBFwgggyOnz8hJwvol214kl+tA0sNK47eRyWzZcNHP+ASXBinTr+sVrVf/T4mRBsb9xy08JbgJWkuMpNC0n4Amqd7RM/CyXF1vKtp1ZAbSSwaR2j1kDmuC6ss1Cr814Jvb2dZ+1hgwKP4jOGlmaeggJLf9lvTK9usNDdpnTrr46rJEptYnXNpjnrOdnMg3ZE16a5eeP1pI+X2ImavK2rXAyZJmx4YM3tq37Pek+JfCcOqz1DvAWW4uyOj/UcoD0vUkJe0GcaSKZP6rFqSuO1WERgT8soLgZpGM4O7IYqW1v8UTOUJ1fwT5MaVESX0j3ZQNN60CT3z6teci8cJkDY9LQmYE3aIzdVNYR3kPvqDQHbaV6b0XhWKjWPcSPwUWLxRzb9LmMObzOxaJuvA2rOSel/A+dOjMDoWihrdMovEj9ms5lQcYK6zTSEu+Dewi5wjc=",
+  "encrypted": true,
+  "exportedAt": "2026-12-19T00:00:00Z",
+  "format": "neobinz-settings",
+  "kdf": {
+    "iterations": 600000,
+    "name": "pbkdf2-sha256",
+    "salt": "D/LUBlNsvpNHWWiweZdvuQ=="
+  },
+  "nonce": "mTQ/hBdRIeAajqdn",
+  "version": 1
+}

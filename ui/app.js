@@ -100,7 +100,7 @@ function dialog({ title, body, ok, cancel, danger }) {
   const dlg = $('#dlg');
   $('#dlgTitle').textContent = title;
   const bodyEl = $('#dlgBody');
-  bodyEl.replaceChildren(...[].concat(body || []));
+  bodyEl.replaceChildren(...[].concat(body || []).filter((x) => x != null && x !== false));
   const okBtn = $('#dlgOk'), cancelBtn = $('#dlgCancel');
   okBtn.textContent = ok || t('dlg.ok');
   cancelBtn.textContent = cancel || t('dlg.cancel');
@@ -1017,9 +1017,108 @@ function renderSettings(force) {
       h('div', { class: 'grid' }, field(t('ui.language'), langSel), field(t('ui.port'), bindInput(ui, 'port', { type: 'number', int: true, min: 1, max: 65535 }))),
       bindCheck(ui, 'openWindow', t('ui.openWindow')),
       h('p', { class: 'hint' }, t('ui.portHint'))),
+    section('transfer', t('tr.title'), t('tr.hint'),
+      h('div', { class: 'inline' },
+        h('button', { class: 'btn', type: 'button', onclick: () => exportSettingsDialog() }, t('tr.export')),
+        h('button', { class: 'btn', type: 'button', onclick: () => importSettingsDialog() }, t('tr.import')))),
   ];
   body.replaceChildren(settingsNav(sections), ...sections);
   window.scrollTo(0, scrollY);
+}
+
+// ---------------------------------------------------------------- Einstellungen exportieren / importieren
+const TR_SECTIONS = ['servers', 'indexers', 'folders', 'post', 'tools', 'ui'];
+const trLabel = (s) => t(`set.${s}`);
+
+async function exportSettingsDialog() {
+  if (S.dirty) { const ok = await saveConfig(true); if (!ok) return; }
+  const boxes = Object.fromEntries(TR_SECTIONS.map((s) => [s, h('input', { type: 'checkbox', checked: true })]));
+  const secrets = h('input', { type: 'checkbox', checked: true });
+  const encrypt = h('input', { type: 'checkbox', checked: true });
+  const pw = h('input', { type: 'password', autocomplete: 'new-password' });
+  const pw2 = h('input', { type: 'password', autocomplete: 'new-password' });
+  const pwBox = h('div', { class: 'grid' }, field(t('tr.pw'), pw), field(t('tr.pw2'), pw2));
+  const pwHint = h('p', { class: 'hint' }, t('tr.pwHint'));
+  const plainWarn = h('p', { class: 'testres err' }, t('tr.secretsPlain'));
+  const sync = () => { pwBox.hidden = pwHint.hidden = !encrypt.checked; plainWarn.hidden = encrypt.checked || !secrets.checked; };
+  encrypt.addEventListener('change', sync); secrets.addEventListener('change', sync); sync();
+  const body = [
+    h('p', { class: 'lbl' }, t('tr.what')),
+    ...TR_SECTIONS.map((s) => h('label', { class: 'check' }, boxes[s], trLabel(s))),
+    h('hr'),
+    h('label', { class: 'check' }, secrets, t('tr.secrets')),
+    h('label', { class: 'check' }, encrypt, t('tr.encrypt')),
+    pwBox, pwHint, plainWarn,
+  ];
+  for (;;) {
+    if (!(await dialog({ title: t('tr.export'), body, ok: t('tr.doExport') }))) return;
+    const sections = TR_SECTIONS.filter((s) => boxes[s].checked);
+    if (!sections.length) { toast(t('tr.none'), 'error'); continue; }
+    if (encrypt.checked && [...pw.value].length < 8) { toast(t('tr.pwShort'), 'error'); continue; }
+    if (encrypt.checked && pw.value !== pw2.value) { toast(t('tr.pwMismatch'), 'error'); continue; }
+    const file = await act('POST', '/api/settings/export', { sections, secrets: secrets.checked, password: encrypt.checked ? pw.value : '' });
+    pw.value = pw2.value = '';
+    if (!file) return;
+    const name = `neobinz-einstellungen-${new Date().toISOString().slice(0, 10)}.json`;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' }));
+    const a = h('a', { href: url, download: name });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    toast(t('tr.exported', { name }), 'ok', 7000);
+    return;
+  }
+}
+
+function pickFile(accept) {
+  return new Promise((resolve) => {
+    const inp = h('input', { type: 'file', accept, hidden: true });
+    inp.addEventListener('change', () => { resolve(inp.files?.[0] ?? null); inp.remove(); });
+    document.body.append(inp);
+    inp.click();
+  });
+}
+
+async function importSettingsDialog() {
+  if (S.dirty) { const ok = await saveConfig(true); if (!ok) return; }
+  const f = await pickFile('.json,application/json');
+  if (!f) return;
+  let file;
+  try { file = JSON.parse(await f.text()); } catch { toast(t('tr.badFile'), 'error'); return; }
+  let password = '';
+  let p = await act('POST', '/api/settings/import-preview', { file });
+  if (!p) return;
+  while (p.needPassword) {
+    const pw = h('input', { type: 'password', autocomplete: 'off' });
+    const ok = await dialog({ title: t('tr.importTitle'), body: [h('p', {}, t('tr.encrypted')), field(t('tr.pwEnter'), pw, 'wide')], ok: t('tr.next') });
+    if (!ok) return;
+    password = pw.value;
+    try { p = await api('POST', '/api/settings/import-preview', { file, password }); }
+    catch (e) { toast(e.message, 'error'); p = { needPassword: true }; }
+  }
+  const boxes = Object.fromEntries(p.sections.map((s) => [s, h('input', { type: 'checkbox', checked: true })]));
+  const date = p.exportedAt ? new Date(p.exportedAt).toLocaleString(locale()) : '?';
+  const body = [
+    h('p', { class: 'hint' }, t('tr.from', { app: p.app || '?', date }) + (p.counts ? ` – ${t('tr.counts', p.counts)}` : '')),
+    h('p', { class: 'lbl' }, t('tr.choose')),
+    ...p.sections.map((s) => h('label', { class: 'check' }, boxes[s], trLabel(s))),
+    p.secrets ? null : h('p', { class: 'hint' }, t('tr.noSecrets')),
+    h('p', { class: 'hint' }, t('tr.importHint')),
+    p.warnings?.length ? h('div', { class: 'testres err' }, h('p', {}, t('tr.warnTitle')), h('ul', {}, ...p.warnings.map((w) => h('li', { class: 'mono' }, w)))) : null,
+  ];
+  for (;;) {
+    if (!(await dialog({ title: t('tr.importTitle'), body, ok: t('tr.doImport') }))) return;
+    const sections = p.sections.filter((s) => boxes[s].checked);
+    if (!sections.length) { toast(t('tr.none'), 'error'); continue; }
+    const r = await act('POST', '/api/settings/import', { file, password, sections });
+    if (!r) return;
+    if (r.config?.servers) {
+      S.config = r.config; S.draft = clone(r.config); markDirty(false);
+      setLang(S.config.ui?.language); applyLanguage(true);
+    }
+    renderSettings(true);
+    toast([t('tr.imported'), ...(r.notes || [])].join('\n'), 'ok', 12_000);
+    return;
+  }
 }
 
 function validateDraft() {

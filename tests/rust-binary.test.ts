@@ -404,3 +404,28 @@ test('Aufräumen und „Dateien löschen“ (Rust)', { skip }, async () => {
     assert.equal(again.status, 404);
   } finally { await stopApp(app); }
 });
+
+test('Einstellungen übertragen zwischen Rust und Node (verschlüsselt)', { skip }, async () => {
+  const { openSettingsFile } = await import('../src/settings-transfer.ts');
+  const app = await startApp('transfer', [{ port: 1, priority: 0 }], (c) => { c.servers[0].password = 'rust-pw-1'; c.post.cleanupAll = true; });
+  try {
+    const file = await api(app, 'POST', '/api/settings/export', { sections: ['servers', 'post'], secrets: true, password: 'gemeinsam-123' });
+    assert.equal(file.encrypted, true);
+    assert.ok(!JSON.stringify(file).includes('rust-pw-1'));
+    const o = await openSettingsFile(file, 'gemeinsam-123');
+    assert.deepEqual(o.content?.sections, ['servers', 'post']);
+    assert.equal(o.content?.settings.servers[0].password, 'rust-pw-1', 'Node entschlüsselt die Rust-Datei');
+    assert.equal(o.content?.settings.post.cleanupAll, true);
+    const bad = await fetch(`${app.base}/api/settings/import-preview`, { method: 'POST', headers: { 'X-NeoBinz': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ file, password: 'falsch-falsch' }) });
+    assert.equal(bad.status, 400);
+    const node = JSON.parse(readFileSync(new URL('./fixtures/settings-node.json', import.meta.url), 'utf8'));
+    const p = await api(app, 'POST', '/api/settings/import-preview', { file: node, password: 'test-passwort-123' });
+    assert.equal(p.counts.servers, 1);
+    const r = await api(app, 'POST', '/api/settings/import', { file: node, password: 'test-passwort-123', sections: ['servers'] });
+    assert.deepEqual(r.applied, ['servers']);
+    assert.notEqual(r.config.servers[0].password, 'node-geheim', 'Antwort maskiert');
+    const onDisk = JSON.parse(readFileSync(join(app.data, 'config.json'), 'utf8'));
+    assert.equal(onDisk.servers[0].password, 'node-geheim', 'Rust übernimmt die Node-Datei');
+    assert.equal(onDisk.post.cleanupAll, true, 'nicht gewählte Bereiche bleiben');
+  } finally { await stopApp(app); }
+});

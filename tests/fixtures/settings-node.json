@@ -1,0 +1,15 @@
+{
+  "format": "neobinz-settings",
+  "version": 1,
+  "app": "node",
+  "exportedAt": "2026-12-19T00:00:00.000Z",
+  "encrypted": true,
+  "kdf": {
+    "name": "pbkdf2-sha256",
+    "iterations": 600000,
+    "salt": "/t3vRjgg5ttmYE6ROPtNoA=="
+  },
+  "cipher": "aes-256-gcm",
+  "nonce": "EGyG+N2ot8fUSP0X",
+  "data": "PJYH17r55zz30VzHJbbDGGPy/3X2v8Qoac/a/dn5LCU94WWqvd+kjSG4N68AjicR2BvMRJeKW1Y//BQVQtFYvpDXKtADL5E1qCeyJ+mvsGeqEd7QO0UblOuiIWMBUL2SevtFr/mTpAgbqBLbQ+8QA5SoCYKLJ957ek0ahQVnIUPJNX4d5rbdAPxlKL9URfJ/gT0qSiiCjFnVAOZCW3C6rAclMFCJEoaHa0Rf45rVXh5/ybEydU3dLiWF2INcBtMg+WPfhUr1LUzTxGIdnjgOg457bGfxWWZuu0I+FGSn38TppaKtRFbMGZlejx/EYiL+mGtrYGrdEkawdrpGXloluu82aRoMNqJ4yjcuRkdFFlotG/346UB64b0rXu5PC2hZTqrWIvRQ1rheIv6apvDtjJMDxeldONEccpOCIHKt5bIanAZVkpGd5qxDWWzGu77g1ImlD8wJeMRChM9v7omFIuY9Du+3L2629g37TAFnfg4HrKkkkSlJEutKQS2UqZNTbUNAL1gM8wCW6KnmH3OweWKyOYOazCKnOLhRj0pmMLOtxT+0nGqDL4B58dh6AjP5ZxKxYIJDCqyr5MuMPccVPEv3WTRzSdkR32sQ9aE009rdH+cRc9+gePoXR5OYDnY/DWPqXLS7GRdtP0IkWu3dBY4tZgYRVwsKxwLsMAagByWRq0nc1hRGxFEwWIk9dxZbKLojaNqXKbihVE50SnZhbn0LW6z3Qupv07iYsNJ3hmCNu200/malNmfdkPylEfKUwF+Zoi2iYeflDs2vM76wyoiQZZOHhnfgQCOpBQfe83SEwyobcKMCC4wrMXWSbeYS0FCDfKtQMzXv2DDmgKKXshd8FIUaI2Kb80ZCji9gtqRwQqSO6DSF2p4kynvvuki0Am/RoaqnLm/hOAP4IlYZCAcCm5PngvpL+VSQ77xv7BVmKuwxzjX8PNqSuAFFqzkJ31z6aKZ1YdEcnhgjX6AGViXE7M2bgPUIIi37fr0ZX6oGYPyQg4VhgGArG3inHiFJi5aRbDkb8Tg+dI+MaeKhzhioKnNqjnmqOTdl9jE2"
+}

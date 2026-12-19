@@ -3,6 +3,7 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { exportSettings, previewImport, applyImport } from '../src/settings-transfer.ts';
 import type { Config, FileView, HistoryView, JobView, LogEntry, ServerConfig, StateView } from '../src/types.ts';
 
 const PORT = Number(process.env.PORT || 6799);
@@ -201,6 +202,17 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   }
   if (method === 'POST' && p === '/api/history/clear') { history = []; return ok(); }
   if ((m = p.match(/^\/api\/history\/([^/]+)$/)) && method === 'DELETE') { history = history.filter((x) => x.id !== m![1]); return ok(); }
+  if (method === 'POST' && p.startsWith('/api/settings/')) {
+    const b: any = json() ?? {};
+    try {
+      if (p === '/api/settings/export') return send(res, 200, await exportSettings(config, { sections: b.sections, secrets: !!b.secrets, password: b.password || '', app: 'mock' }));
+      if (p === '/api/settings/import-preview') return send(res, 200, await previewImport(b.file, b.password || ''));
+      if (p === '/api/settings/import') {
+        const r = await applyImport(config, b.file, b.password || '', b.sections, { isDir: () => true, isFile: () => true });
+        config = r.config; return send(res, 200, { ok: true, applied: r.applied, notes: r.notes, config });
+      }
+    } catch (e: any) { return send(res, e?.status ?? 500, { error: e?.message ?? String(e) }); }
+  }
   if (method === 'POST' && p === '/api/servers/test') {
     const s = json() as ServerConfig;
     await new Promise((r) => setTimeout(r, 600));

@@ -25,6 +25,7 @@ Quelltext der Rust-Ausgabe: [`rust/`](rust/) (Cargo-Workspace).
 
 **Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; par2 (mehrkernfähig), 7-Zip und NZB-Monkey sind enthalten. Eine vorhandene Installation (auch die Node-Ausgabe) wird ersetzt, Einstellungen und Warteschlange bleiben. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
 Beim ersten Start übernimmt NeoBinz vorhandene **Alt.Binz-Einstellungen** (Ordner, Nachbearbeitung, Server – ohne Passwörter). Die Passwörter trägst du unter *Einstellungen → Server* selbst ein.
+Unter *Einstellungen → Sichern & Übertragen* lassen sich die Einstellungen als Datei exportieren und auf einem anderen Rechner (auch Linux ↔ Windows) importieren – wahlweise mit Passwörtern und mit Passwort verschlüsselt.
 
 **Linux (x86_64):**
 - Debian/Ubuntu/Mint: `sudo apt install ./neobinz_<Version>_amd64.deb` (installiert nach `/opt/neobinz`, zieht par2 und 7-Zip als Empfehlung mit)

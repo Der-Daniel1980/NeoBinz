@@ -14,6 +14,7 @@ mod lock;
 mod mcp;
 mod platform;
 mod server;
+mod transfer;
 mod views;
 
 use engine::{Engine, VERSION};

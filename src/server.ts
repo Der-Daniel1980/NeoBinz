@@ -15,6 +15,7 @@ import { testServer } from './nntp.ts';
 import { registerNzbHandler, findNzbMonkeyConfig, configureNzbMonkey, bundledNzbMonkey } from './integration.ts';
 import { importAltBinz } from './altbinz-import.ts';
 import { mcpLaunchInfo } from './mcp.ts';
+import { exportSettings, previewImport, applyImport } from './settings-transfer.ts';
 
 const UI_DIR = fileURLToPath(new URL('../ui/', import.meta.url));
 const MAX_BODY = 200 * 1024 * 1024;
@@ -189,6 +190,21 @@ export function startHttpServer(ctx: AppContext): Promise<Server> {
         const next = normalizeConfig(b, cur);
         await ctx.setConfig(next);
         return sendJson(res, 200, maskConfig(next));
+      }
+      case 'POST /settings/export': {
+        const b = (await readJson(req)) ?? {};
+        return sendJson(res, 200, await exportSettings(ctx.getConfig(), { sections: b.sections, secrets: !!b.secrets, password: typeof b.password === 'string' ? b.password : '', app: VERSION }));
+      }
+      case 'POST /settings/import-preview': {
+        const b = (await readJson(req)) ?? {};
+        return sendJson(res, 200, await previewImport(b.file, typeof b.password === 'string' ? b.password : ''));
+      }
+      case 'POST /settings/import': {
+        const b = (await readJson(req)) ?? {};
+        const r = await applyImport(ctx.getConfig(), b.file, typeof b.password === 'string' ? b.password : '', b.sections);
+        await ctx.setConfig(r.config);
+        engine.log('info', `Einstellungen importiert: ${r.applied.join(', ')}`);
+        return sendJson(res, 200, { ok: true, applied: r.applied, notes: r.notes, config: maskConfig(r.config) });
       }
       case 'POST /servers/test': {
         const s = normalizeServer(unmaskServer((await readJson(req)) ?? {}, ctx.getConfig()));

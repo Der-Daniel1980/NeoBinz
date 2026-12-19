@@ -1,6 +1,7 @@
 //! HTTP-Server: REST-API für die Oberfläche, Live-Events (SSE), SABnzbd-kompatible API
 //! (für NZB-Monkey u. a.) und die eingebetteten UI-Dateien.
 use crate::compat;
+use crate::transfer;
 use crate::engine::{AppError, Engine, Event, VERSION};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -538,6 +539,43 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
                 })
                 .await?;
             Ok(json_resp(200, &mask_config(&next)))
+        }
+        ("POST", ("settings", "export", "")) => {
+            let b = read_json(&body)?;
+            let cfg = engine.config();
+            let (sections, secrets) = (b["sections"].clone(), b["secrets"].as_bool().unwrap_or(false));
+            let pw = b["password"].as_str().unwrap_or("").to_string();
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let f = tokio::task::spawn_blocking(move || transfer::export_settings(&cfg, &sections, secrets, &pw, VERSION, &now))
+                .await
+                .map_err(|e| AppError::internal(e.to_string()))??;
+            send(&f)
+        }
+        ("POST", ("settings", "import-preview", "")) => {
+            let b = read_json(&body)?;
+            let pw = b["password"].as_str().unwrap_or("").to_string();
+            let p = tokio::task::spawn_blocking(move || transfer::preview_import(&b["file"], &pw))
+                .await
+                .map_err(|e| AppError::internal(e.to_string()))??;
+            send(&p)
+        }
+        ("POST", ("settings", "import", "")) => {
+            let b = read_json(&body)?;
+            let pw = b["password"].as_str().unwrap_or("").to_string();
+            let file = b["file"].clone();
+            let plain = tokio::task::spawn_blocking(move || transfer::to_plain(&file, &pw))
+                .await
+                .map_err(|e| AppError::internal(e.to_string()))??;
+            let mut out = (vec![], vec![]);
+            let next = ctx
+                .update_config(|cur| {
+                    let a = transfer::apply_import(cur, &plain, "", &b["sections"], &transfer::FsCheck::default())?;
+                    out = (a.notes, a.applied);
+                    Ok(a.config)
+                })
+                .await?;
+            engine.log("info", format!("Einstellungen importiert: {}", out.1.join(", ")));
+            send(&json!({ "ok": true, "applied": out.1, "notes": out.0, "config": mask_config(&next) }))
         }
         ("POST", ("servers", "test", "")) => {
             let mut b = read_json(&body)?;

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "app"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 
@@ -38,6 +38,7 @@ url = "2"
 percent-encoding = "2"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 include_dir = "0.7"
+ring = "0.17"
 
 [profile.release]
 opt-level = 3
