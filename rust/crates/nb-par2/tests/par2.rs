@@ -13,7 +13,7 @@ fn par2_bin() -> Option<PathBuf> {
         return p.is_file().then_some(p);
     }
     if cfg!(windows) {
-        let p = PathBuf::from(r"C:\Claude\NeoBinz\tools\par2\par2.exe");
+        let p = PathBuf::from(windows_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tools/par2/par2.exe")));
         return p.is_file().then_some(p);
     }
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -401,4 +401,13 @@ fn synthetisch_deobfuskiert_ohne_binary() {
     assert!(logs.iter().any(|l| l.starts_with("Umbenannt: ")));
     assert!(logs.iter().any(|l| l.starts_with("par2 umbenannt: ")));
     assert!(deobfuscate(d, &mut |_| {}).unwrap().is_empty());
+}
+
+/// Beim Bauen in WSL ist CARGO_MANIFEST_DIR ein /mnt/c/…-Pfad; das Windows-Testprogramm braucht C:\….
+fn windows_path(p: &str) -> String {
+    let b = p.as_bytes();
+    if cfg!(windows) && p.starts_with("/mnt/") && b.len() > 6 && b[5].is_ascii_alphabetic() && b[6] == b'/' {
+        return format!("{}:{}", (b[5] as char).to_ascii_uppercase(), p[6..].replace('/', "\\"));
+    }
+    p.to_string()
 }

@@ -1,0 +1,60 @@
+# Weiterentwickeln auf einem anderen Rechner
+
+Der ganze Code liegt im privaten GitHub-Repo `Der-Daniel1980/NeoBinz`. Hinweise für Claude Code stehen in
+[`CLAUDE.md`](../CLAUDE.md) und werden dort automatisch gelesen.
+
+## Linux (Debian, Ubuntu, Mint)
+
+```sh
+# 1. Git und GitHub-CLI, anmelden (öffnet den Browser)
+sudo apt install git gh
+gh auth login
+
+# 2. Projekt holen – der Ordner ist frei wählbar
+gh repo clone Der-Daniel1980/NeoBinz ~/NeoBinz
+cd ~/NeoBinz
+git config user.name  "Der-Daniel1980"
+git config user.email "189788088+Der-Daniel1980@users.noreply.github.com"
+
+# 3. Rust-Werkzeugkette (Rust, zig, cargo-zigbuild; fragt einmal nach dem sudo-Passwort für apt)
+bash rust/tools/setup-toolchain.sh
+
+# 4. Node.js ab 22.18 für die Node-Ausgabe und die Tests, z. B. über NodeSource:
+#    https://github.com/nodesource/distributions  (Debian/Ubuntu: Abschnitt „Node.js v24.x“)
+node --version
+```
+
+Prüfen, ob alles läuft:
+
+```sh
+rust/tools/cargo.sh dev test --workspace         # Rust-Tests
+node --test "tests/*.test.ts"                    # Node-Tests (einige brauchen par2 bzw. 7zip)
+rust/tools/cargo.sh dev run -p neobinz           # Rust-Ausgabe starten, Oberfläche auf http://127.0.0.1:6790
+node src/main.ts                                 # oder die Node-Ausgabe
+```
+
+Achtung: Beide Ausgaben nutzen denselben Datenordner `~/.config/neobinz` und denselben Port – nicht gleichzeitig starten.
+
+### Was unter Linux geht – und was nicht
+| | Linux |
+|---|---|
+| Rust- und Node-Ausgabe entwickeln, testen, starten | ja |
+| Linux-Pakete bauen (`build/linux/build-linux-rust.sh`, `build/linux/build-linux.sh --download`) | ja |
+| Windows-Programm `neobinz.exe` bauen (`rust/tools/cargo-win.sh dev build --release -p neobinz`) | ja |
+| Windows-Tests ausführen | nur mit wine (`sudo apt install wine64`) |
+| **Windows-Installer** (`NeoBinz-Setup-*.exe`, `NeoBinz-Node-Setup-*.exe`) | **nein** – braucht Windows (`csc.exe` aus .NET Framework) |
+
+Windows-Installer baut man also weiterhin auf einem Windows-Rechner oder lässt sie aus, bis wieder einer verfügbar ist.
+
+## Windows (mit WSL)
+
+1. Git und GitHub-CLI: `winget install Git.Git GitHub.cli`, dann `gh auth login`.
+2. `gh repo clone Der-Daniel1980/NeoBinz C:\Claude\NeoBinz` (Ordner frei wählbar), `user.email` wie oben setzen.
+3. WSL mit Ubuntu (`wsl --install -d Ubuntu`), darin `bash /mnt/c/Claude/NeoBinz/rust/tools/setup-toolchain.sh`.
+4. Node.js ab 22.18 für Windows (`winget install OpenJS.NodeJS.LTS`).
+5. Installer: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1` bzw. `build\build-windows.ps1`.
+
+## Einstellungen mitnehmen
+Die eigenen NeoBinz-Einstellungen (Server, Passwörter, Indexer-Schlüssel) sind **nicht** im Repo. Sie stehen in
+`config.json` im Datenordner (Windows `%APPDATA%\NeoBinz`, Linux `~/.config/neobinz`). Ordnerangaben wie `E:\…`
+passen auf einem anderen Betriebssystem nicht und müssen dort in den Einstellungen neu gesetzt werden.

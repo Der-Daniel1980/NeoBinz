@@ -26,8 +26,8 @@ pub fn par2_bin() -> Option<String> {
         return Path::new(&p).is_file().then(|| p.to_string_lossy().into_owned());
     }
     if cfg!(windows) {
-        let p = r"C:\Claude\NeoBinz\tools\par2\par2.exe";
-        return Path::new(p).is_file().then(|| p.to_string());
+        let p = windows_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tools/par2/par2.exe"));
+        return Path::new(&p).is_file().then_some(p);
     }
     on_path(&["par2"])
 }
@@ -123,4 +123,13 @@ impl Rec {
     pub fn progress(&self) -> Vec<PostProgress> {
         self.progress.lock().unwrap().clone()
     }
+}
+
+/// Beim Bauen in WSL ist CARGO_MANIFEST_DIR ein /mnt/c/…-Pfad; das Windows-Testprogramm braucht C:\….
+fn windows_path(p: &str) -> String {
+    let b = p.as_bytes();
+    if cfg!(windows) && p.starts_with("/mnt/") && b.len() > 6 && b[5].is_ascii_alphabetic() && b[6] == b'/' {
+        return format!("{}:{}", (b[5] as char).to_ascii_uppercase(), p[6..].replace('/', "\\"));
+    }
+    p.to_string()
 }

@@ -1,7 +1,7 @@
 # NeoBinz in Rust: Regeln für die Portierung
 
-Die Rust-Ausgabe übernimmt das Verhalten der Node/TypeScript-Ausgabe (`C:\Claude\NeoBinz\src`, Tests in
-`C:\Claude\NeoBinz\tests`). **Das TS-Verhalten und die TS-Tests sind die Spezifikation.** Jede exportierte
+Die Rust-Ausgabe übernimmt das Verhalten der Node/TypeScript-Ausgabe (`src/`, Tests in
+`tests/`). **Das TS-Verhalten und die TS-Tests sind die Spezifikation.** Jede exportierte
 Funktion bekommt ein Rust-Gegenstück (snake_case). Jeder TS-Test bekommt einen Rust-Test mit denselben
 Eingaben und Erwartungen. Was im TS-Test über Mock-Server oder echte Werkzeuge läuft, läuft auch in Rust so.
 
@@ -25,8 +25,8 @@ rust/
 Rust läuft in WSL (Ubuntu). Aus der Windows-Bash (Git Bash) **immer mit `MSYS_NO_PATHCONV=1`**:
 
 ```
-MSYS_NO_PATHCONV=1 wsl -e bash /mnt/c/Claude/NeoBinz/rust/tools/cargo.sh <NAME> test -p <crate>
-MSYS_NO_PATHCONV=1 wsl -e bash /mnt/c/Claude/NeoBinz/rust/tools/cargo-win.sh <NAME> test -p <crate>
+rust/tools/cargo.sh <NAME> test -p <crate>
+rust/tools/cargo-win.sh <NAME> test -p <crate>
 ```
 
 - `<NAME>` ist dein eigener Build-Ordnername (z. B. `proto`, `post`, `web`). So blockieren sich
@@ -37,7 +37,7 @@ MSYS_NO_PATHCONV=1 wsl -e bash /mnt/c/Claude/NeoBinz/rust/tools/cargo-win.sh <NA
 - Beide müssen grün sein.
 
 Werkzeuge für Tests:
-- **Windows:** par2 liegt unter `C:\Claude\NeoBinz\tools\par2\par2.exe` (par2cmdline-turbo),
+- **Windows:** par2 liegt unter `tools\par2\par2.exe` im Repo (par2cmdline-turbo),
   7-Zip unter `C:\Program Files\7-Zip\7z.exe`.
 - **WSL:** dort gibt es kein par2 und kein 7z. Tests, die sie brauchen, überspringen sich selbst, wenn das
   Werkzeug fehlt, so wie die TS-Tests (`hasPar2`).

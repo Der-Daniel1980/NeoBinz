@@ -1,6 +1,7 @@
 // Black-Box-Test der Rust-Ausgabe: startet das fertige Programm (NEOBINZ_BIN) gegen Mock-Usenet-Server
 // und prüft es nur über seine HTTP-API, die SABnzbd-API und die MCP-Schnittstelle.
 //   NEOBINZ_BIN=C:\…\neobinz.exe node --test tests/rust-binary.test.ts
+import { fileURLToPath } from 'node:url';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
@@ -18,7 +19,7 @@ const { makeTestRelease } = await import('./helpers/make-nzb.ts');
 
 const BIN = process.env.NEOBINZ_BIN ?? '';
 const skip = !BIN || !existsSync(BIN) ? 'NEOBINZ_BIN nicht gesetzt' : false;
-const PAR2 = process.env.NEOBINZ_TEST_PAR2 ?? 'C:\\Claude\\NeoBinz\\tools\\par2\\par2.exe';
+const PAR2 = process.env.NEOBINZ_TEST_PAR2 ?? (process.platform === 'win32' ? fileURLToPath(new URL('../tools/par2/par2.exe', import.meta.url)) : 'par2');
 const hasPar2 = existsSync(PAR2) || spawnSync(PAR2, ['-V']).status === 0;
 const SEVENZIP = process.env.NEOBINZ_TEST_7Z ?? 'C:\\Program Files\\7-Zip\\7z.exe';
 const has7z = existsSync(SEVENZIP) || spawnSync(SEVENZIP, []).status === 0;

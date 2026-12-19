@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { deobfuscate, isPar2File, parsePar2, releaseBase, safeRename } from '../src/par2.ts';
 
-const PAR2 = process.env.NEOBINZ_TEST_PAR2 ?? 'C:\\Claude\\altbinz\\par2\\par2.exe';
+const PAR2 = process.env.NEOBINZ_TEST_PAR2 ?? (process.platform === 'win32' ? fileURLToPath(new URL('../tools/par2/par2.exe', import.meta.url)) : 'par2');
 const HAVE_PAR2 = existsSync(PAR2);
 const temps: string[] = [];
 

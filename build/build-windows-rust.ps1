@@ -18,7 +18,9 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 
 # 1. Programm bauen (Release, x86_64-pc-windows-gnu über zig)
 $env:MSYS_NO_PATHCONV = '1'
-& wsl.exe -e bash -c "/mnt/c/Claude/NeoBinz/rust/tools/cargo-win.sh rel build --release -p neobinz && cp ~/nbt-rel-win/x86_64-pc-windows-gnu/release/neobinz.exe '/mnt/c/Claude/NeoBinz/dist/win-rust/stage/NeoBinz.exe'"
+$wslRoot = (& wsl.exe -e wslpath -u ($root -replace '\\', '/')).Trim()
+if (-not $wslRoot) { throw 'WSL-Pfad des Projekts nicht ermittelbar' }
+& wsl.exe -e bash -c "'$wslRoot/rust/tools/cargo-win.sh' rel build --release -p neobinz && cp ~/nbt-rel-win/x86_64-pc-windows-gnu/release/neobinz.exe '$wslRoot/dist/win-rust/stage/NeoBinz.exe'"
 if ($LASTEXITCODE -ne 0) { throw 'cargo build fehlgeschlagen' }
 $exe = Join-Path $stage 'NeoBinz.exe'
 $built = (& $exe --version | Out-String).Trim()

@@ -1,5 +1,6 @@
 // End-to-End: Engine lädt von Mock-Usenet-Servern, baut Dateien zusammen,
 // nutzt Backup-Server, deobfuskiert per par2 und repariert mit nachgeladenen Recovery-Daten.
+import { fileURLToPath } from 'node:url';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
@@ -19,7 +20,7 @@ const { startHttpServer } = await import('../src/server.ts');
 const { startMockNntp } = await import('./helpers/mock-nntp.ts');
 const { makeTestRelease } = await import('./helpers/make-nzb.ts');
 
-const PAR2 = process.env.NEOBINZ_TEST_PAR2 ?? 'C:\\Claude\\altbinz\\par2\\par2.exe';
+const PAR2 = process.env.NEOBINZ_TEST_PAR2 ?? (process.platform === 'win32' ? fileURLToPath(new URL('../tools/par2/par2.exe', import.meta.url)) : 'par2');
 const hasPar2 = existsSync(PAR2) || spawnSync(PAR2, ['-V']).status === 0;
 
 function freePort(): Promise<number> {
