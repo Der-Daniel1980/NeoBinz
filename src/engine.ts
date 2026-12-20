@@ -15,8 +15,8 @@ import { NntpConnection, ArticleNotFoundError, NntpError } from './nntp.ts';
 import { DecodePool } from './decode-pool.ts';
 import { runPostProcess, findTools } from './postprocess.ts';
 import { parsePar2File, md5First16k, isPar2File, type Par2FileEntry } from './par2.ts';
-import { sanitizeFilename, id as newId, TokenBucket, sleep, formatBytes, isWithin, isStrictlyInside } from './util.ts';
-import { dataDir, writeJsonAtomic } from './config.ts';
+import { sanitizeFilename, id as newId, TokenBucket, sleep, formatBytes, isWithin, isStrictlyInside, truncateUtf8, redactSecrets } from './util.ts';
+import { dataDir, writeJsonAtomic, removeStaleTmpFiles } from './config.ts';
 
 /** Einzige Quelle der Versionsnummer ist package.json (wird mit installiert). */
 export const VERSION: string = (() => {
@@ -25,7 +25,43 @@ export const VERSION: string = (() => {
 })();
 
 const PENDING = 0, ACTIVE = 1, DONE = 2, FAILED = 3;
-const MAX_SOFT_ERRORS = 4; // Verbindungsfehler pro Segment & Server, danach wie "nicht gefunden"
+const MAX_SOFT_ERRORS = 4; // Artikelfehler (BODY-Code ≠ 222/430, Abbruch mitten im Rumpf) pro Segment & Server, danach wie "nicht gefunden"
+
+/**
+ * Testmodus NEOBINZ_TEST_FAST=1 (wie in Rust): Server-Backoff 1 s → 2 s → 4 s (höchstens 4 s),
+ * Verbindungslimit 1–2 s statt 20–40 s, Fertigstellen nach 0,2 … 3,2 s statt 2 … 32 s.
+ */
+function testFast(): boolean {
+  return process.env.NEOBINZ_TEST_FAST === '1';
+}
+/** Verbindungs-/Serverfehler: 5 s → 10 s → 20 s … höchstens 300 s. */
+function nextServerBackoff(prev: number): number {
+  const [first, max] = testFast() ? [1_000, 4_000] : [5_000, 300_000];
+  return prev ? Math.min(prev * 2, max) : first;
+}
+/** Wartezeit vor dem n-ten neuen Versuch, eine Datei fertigzustellen: 2, 4, 8, 16, 32 s. */
+function completeRetryDelay(attempt: number): number {
+  const ms = 1000 * 2 ** Math.min(attempt, 10);
+  return testFast() ? ms / 10 : ms;
+}
+const COMPLETE_RETRIES = 5;
+/** Server gilt als ausgefallen nach so langer Fehlerserie (nur Verbindungs-/Anmeldefehler, keine BODY-Antwort) … */
+const serverDownMs = () => (testFast() ? 3_000 : 30 * 60_000);
+/** … wenn zugleich ein anderer Server so kürzlich erfolgreich geantwortet hat. */
+const otherOkMs = () => (testFast() ? 3_000 : 5 * 60_000);
+/** Abbruch vor der Statuszeile zählt als Artikelfehler, wenn derselbe Server so kürzlich auf BODY antwortete. */
+const RECENT_BODY_MS = 60_000;
+/** Höchstzahl der Einträge in watch-imported.json (die ältesten fallen heraus). */
+const WATCH_IMPORTED_MAX = 200;
+const SAVE_BACKOFF_MS = 3_000;          // Speichern: 3 s → 6 s → 12 s … höchstens 60 s
+const SAVE_BACKOFF_MAX_MS = 60_000;
+const SAVE_INTERVAL_MS = 3_000;         // der Takt speichert höchstens alle 3 s
+/** Namensteil eines Job-Ordners vor `.<12 Hex>` in Byte (UTF-8). */
+const JOB_DIR_STEM_BYTES = 200;
+
+function errMsg(e: any): string {
+  return String(e?.message ?? e);
+}
 
 interface JobFile {
   index: number;
@@ -49,6 +85,8 @@ interface JobFile {
   skipped: boolean;             // nicht benötigt
   finished: boolean;
   finalName: string | null;
+  completeError: string | null; // Fertigstellen (truncate/rename) endgültig gescheitert
+  completeTries: number;        // Fehlversuche beim Fertigstellen (nicht gespeichert)
   handle: FileHandle | null;
   opening: Promise<FileHandle> | null;
   writes: number;               // laufende Schreibvorgänge
@@ -80,6 +118,7 @@ interface Job {
   postPct: number | null;
   postDetail: string | null;
   adoptDirs: string[];          // Ordner mit evtl. schon vorhandenen Dateien (früherer/abgebrochener Versuch)
+  adoptedFrom: Set<string>;     // Ordner, aus denen tatsächlich per MD5 übernommen wurde (nur diese werden aufgeräumt)
   checkTotal?: number;          // Anzahl Dateien, die zu Beginn der Prüfung offen waren
   postQueued?: boolean;         // steht in der Nachbearbeitung (nicht doppelt einreihen)
   par2Entries: Par2FileEntry[] | null; // Dateiliste mit MD5 aus der par2-Indexdatei
@@ -98,8 +137,13 @@ interface ServerRuntime {
   active: number;
   errors: number;
   lastError: string | null;
-  blockedUntil: number;
+  blockedUntil: number;         // gesperrt (Verbindungs-/Server-Fehler oder Verbindungslimit): bis dahin keine neue Verbindung
+  backoffMs: number;            // aktuelle Sperrdauer der Fehlerserie (0 = keine Serie)
+  failLogged: boolean;          // Warnung zur laufenden Fehlerserie schon geschrieben
   lastOk: number;               // letzter erfolgreich geladener Artikel / letzte erfolgreiche Anmeldung
+  lastBodyOk: number;           // letzte BODY-Antwort 222 oder 430
+  failingSince: number;         // Beginn der laufenden Serie aus Verbindungs-/Anmeldefehlern (0 = keine)
+  down: boolean;                // seit 30 min nicht nutzbar: zählt bei levelFor nicht mehr
   limitLogged: number;
   live: Set<NntpConnection>;    // angemeldete, offene Verbindungen
   usable: boolean;           // aktiviert und vollständig konfiguriert
@@ -126,7 +170,13 @@ export class Engine extends EventEmitter {
   postRunning = false;
   saveTimer: NodeJS.Timeout | null = null;
   dirty = false;
+  lastSave = 0;
+  saveRetryAt = 0;
+  saveBackoff = 0;
+  saveFailures = 0;
   timers: NodeJS.Timeout[] = [];
+  watchWarned = new Set<string>();   // überwachter Ordner: Pfade, zu denen schon gewarnt wurde
+  watchStartupDone = false;
 
   constructor(cfg: Config) {
     super();
@@ -136,7 +186,8 @@ export class Engine extends EventEmitter {
 
   // ---------------------------------------------------------------- Logging
   log(level: LogEntry['level'], msg: string, job?: Job): void {
-    const e: LogEntry = { time: Date.now(), level, msg: job ? `[${job.name}] ${msg}` : msg };
+    msg = redactSecrets(msg);
+    const e: LogEntry = { time: Date.now(), level, msg: job ? redactSecrets(`[${job.name}] ${msg}`) : msg };
     this.logs.push(e);
     if (this.logs.length > 500) this.logs.splice(0, this.logs.length - 500);
     if (job) {
@@ -153,6 +204,7 @@ export class Engine extends EventEmitter {
     await fs.mkdir(this.cfg.downloadDir, { recursive: true });
     await fs.mkdir(this.cfg.completeDir, { recursive: true });
     await fs.mkdir(join(dataDir(), 'nzb'), { recursive: true });
+    await removeStaleTmpFiles(dataDir()).catch(() => 0);
     this.tools = await findTools(this.cfg.tools).catch(() => this.tools);
     await this.loadState();
     this.startWorkers();
@@ -162,29 +214,81 @@ export class Engine extends EventEmitter {
     await this.checkDisk().catch(() => {});
     const t = this.tools;
     this.log('info', `NeoBinz ${VERSION} gestartet – par2: ${t.par2 ? 'ok' : 'fehlt'}, 7-Zip: ${t.sevenZip ? 'ok' : 'fehlt'}, unrar: ${t.unrar ? 'ok' : 'fehlt'}, Decoder-Threads: ${this.pool.disabled ? 1 : this.pool.size}`);
-    for (const j of [...this.jobs]) this.checkJobProgress(j);
+    for (const j of [...this.jobs]) {
+      // Absturz/Beenden, während eine Datei auf einen neuen Fertigstellungs-Versuch wartete
+      for (const f of j.files) {
+        if (!f.finished && !f.checking && f.status.length > 0 && f.segDone + f.segFailed === f.status.length) {
+          this.completeFile(j, f).catch((e) => this.log('error', `Datei abschließen: ${errMsg(e)}`, j));
+        }
+      }
+      this.checkJobProgress(j);
+    }
   }
 
   async stop(): Promise<void> {
     this.running = false;
     this.gen++;
     for (const t of this.timers) clearInterval(t);
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
     this.wake();
     await this.saveNow();
     for (const j of this.jobs) for (const f of j.files) await this.closeFile(f);
     await this.pool.stop();
   }
 
+  /** IDs der Server in der Reihenfolge der `tried`-Bits. */
+  serverIds(cfg: Config = this.cfg): string[] {
+    return cfg.servers.slice(0, 32).map((s) => s.id);
+  }
+
   async applyConfig(cfg: Config): Promise<void> {
     const serversChanged = JSON.stringify(cfg.servers) !== JSON.stringify(this.cfg.servers);
+    const idsChanged = this.serverIds(cfg).join('\n') !== this.serverIds().join('\n');
     this.cfg = cfg;
     this.bucket.setRate(cfg.speedLimitBps);
     await fs.mkdir(cfg.downloadDir, { recursive: true }).catch(() => {});
     await fs.mkdir(cfg.completeDir, { recursive: true }).catch(() => {});
     this.tools = await findTools(cfg.tools).catch(() => this.tools);
+    // Bits gehören zu Server-Positionen: ändert sich die Liste, gelten die alten Bits nicht mehr
+    if (idsChanged) this.resetTried();
     if (serversChanged) this.startWorkers();
     this.recheckSpace();
     this.wake();
+  }
+
+  /** Alle `tried`-Bits der unfertigen Dateien zurücksetzen (Serverliste hat sich geändert). */
+  resetTried(): void {
+    for (const job of this.jobs) {
+      let any = false;
+      for (const f of job.files) {
+        if (f.finished) continue;
+        f.tried.fill(0);
+        f.softErrors.fill(0);
+        f.cursor = 0;
+        any = true;
+      }
+      if (any) job.retry = job.retry.filter((r) => r.f.finished);
+    }
+    this.dirty = true;
+  }
+
+  /**
+   * Segmente, für die kein Server mehr zuständig ist (alle zuständigen hatten sie nicht), endgültig
+   * abschließen – sonst hängt der Job. Gibt es gar keinen aktivierten Server, wartet der Job stattdessen.
+   */
+  failUnreachableSegments(): void {
+    if (!this.servers.some((s) => s.usable && !s.down)) return;
+    for (const job of [...this.jobs]) {
+      if (job.deleted) continue;
+      for (const f of job.files) {
+        if (f.finished) continue;
+        for (let s = 0; s < f.status.length; s++) {
+          if (f.status[s] === PENDING && f.tried[s] !== 0 && this.levelFor(f.tried[s]) === Infinity) {
+            this.finishSegment({ job, f, s, seg: f.nzb.segments[s] }, FAILED, false);
+          }
+        }
+      }
+    }
   }
 
   async rescanTools(): Promise<FoundTools> {
@@ -196,7 +300,8 @@ export class Engine extends EventEmitter {
   startWorkers(): void {
     const gen = ++this.gen;
     this.servers = this.cfg.servers.slice(0, 32).map((cfg, i) => ({
-      cfg, bit: 1 << i, active: 0, errors: 0, lastError: null, blockedUntil: 0, lastOk: 0, limitLogged: 0, live: new Set(),
+      cfg, bit: 1 << i, active: 0, errors: 0, lastError: null, blockedUntil: 0, backoffMs: 0, failLogged: false,
+      lastOk: 0, lastBodyOk: 0, failingSince: 0, down: false, limitLogged: 0, live: new Set(),
       usable: cfg.enabled && !(cfg.username && !cfg.password),
     }));
     for (const srv of this.servers) {
@@ -209,6 +314,8 @@ export class Engine extends EventEmitter {
         setTimeout(() => this.runWorker(srv, gen).catch((e) => this.log('error', `Worker-Fehler: ${e?.message ?? e}`)), c * 50);
       }
     }
+    // Für Segmente ohne zuständigen Server: abschließen statt hängen
+    this.failUnreachableSegments();
     // Nach Serveränderung dürfen "nicht gefunden"-Segmente neu versucht werden
     for (const j of this.jobs) this.requeueFailedForNewServers(j);
   }
@@ -227,13 +334,84 @@ export class Engine extends EventEmitter {
     });
   }
 
+  /**
+   * Verbindungs- bzw. Serverfehler (abgelehnt, DNS, TLS, Timeout bei Aufbau/Begrüßung/Anmeldung,
+   * AUTHINFO 481/482/502): Server mit Backoff sperren. Eine Warnung pro Fehlerserie.
+   */
+  serverFailed(srv: ServerRuntime, msg: string): void {
+    const now = Date.now();
+    if (!srv.failingSince) srv.failingSince = now;
+    this.checkServerDown(srv, now);
+    if (now < srv.blockedUntil) return; // in dieser Serie schon von einer anderen Verbindung gesperrt
+    srv.backoffMs = nextServerBackoff(srv.backoffMs);
+    srv.blockedUntil = now + srv.backoffMs;
+    if (!srv.failLogged) {
+      srv.failLogged = true;
+      this.log('warn', `Server ${srv.cfg.name}: ${msg} – neuer Versuch in ${Math.ceil(srv.backoffMs / 1000)} s`);
+    }
+  }
+
+  /**
+   * Seit 30 min nur Verbindungs-/Anmeldefehler, während ein anderer aktivierter Server ohne Fehlerserie in den
+   * letzten 5 min bzw. bis 5 min vor Beginn der Serie erfolgreich antwortete: Server für fehlende Artikel
+   * überspringen. Fallen alle aus, wird nur gewartet.
+   */
+  checkServerDown(srv: ServerRuntime, now = Date.now()): void {
+    if (srv.down || !srv.failingSince || now - srv.failingSince < serverDownMs()) return;
+    // Ein anderer aktivierter Server ohne eigene Fehlerserie hat kürzlich bzw. kurz vor Beginn dieser Serie geantwortet
+    // (sonst hinge ein Job, dessen Hauptserver schon alles andere geliefert hat und nun untätig ist).
+    const recent = otherOkMs();
+    if (!this.servers.some((o) => o !== srv && o.usable && !o.down && !o.failingSince && o.lastBodyOk > 0
+      && (o.lastBodyOk >= now - recent || o.lastBodyOk >= srv.failingSince - recent))) return;
+    srv.down = true;
+    this.log('warn', `Server ${srv.cfg.name}: seit 30 min nicht nutzbar – wird für fehlende Artikel übersprungen`); // fester Text, auch im Testmodus
+    this.failUnreachableSegments();
+    this.wake();
+  }
+
+  /** BODY-Antwort 222 oder 430: der Server antwortet (Fehlerserie und Ausfall enden ohne Meldung). */
+  bodyAnswered(srv: ServerRuntime): void {
+    srv.lastBodyOk = Date.now();
+    srv.failingSince = 0;
+    srv.down = false;
+    this.serverOk(srv);
+  }
+
+  /** Erfolgreiche BODY-Antwort: Fehlerserie beenden. */
+  serverOk(srv: ServerRuntime): void {
+    srv.lastOk = Date.now();
+    if (srv.lastError) srv.lastError = null;
+    if (srv.failLogged) this.log('info', `Server ${srv.cfg.name}: wieder erreichbar`);
+    srv.failLogged = false;
+    srv.backoffMs = 0;
+  }
+
+  /** Schreibfehler beim Ablegen eines Teils: alle Downloads pausieren (einmal protokolliert). */
+  diskFailed(e: any): void {
+    if (this.paused) return;
+    const msg = errMsg(e);
+    this.paused = true;
+    this.pauseReason = 'Schreibfehler';
+    this.dirty = true;
+    this.log('error', `Schreibfehler: ${msg} – Downloads pausiert`);
+    this.wake();
+    this.emit('change');
+  }
+
   async runWorker(srv: ServerRuntime, gen: number): Promise<void> {
     let conn: NntpConnection | null = null;
-    let backoff = 0;
     let idleSince = Date.now();
     const alive = () => this.running && this.gen === gen;
+    const dropConn = () => {
+      if (conn) { srv.live.delete(conn); conn.close(); }
+      conn = null;
+    };
     while (alive()) {
-      if (Date.now() < srv.blockedUntil) { await this.waitForWork(1000); continue; }
+      // Gesperrter Server: keine neue Verbindung aufbauen (bestehende Verbindungen laden weiter)
+      if ((!conn || !conn.connected) && Date.now() < srv.blockedUntil) {
+        await this.waitForWork(Math.max(10, Math.min(1000, srv.blockedUntil - Date.now())));
+        continue;
+      }
       const task = this.paused ? null : this.pickTask(srv);
       if (!task) {
         if (conn && Date.now() - idleSince > 60_000) { srv.live.delete(conn); conn.quit().catch(() => {}); conn = null; }
@@ -245,6 +423,7 @@ export class Engine extends EventEmitter {
       task.job.active++;
       try {
         if (!conn || !conn.connected) {
+          dropConn();
           conn = new NntpConnection({
             host: srv.cfg.host, port: srv.cfg.port, ssl: srv.cfg.ssl,
             rejectUnauthorized: srv.cfg.rejectUnauthorized,
@@ -259,38 +438,38 @@ export class Engine extends EventEmitter {
         conn.onBytes = (n) => { this.bytesWindow += n; job.bytesWindow += n; };
         await this.bucket.take(task.seg.bytes);
         const body = await conn.body(task.seg.messageId);
+        this.bodyAnswered(srv);
         let part: YencPart;
         try {
           part = await this.pool.decode(body);
         } catch (e: any) {
           throw Object.assign(new Error(`Dekodierfehler: ${e?.message ?? e}`), { decode: true });
         }
-        await this.writePart(task, part);
-        this.finishSegment(task, DONE, part.crcOk === false);
-        srv.lastOk = Date.now();
-        if (srv.lastError) srv.lastError = null; // Server funktioniert wieder
-        backoff = 0;
-      } catch (e: any) {
-        if (e instanceof ArticleNotFoundError || e?.decode) {
+        // CRC-Fehler bzw. fehlendes =yend: erst einen anderen zuständigen Server versuchen
+        if (part.crcOk === false && this.levelFor(task.f.tried[task.s] | srv.bit) !== Infinity) {
           this.markNotFound(task, srv);
-        } else {
-          // Verbindungs-/Protokollfehler: Segment zurücklegen, Verbindung neu aufbauen
-          const authFail = e instanceof NntpError && [481, 482, 502].includes((e as any).code);
-          // Verbindungslimit: der Server meldet es so, oder andere Verbindungen laden gerade erfolgreich
-          // (dann können die Zugangsdaten nicht falsch sein). Nur diese Verbindung wartet, kein Fehlerhinweis.
-          const limit = e instanceof NntpError && (e.limit || (authFail && (srv.live.size > 0 || Date.now() - srv.lastOk < 5 * 60_000)));
-          if (limit) {
-            this.releaseSegment(task);
-            if (conn) srv.live.delete(conn);
-            conn?.close();
-            conn = null;
-            if (Date.now() - srv.limitLogged > 5 * 60_000) {
-              srv.limitLogged = Date.now();
-              this.log('warn', `Server ${srv.cfg.name}: Anbieter lässt gerade nicht alle ${srv.cfg.connections} Verbindungen zu (${e.message}) – überzählige Verbindungen versuchen es später erneut`);
-            }
-            await sleep(20_000 + Math.random() * 20_000);
-            continue;
-          }
+          continue;
+        }
+        try {
+          await this.writePart(task, part);
+        } catch (e: any) {
+          if (e && typeof e === 'object' && !e.decode) e.disk = true;
+          throw e;
+        }
+        this.finishSegment(task, DONE, part.crcOk === false);
+      } catch (e: any) {
+        if (e instanceof ArticleNotFoundError || e?.decode || (e instanceof NntpError && e.badId)) {
+          // 430/423, nicht dekodierbar oder ungültige Message-ID: dieser Server hat den Artikel nicht
+          if (e instanceof ArticleNotFoundError) this.bodyAnswered(srv);
+          this.markNotFound(task, srv);
+        } else if (e?.disk) {
+          // Plattenfehler: Segment ohne Zählung zurück, Verbindung und Server nicht bestrafen
+          this.releaseSegment(task);
+          if (!task.job.deleted && !e.jobDeleted) this.diskFailed(e);
+        } else if (e instanceof NntpError && (e.midBody || e.article
+          // Abbruch nach BODY vor der Statuszeile: Artikelfehler, wenn der Server eben noch Artikel lieferte
+          || (e.beforeStatus && srv.lastBodyOk > 0 && Date.now() - srv.lastBodyOk <= RECENT_BODY_MS))) {
+          // Artikelfehler: zählt für dieses Segment, nach MAX_SOFT_ERRORS wie "nicht gefunden"
           const f = task.f;
           f.softErrors[task.s]++;
           if (f.softErrors[task.s] >= MAX_SOFT_ERRORS) {
@@ -300,21 +479,27 @@ export class Engine extends EventEmitter {
             this.releaseSegment(task);
           }
           srv.errors++;
-          if (conn) srv.live.delete(conn);
-          conn?.close();
-          conn = null;
-          srv.lastError = String(e?.message ?? e);
-          if (authFail) {
-            // nur diese Verbindung pausiert; laufende Verbindungen des Servers laden weiter
-            if (Date.now() - srv.limitLogged > 60_000) {
+          srv.lastError = errMsg(e);
+          if (!conn?.connected) dropConn();
+        } else {
+          // Verbindungs-/Serverfehler: Segment ohne Zählung zurücklegen, Server mit Backoff sperren
+          this.releaseSegment(task);
+          dropConn();
+          const authFail = e instanceof NntpError && [481, 482, 502].includes((e as any).code);
+          // Verbindungslimit: der Server meldet es so, oder andere Verbindungen laden gerade erfolgreich
+          // (dann können die Zugangsdaten nicht falsch sein). Nur Verbindungen ohne Anmeldung warten, kein Fehlerhinweis.
+          const limit = e instanceof NntpError && (e.limit || (authFail && (srv.live.size > 0 || Date.now() - srv.lastOk < 5 * 60_000)));
+          if (limit) {
+            if (Date.now() - srv.limitLogged > 5 * 60_000) {
               srv.limitLogged = Date.now();
-              this.log('error', `Server ${srv.cfg.name}: ${srv.lastError} – neuer Versuch in 60 s`);
+              this.log('warn', `Server ${srv.cfg.name}: Anbieter lässt gerade nicht alle ${srv.cfg.connections} Verbindungen zu (${e.message}) – überzählige Verbindungen versuchen es später erneut`);
             }
-            await sleep(60_000);
+            const jitter = testFast() ? 1_000 + Math.random() * 1_000 : 20_000 + Math.random() * 20_000;
+            srv.blockedUntil = Math.max(srv.blockedUntil, Date.now() + jitter);
           } else {
-            backoff = Math.min(backoff ? backoff * 2 : 1000, 30_000);
-            if (backoff >= 8000) this.log('warn', `Server ${srv.cfg.name}: ${srv.lastError} – warte ${backoff / 1000} s`);
-            await sleep(backoff);
+            srv.errors++;
+            srv.lastError = errMsg(e);
+            this.serverFailed(srv, srv.lastError);
           }
         }
       } finally {
@@ -323,21 +508,24 @@ export class Engine extends EventEmitter {
       }
     }
     if (conn) srv.live.delete(conn);
-    conn?.quit().catch(() => {});
+    (conn as NntpConnection | null)?.quit().catch(() => {});
   }
 
-  /** Niedrigste Priorität unter den aktiven Servern, die dieses Segment noch nicht hatten. */
-  levelFor(tried: number): number {
+  /**
+   * Niedrigste Priorität unter den aktiven Servern, die dieses Segment noch nicht hatten. Ausgefallene
+   * Server zählen nicht – außer `self` (ein ausgefallener Server darf weiter probieren, ob er wieder geht).
+   */
+  levelFor(tried: number, self?: ServerRuntime): number {
     let best = Infinity;
     for (const s of this.servers) {
-      if (!s.usable || (tried & s.bit)) continue;
+      if (!s.usable || (tried & s.bit) || (s.down && s !== self)) continue;
       if (s.cfg.priority < best) best = s.cfg.priority;
     }
     return best;
   }
 
   pickTask(srv: ServerRuntime): Task | null {
-    const primary = this.levelFor(0);
+    const primary = this.levelFor(0, srv);
     for (const job of this.jobs) {
       if (job.paused || job.spaceBlocked || !job.spaceChecked || job.deleted || job.status === 'done' || job.status === 'failed' || this.isPostStatus(job.status)) continue;
       // 1. Retry-Liste (Segmente, die ein anderer Server nicht hatte)
@@ -345,7 +533,7 @@ export class Engine extends EventEmitter {
         const r = job.retry[i];
         const tried = r.f.tried[r.s];
         if (tried & srv.bit) continue;
-        if (this.levelFor(tried) !== srv.cfg.priority) continue;
+        if (this.levelFor(tried, srv) !== srv.cfg.priority) continue;
         job.retry.splice(i, 1);
         if (r.f.status[r.s] !== PENDING) { i--; continue; }
         return this.claim(job, r.f, r.s);
@@ -381,8 +569,13 @@ export class Engine extends EventEmitter {
   releaseSegment(t: Task): void {
     if (t.f.status[t.s] !== ACTIVE) return;
     t.f.status[t.s] = PENDING;
-    if (t.f.tried[t.s] === 0) t.f.cursor = Math.min(t.f.cursor, t.s);
-    else t.job.retry.push({ f: t.f, s: t.s });
+    const tried = t.f.tried[t.s];
+    if (tried === 0) t.f.cursor = Math.min(t.f.cursor, t.s);
+    else if (this.levelFor(tried) === Infinity && this.servers.some((s) => s.usable && !s.down)) {
+      // kein Server mehr zuständig (z. B. Backup inzwischen deaktiviert): abschließen statt hängen
+      this.finishSegment(t, FAILED, false);
+      return;
+    } else t.job.retry.push({ f: t.f, s: t.s });
     this.wake();
   }
 
@@ -434,41 +627,58 @@ export class Engine extends EventEmitter {
   async openFile(job: Job, f: JobFile): Promise<FileHandle> {
     if (f.handle) return f.handle;
     if (!f.opening) {
-      f.opening = (async () => {
-        await fs.mkdir(job.dir, { recursive: true });
+      const deletedError = () => Object.assign(new Error('Job wurde gelöscht'), { jobDeleted: true });
+      const opening: Promise<FileHandle> = (async () => {
+        // Ordner eines gelöschten Jobs nicht wieder anlegen
+        const exists = await fs.stat(job.dir).then((st) => st.isDirectory(), () => false);
+        if (job.deleted || f.opening !== opening) throw deletedError();
+        if (!exists) await fs.mkdir(job.dir, { recursive: true });
         const p = this.partPath(job, f);
         const h = await fs.open(p, existsSync(p) ? 'r+' : 'w+');
+        // Während des Öffnens gelöscht/gestoppt (closeFile)? Dann sofort schließen und nicht schreiben.
+        if (job.deleted || f.opening !== opening) {
+          await h.close().catch(() => {});
+          throw deletedError();
+        }
         f.handle = h;
         return h;
       })();
-      f.opening.catch(() => { f.opening = null; });
+      f.opening = opening;
+      opening.catch(() => { if (f.opening === opening) f.opening = null; });
     }
     return f.opening;
   }
 
   async closeFile(f: JobFile): Promise<void> {
     const h = f.handle;
+    const opening = f.opening;
     f.handle = null;
     f.opening = null;
     if (h) await h.close().catch(() => {});
+    if (opening) {
+      // laufendes Öffnen abwarten und dessen Handle schließen (openFile schließt es selbst, wenn es den Wechsel bemerkt)
+      const h2 = await opening.catch(() => null);
+      if (h2 && h2 !== h) await h2.close().catch(() => {});
+    }
   }
 
   async writePart(t: Task, part: YencPart): Promise<void> {
     const { job, f } = t;
-    if (job.deleted || (f.finished && f.finalName)) return;
-    if (part.name && !f.yencName) f.yencName = part.name;
-    if (part.fileSize > 0 && !f.fileSize) f.fileSize = part.fileSize;
-    let pos = Math.max(0, (part.begin || 1) - 1);
-    if (!part.begin && part.part && part.part > 1) {
-      // ohne =ypart: Position aus Segmentgrößen schätzen
-      pos = (part.part - 1) * part.data.length;
-    }
-    if (f.fileSize && pos + part.data.length > f.fileSize) {
-      throw Object.assign(new Error('Teil liegt außerhalb der Dateigröße'), { decode: true });
-    }
-    const h = await this.openFile(job, f);
+    // vor dem ersten await zählen: deleteJob/stop warten auf writes == 0, bevor sie die Datei schließen
     f.writes++;
     try {
+      if (job.deleted || (f.finished && f.finalName)) return;
+      if (part.name && !f.yencName) f.yencName = part.name;
+      if (part.fileSize > 0 && !f.fileSize) f.fileSize = part.fileSize;
+      let pos = Math.max(0, (part.begin || 1) - 1);
+      if (!part.begin && part.part && part.part > 1) {
+        // ohne =ypart: Position aus Segmentgrößen schätzen
+        pos = (part.part - 1) * part.data.length;
+      }
+      if (f.fileSize && pos + part.data.length > f.fileSize) {
+        throw Object.assign(new Error('Teil liegt außerhalb der Dateigröße'), { decode: true });
+      }
+      const h = await this.openFile(job, f);
       await h.write(part.data, 0, part.data.length, pos);
     } finally {
       f.writes--;
@@ -493,21 +703,57 @@ export class Engine extends EventEmitter {
       await fs.rm(part, { force: true });
       this.log('warn', `${f.subjectName ?? 'Datei'}: keine Artikel verfügbar`, job);
     } else {
-      if (f.handle && f.fileSize) await f.handle.truncate(f.fileSize).catch(() => {});
-      await this.closeFile(f);
-      const name = await uniqueName(job.dir, this.chooseName(f));
-      await fs.rename(part, join(job.dir, name));
-      f.finalName = name;
-      if (f.segFailed > 0) this.log('warn', `${name}: ${f.segFailed} von ${f.status.length} Artikeln fehlen`, job);
+      const wanted = this.chooseName(f);
+      try {
+        if (f.fileSize) {
+          if (f.handle) await f.handle.truncate(f.fileSize);
+          else if ((await fs.stat(part)).size !== f.fileSize) await fs.truncate(part, f.fileSize);
+        }
+        await this.closeFile(f);
+        const name = await uniqueName(job.dir, wanted);
+        await fs.rename(part, join(job.dir, name));
+        f.finalName = name;
+        f.completeError = null;
+        f.completeTries = 0;
+      } catch (e: any) {
+        // Segmente bleiben DONE; mit Backoff neu versuchen, nach dem letzten Fehlversuch als Fehler abschließen
+        await this.closeFile(f);
+        const msg = errMsg(e);
+        f.completeTries++;
+        if (f.completeTries > COMPLETE_RETRIES) {
+          f.completeError = msg;
+          f.completeTries = 0;
+          this.dirty = true;
+          this.log('error', `${wanted}: konnte nicht fertiggestellt werden: ${msg}`, job);
+          this.checkJobProgress(job);
+          return;
+        }
+        f.finished = false;
+        const wait = completeRetryDelay(f.completeTries);
+        if (f.completeTries === 1) this.log('warn', `${wanted}: konnte nicht fertiggestellt werden: ${msg} – neuer Versuch in ${Math.max(1, Math.floor(wait / 1000))} s`, job);
+        this.dirty = true;
+        const t = setTimeout(() => {
+          if (!this.running || job.deleted || !this.jobs.includes(job)) return;
+          this.completeFile(job, f).catch((err) => this.log('error', `Datei abschließen: ${errMsg(err)}`, job));
+        }, wait);
+        t.unref?.();
+        return;
+      }
+      if (f.segFailed > 0) this.log('warn', `${f.finalName}: ${f.segFailed} von ${f.status.length} Artikeln fehlen`, job);
     }
     this.dirty = true;
     if (f.isPar2 && !f.isRecovery) await this.onIndexDone(job);
     this.checkJobProgress(job);
   }
 
+  /** Datei gilt als fertig: abgeschlossen und umbenannt (bzw. ohne Artikel oder endgültig gescheitert). */
+  fileDone(f: JobFile): boolean {
+    return f.finished && (f.finalName !== null || f.segDone === 0 || f.completeError !== null);
+  }
+
   checkJobProgress(job: Job): void {
     const main = job.files.filter((f) => !f.held && !f.skipped);
-    if (!main.every((f) => f.finished)) return;
+    if (!main.every((f) => this.fileDone(f))) return;
     const held = job.files.filter((f) => f.held);
     const damaged = job.files.some((f) => f.segFailed > 0 || f.crcErrors > 0);
     if (held.length && damaged && this.cfg.post.par2) {
@@ -582,7 +828,7 @@ export class Engine extends EventEmitter {
         (p, d) => { job.postPct = p === null ? null : Math.round(p * 10) / 10; if (d !== undefined) job.postDetail = d; },
       );
     } catch (e: any) {
-      result = { ok: false, message: `Nachbearbeitung abgebrochen: ${e?.message ?? e}`, finalDir: job.dir, renamed: [], repaired: false, extracted: [] };
+      result = { ok: false, message: `Nachbearbeitung abgebrochen: ${e?.message ?? e}`, finalDir: job.dir, renamed: [], repaired: false, par2Verified: false, extracted: [] };
     }
     // Reparatur fehlgeschlagen, aber übersprungene Reparaturdaten vorhanden → nachladen und erneut versuchen
     if (!result.ok && !job.postRetried && job.files.some((f) => f.skipped)) {
@@ -592,23 +838,36 @@ export class Engine extends EventEmitter {
       return;
     }
     const failedSegs = job.files.reduce((a, f) => a + f.segFailed, 0);
+    const crcErrors = job.files.reduce((a, f) => a + f.crcErrors, 0);
     const size = job.files.reduce((a, f) => a + (f.skipped ? 0 : f.totalBytes), 0);
+    // Fehlende/fehlerhafte Artikel ohne erfolgreiche par2-Prüfung: nicht als „Fertig“ melden
+    const incomplete = failedSegs + crcErrors > 0 && result.ok && !result.par2Verified;
+    // Dateien, die nicht fertiggestellt werden konnten (truncate/rename endgültig gescheitert)
+    const hints = job.files.filter((f) => f.completeError).map((f) => `${this.chooseName(f)}: konnte nicht fertiggestellt werden: ${f.completeError}`);
+    let message = result.message;
+    if (failedSegs && result.ok && result.repaired) message += ` (${failedSegs} fehlende Artikel repariert)`;
+    if (incomplete) message += ` – unvollständig: ${failedSegs + crcErrors} Artikel fehlen bzw. fehlerhaft, keine par2-Prüfung möglich`;
+    if (hints.length) message += ` – ${hints.join('; ')}`;
+    const success = result.ok && !incomplete && !hints.length;
     const entry: HistoryView = {
       id: job.id,
       name: job.name,
-      status: result.ok ? 'done' : 'failed',
+      status: success ? 'done' : 'failed',
       sizeBytes: size,
       completedAt: Date.now(),
       durationSec: Math.round((Date.now() - (job.started ?? job.added)) / 1000),
       path: result.finalDir,
-      message: result.message + (failedSegs && result.ok ? ` (${failedSegs} fehlende Artikel repariert)` : ''),
+      message,
       log: job.log.slice(-100),
     };
-    this.log(result.ok ? 'info' : 'error', `${result.ok ? 'Fertig' : 'Fehlgeschlagen'}: ${result.message}`, job);
+    this.log(success ? 'info' : 'error', success ? `Fertig: ${result.message}` : `Fehlgeschlagen: ${message}`, job);
     this.history.unshift(entry);
     if (this.history.length > 500) this.history.length = 500;
     this.jobs = this.jobs.filter((j) => j !== job);
-    if (result.ok) {
+    if (success) {
+      // nur Ordner aufräumen, aus denen tatsächlich per MD5 übernommen wurde
+      const key = (d: string) => resolve(d).toLowerCase();
+      job.adoptDirs = job.adoptDirs.filter((d) => job.adoptedFrom.has(key(d)));
       if (this.cfg.post.cleanupAll) await this.cleanupEarlierAttempts(job, result.finalDir ?? null);
       else await this.cleanupAdoptLeftovers(job);
       await removeIfEmpty(job.dir);
@@ -650,11 +909,26 @@ export class Engine extends EventEmitter {
     let u: URL;
     try { u = new URL(url); } catch { throw new Error('Ungültige URL'); }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('Nur http/https-Links werden unterstützt');
-    const res = await fetch(u, { signal: AbortSignal.timeout(60_000), redirect: 'follow' });
+    // Fehlermeldungen ohne URL: sie kann Indexer-Schlüssel enthalten (apikey=…)
+    const fail = (e: any) => {
+      const why = e?.name === 'TimeoutError' ? 'Zeitüberschreitung' : String(e?.cause?.code ?? 'Netzwerkfehler');
+      return new Error(`Download der NZB fehlgeschlagen: ${why}`);
+    };
+    let res: Response;
+    try {
+      res = await fetch(u, { signal: AbortSignal.timeout(60_000), redirect: 'follow' });
+    } catch (e) {
+      throw fail(e);
+    }
     if (!res.ok) throw new Error(`Download der NZB fehlgeschlagen: HTTP ${res.status}`);
     const len = Number(res.headers.get('content-length') || 0);
     if (len > 200 * 1024 * 1024) throw new Error('NZB ist zu groß');
-    const text = await res.text();
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (e) {
+      throw fail(e);
+    }
     let fname = name;
     const cd = res.headers.get('content-disposition');
     const cm = cd?.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
@@ -676,7 +950,7 @@ export class Engine extends EventEmitter {
         cursor: 0, doneBytes: 0, failedBytes: 0, segDone: 0, segFailed: 0, crcErrors: 0,
         totalBytes: nf.segments.reduce((a, s) => a + s.bytes, 0),
         isPar2, isRecovery, held: false, skipped: false, finished: false, finalName: null,
-        handle: null, opening: null, writes: 0, checking: false, md5ok: false,
+        completeError: null, completeTries: 0, handle: null, opening: null, writes: 0, checking: false, md5ok: false,
       };
     });
     // Reihenfolge: par2-Index zuerst (für Deobfuskierung), dann Daten, Recovery-par2 nur bei Bedarf
@@ -694,10 +968,10 @@ export class Engine extends EventEmitter {
     return {
       id: jid, name, password: o.password, category: o.category, added: o.added, started: null,
       paused: o.paused, status: 'queued', message: null,
-      dir: join(this.cfg.downloadDir, `${name}.${jid}`),
+      dir: join(this.cfg.downloadDir, `${jobDirStem(name)}.${jid}`),
       nzb: doc, files, retry: [], active: 0, deleted: false, recoveryUnheld: false, postRetried: false,
       bytesWindow: 0, speedBps: 0, log: [],
-      adoptDirs: [], par2Entries: null, existing: null, postPct: null, postDetail: null,
+      adoptDirs: [], adoptedFrom: new Set(), par2Entries: null, existing: null, postPct: null, postDetail: null,
       spaceIgnore: false, spaceBlocked: false, spaceNote: null, spaceChecked: false,
     };
   }
@@ -712,6 +986,7 @@ export class Engine extends EventEmitter {
   setPaused(p: boolean, reason: string | null = null): void {
     this.paused = p;
     this.pauseReason = p ? reason : null;
+    this.dirty = true; // Pause gehört zum gespeicherten Zustand (queue.json)
     this.log('info', p ? `Downloads pausiert${reason ? `: ${reason}` : ''}` : 'Downloads fortgesetzt');
     this.wake();
     this.emit('change');
@@ -886,22 +1161,105 @@ export class Engine extends EventEmitter {
     this.spaceTimer = setTimeout(() => { this.spaceTimer = null; this.evaluateSpace().catch(() => {}); }, 300);
   }
 
+  /**
+   * Überwachter Ordner: jede NZB genau einmal übernehmen. Zuerst `x.nzb` → `x.nzb.wird-hinzugefuegt`
+   * umbenennen (gelingt das nicht: nicht importieren), dann importieren und als `.hinzugefuegt`
+   * bzw. `.fehler` markieren. Reste `.wird-hinzugefuegt` eines Absturzes werden beim Start einmal importiert.
+   */
+  private watchScanning = false;
   async scanWatchDir(): Promise<void> {
+    if (this.watchScanning) return; // ein Durchgang zur Zeit
+    this.watchScanning = true;
+    try { await this.scanWatchDirOnce(); } finally { this.watchScanning = false; }
+  }
+
+  private async scanWatchDirOnce(): Promise<void> {
     const dir = this.cfg.watchDir;
     if (!dir || !existsSync(dir)) return;
-    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    if (!this.watchStartupDone) {
+      this.watchStartupDone = true;
+      const done = await this.loadWatchImported();
+      for (const e of entries) {
+        if (!e.isFile() || !/\.nzb\.wird-hinzugefuegt$/i.test(e.name)) continue;
+        const claimed = join(dir, e.name);
+        // schon übernommen, ließ sich nur nicht umbenennen (gleicher Pfad, gleiche Größe und mtime)
+        try {
+          const st = await fs.stat(claimed);
+          if (done.some((x) => x.path === claimed && x.size === st.size && x.mtime === Math.floor(st.mtimeMs))) continue;
+        } catch { continue; }
+        const base = e.name.slice(0, -'.wird-hinzugefuegt'.length);
+        await this.importWatched(claimed, join(dir, base), base);
+      }
+    }
+    for (const e of entries) {
       if (!e.isFile() || !/\.nzb$/i.test(e.name)) continue;
       const p = join(dir, e.name);
+      const claimed = `${p}.wird-hinzugefuegt`;
       try {
         const st = await fs.stat(p);
         if (Date.now() - st.mtimeMs < 2000) continue; // wird evtl. noch geschrieben
-        await this.addNzb(await fs.readFile(p, 'utf8'), e.name);
-        await fs.rename(p, p + '.hinzugefuegt');
+      } catch { continue; } // inzwischen weg
+      try {
+        await fs.rename(p, claimed);
       } catch (err: any) {
-        this.log('error', `Überwachter Ordner: ${e.name}: ${err?.message ?? err}`);
-        await fs.rename(p, p + '.fehler').catch(() => {});
+        if (err?.code === 'ENOENT') continue; // inzwischen entfernt
+        if (!this.watchWarned.has(p)) {
+          this.watchWarned.add(p);
+          this.log('warn', `Überwachter Ordner: ${e.name}: kann nicht umbenannt werden (${errMsg(err)}) – NZB wird nicht übernommen`);
+        }
+        continue;
+      }
+      this.watchWarned.delete(p);
+      await this.importWatched(claimed, p, e.name);
+    }
+  }
+
+  /** Importiert eine schon als `.wird-hinzugefuegt` markierte NZB (`base` = ursprünglicher Pfad `x.nzb`). */
+  async importWatched(claimed: string, base: string, name: string): Promise<void> {
+    let ok = false;
+    try {
+      await this.addNzb(await fs.readFile(claimed, 'utf8'), name);
+      ok = true;
+    } catch (err: any) {
+      this.log('error', `Überwachter Ordner: ${name}: ${errMsg(err)}`);
+      await fs.rename(claimed, `${base}.fehler`).catch(() => {});
+    }
+    if (!ok) return;
+    // Ein Fehler hier darf den erfolgreichen Import nicht zu „.fehler“ machen; die Datei bleibt
+    // `.wird-hinzugefuegt` und wird im laufenden Betrieb nicht erneut importiert.
+    let firstErr: any = null;
+    for (let i = 0; i <= 9; i++) {
+      const target = i === 0 ? `${base}.hinzugefuegt` : `${base}.hinzugefuegt.${i}`;
+      try {
+        if (i > 0 && existsSync(target)) continue; // ältere Markierung nicht überschreiben
+        await fs.rename(claimed, target);
+        return;
+      } catch (err: any) {
+        firstErr ??= err;
       }
     }
+    // Kein Name ging: merken, damit der Neustart die Datei nicht ein zweites Mal übernimmt
+    try {
+      const st = await fs.stat(claimed);
+      const list = (await this.loadWatchImported()).filter((x) => x.path !== claimed);
+      list.push({ path: claimed, size: st.size, mtime: Math.floor(st.mtimeMs) });
+      await writeJsonAtomic(join(dataDir(), 'watch-imported.json'), list.slice(-WATCH_IMPORTED_MAX));
+    } catch { /* Datei inzwischen weg bzw. Datenordner nicht schreibbar */ }
+    this.log('warn', `Überwachter Ordner: ${name}: übernommen, aber nicht umbenannt (${errMsg(firstErr)}) – bleibt als ${basename(claimed)} liegen`);
+  }
+
+  /** Liste schon übernommener `.wird-hinzugefuegt`-Dateien (watch-imported.json im Datenordner). */
+  async loadWatchImported(): Promise<Array<{ path: string; size: number; mtime: number }>> {
+    for (const p of [join(dataDir(), 'watch-imported.json'), join(dataDir(), 'watch-imported.json.bak')]) {
+      try {
+        const v = JSON.parse(await fs.readFile(p, 'utf8'));
+        if (Array.isArray(v)) {
+          return v.filter((x) => x && typeof x.path === 'string' && typeof x.size === 'number' && typeof x.mtime === 'number');
+        }
+      } catch { /* nächste */ }
+    }
+    return [];
   }
 
   // ---------------------------------------------------------------- Ansicht
@@ -977,10 +1335,15 @@ export class Engine extends EventEmitter {
     let entries: import('node:fs').Dirent[] = [];
     try { entries = await fs.readdir(this.cfg.downloadDir, { withFileTypes: true }); } catch { /* fehlt */ }
     const lname = job.name.toLowerCase();
+    const lstem = jobDirStem(job.name).toLowerCase(); // so heißt der Namensteil eines eigenen Job-Ordners
     for (const e of entries) {
       if (!e.isDirectory()) continue;
       const n = e.name.toLowerCase();
-      if (n !== lname && !n.startsWith(lname + '.')) continue;
+      const own = /^(.*)\.[0-9a-f]{12}$/.exec(n);
+      if (own) {
+        // NeoBinz-Ordner `<X>.<12 Hex>`: nur, wenn <X> genau der Jobname ist (nicht „Film.2023.German.<hex>“ für „Film“)
+        if (own[1] !== lname && own[1] !== lstem) continue;
+      } else if (n !== lname && !n.startsWith(lname + '.')) continue;
       const d = join(this.cfg.downloadDir, e.name);
       if (key(d) === key(job.dir) || used.has(key(d))) continue;
       if (await hasFiles(d)) out.push(d);
@@ -990,7 +1353,7 @@ export class Engine extends EventEmitter {
 
   indexPending(job: Job): boolean {
     const index = job.files.filter((f) => f.isPar2 && !f.isRecovery);
-    return index.length > 0 && !index.every((f) => f.finished);
+    return index.length > 0 && !index.every((f) => this.fileDone(f));
   }
 
   addEntries(job: Job, entries: Par2FileEntry[]): void {
@@ -1025,7 +1388,7 @@ export class Engine extends EventEmitter {
   async onIndexDone(job: Job): Promise<void> {
     if (!job.adoptDirs.length || !job.files.some((f) => f.checking)) return;
     const index = job.files.filter((f) => f.isPar2 && !f.isRecovery);
-    if (!index.every((f) => f.finished)) return;
+    if (!index.every((f) => this.fileDone(f))) return;
     for (const f of index) {
       if (!f.finalName) continue;
       try { this.addEntries(job, parsePar2File(join(job.dir, f.finalName)).files); } catch { /* keine gültige par2 */ }
@@ -1083,8 +1446,15 @@ export class Engine extends EventEmitter {
    */
   async cleanupAdoptLeftovers(job: Job): Promise<void> {
     if (!this.cfg.post.deletePar2) return;
+    const prefix = basename(job.dir).replace(/\.[0-9a-f]{12}$/i, '').toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const own = new RegExp(`^${prefix}\\.[0-9a-f]{12}$`, 'i');
     for (const d of job.adoptDirs) {
       if (resolve(d).toLowerCase() === resolve(job.dir).toLowerCase()) continue;
+      if (!own.test(basename(d))) {
+        // fremder Ordner (z. B. von Alt.Binz): keine Dateien löschen, auch keine par2 – nur entfernen, wenn leer
+        await fs.rmdir(d).catch(() => {});
+        continue;
+      }
       let names: string[];
       try { names = await fs.readdir(d); } catch { continue; }
       const files: string[] = [];
@@ -1133,10 +1503,8 @@ export class Engine extends EventEmitter {
         n = await count(d);
         await fs.rm(d, { recursive: true, force: true }).catch(() => {});
       } else {
-        for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) {
-          if (!e.isFile()) continue;
-          await fs.rm(join(d, e.name), { force: true }).then(() => { n++; }, () => {});
-        }
+        // Fremder Ordner, aus dem übernommen wurde: keine Dateien löschen, nur entfernen, wenn er leer ist
+        // (nicht rekursiv; .neobinz-part-Reste des eigenen Jobs räumt removeIfEmpty im Job-Ordner weg)
         await fs.rmdir(d).catch(() => {});
       }
       if (n) this.log('info', `Reste früherer Versuche gelöscht: ${n} Datei(en) in ${d}`, job);
@@ -1232,6 +1600,7 @@ export class Engine extends EventEmitter {
       await moveFile(src, join(job.dir, name));
     }
     if (job.deleted) return;
+    job.adoptedFrom.add(resolve(dirname(src)).toLowerCase());
     f.finished = true;
     f.status.fill(DONE);
     f.segDone = f.status.length; f.doneBytes = f.totalBytes;
@@ -1248,10 +1617,18 @@ export class Engine extends EventEmitter {
   // ---------------------------------------------------------------- Persistenz
   scheduleSave(): void {
     if (this.saveTimer) return;
-    this.saveTimer = setTimeout(() => { this.saveTimer = null; this.saveNow().catch((e) => this.log('error', `Speichern fehlgeschlagen: ${e?.message ?? e}`)); }, 3000);
+    // frühestens 3 s nach dem letzten Speichern, nach einem Fehler erst nach Ablauf des Backoffs
+    const now = Date.now();
+    const delay = Math.max(SAVE_INTERVAL_MS - (now - this.lastSave), this.saveRetryAt - now, 0);
+    this.saveTimer = setTimeout(() => { this.saveTimer = null; this.saveNow().catch(() => {}); }, Math.max(delay, 50));
+    this.saveTimer.unref?.();
   }
 
-  async saveNow(): Promise<void> {
+  /**
+   * Speichert queue.json und history.json. Schlägt das fehl, bleibt der Zustand „ungespeichert“ und
+   * der Takt versucht es mit Backoff erneut (3 s → 6 s → … 60 s). Wirft nie.
+   */
+  async saveNow(): Promise<boolean> {
     this.dirty = false;
     const queue = this.jobs.map((j) => ({
       id: j.id, name: j.name, password: j.password, category: j.category, added: j.added,
@@ -1259,13 +1636,29 @@ export class Engine extends EventEmitter {
       files: j.files.map((f) => ({
         index: f.index, yencName: f.yencName, fileSize: f.fileSize, held: f.held, skipped: f.skipped,
         finished: f.finished, finalName: f.finalName, crcErrors: f.crcErrors, md5ok: f.md5ok || undefined,
+        completeError: f.completeError ?? undefined,
         status: Buffer.from(f.status.map((x) => (x === ACTIVE ? PENDING : x))).toString('base64'),
         tried: Buffer.from(f.tried.buffer, f.tried.byteOffset, f.tried.byteLength).toString('base64'),
       })),
     }));
     const dir = dataDir();
-    await writeJsonAtomic(join(dir, 'queue.json'), { version: 1, paused: this.paused, jobs: queue });
-    await writeJsonAtomic(join(dir, 'history.json'), this.history);
+    try {
+      await writeJsonAtomic(join(dir, 'queue.json'), { version: 1, paused: this.paused, serverIds: this.serverIds(), jobs: queue });
+      await writeJsonAtomic(join(dir, 'history.json'), this.history);
+    } catch (e: any) {
+      this.dirty = true;
+      this.saveBackoff = this.saveBackoff ? Math.min(this.saveBackoff * 2, SAVE_BACKOFF_MAX_MS) : SAVE_BACKOFF_MS;
+      this.saveRetryAt = Date.now() + this.saveBackoff;
+      this.saveFailures++;
+      if (this.saveFailures === 1) this.log('error', `Speichern fehlgeschlagen: ${errMsg(e)}`);
+      return false;
+    }
+    this.lastSave = Date.now();
+    if (this.saveFailures > 0) this.log('info', `Speichern wieder möglich (nach ${this.saveFailures} Fehlversuchen)`);
+    this.saveFailures = 0;
+    this.saveBackoff = 0;
+    this.saveRetryAt = 0;
+    return true;
   }
 
   async loadState(): Promise<void> {
@@ -1280,6 +1673,9 @@ export class Engine extends EventEmitter {
     if (Array.isArray(hist)) this.history = hist;
     const q = await readJson(join(dir, 'queue.json'));
     if (!q || !Array.isArray(q.jobs)) return;
+    // `tried`-Bits gehören zu Server-Positionen: andere Serverliste → Bits gelten nicht mehr
+    const savedIds = Array.isArray(q.serverIds) ? q.serverIds.map(String) : null;
+    const resetTried = !savedIds || savedIds.join('\n') !== this.serverIds().join('\n');
     for (const sj of q.jobs) {
       try {
         const xml = await fs.readFile(join(dir, 'nzb', `${sj.id}.nzb`), 'utf8');
@@ -1294,11 +1690,26 @@ export class Engine extends EventEmitter {
         for (const sf of sj.files) {
           const f = byIndex.get(sf.index);
           if (!f) continue;
-          Object.assign(f, { yencName: sf.yencName, fileSize: sf.fileSize, held: sf.held, skipped: sf.skipped, finished: sf.finished, finalName: sf.finalName, crcErrors: sf.crcErrors ?? 0, md5ok: !!sf.md5ok });
+          Object.assign(f, {
+            yencName: sf.yencName, fileSize: sf.fileSize, held: sf.held, skipped: sf.skipped, finished: sf.finished, finalName: sf.finalName,
+            crcErrors: sf.crcErrors ?? 0, md5ok: !!sf.md5ok, completeError: typeof sf.completeError === 'string' ? sf.completeError : null,
+          });
           const st = Buffer.from(sf.status, 'base64');
           if (st.length === f.status.length) f.status.set(st);
           const tr = Buffer.from(sf.tried ?? '', 'base64');
-          if (tr.length === f.tried.byteLength) new Uint8Array(f.tried.buffer).set(tr);
+          if (tr.length === f.tried.byteLength && !(resetTried && !f.finished)) new Uint8Array(f.tried.buffer).set(tr);
+          // „fertig“, aber nie umbenannt (Absturz beim Fertigstellen bzw. ältere Version) – vor der Teildatei-Prüfung unten
+          if (f.finished && !f.finalName && f.completeError === null && f.status.some((x) => x === DONE)) {
+            if (existsSync(this.partPath(job, f))) {
+              f.finished = false; // Teildatei noch da: beim Start erneut fertigstellen
+            } else {
+              const nm = this.chooseName(f);
+              let size = -1;
+              try { size = statSync(join(job.dir, nm)).size; } catch { /* nicht da */ }
+              if (f.fileSize && size === f.fileSize) f.finalName = nm; // Umbenennen hatte schon geklappt
+              else f.completeError = 'Teildatei fehlt';
+            }
+          }
           // Wurde eine Teildatei gelöscht? Dann alle "fertig"-Segmente zurücksetzen
           if (!f.finished && !existsSync(this.partPath(job, f))) {
             // Absturz zwischen Umbenennen und Speichern? Dann liegt die fertige Datei schon da.
@@ -1330,6 +1741,11 @@ export class Engine extends EventEmitter {
     }
     if (q.paused) this.paused = true;
   }
+}
+
+/** Namensteil des Job-Ordners vor `.<12 Hex>`: höchstens 200 Byte UTF-8. */
+export function jobDirStem(name: string): string {
+  return truncateUtf8(name, JOB_DIR_STEM_BYTES);
 }
 
 function rank(f: JobFile): number {

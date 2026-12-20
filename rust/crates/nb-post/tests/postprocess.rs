@@ -309,6 +309,7 @@ async fn verschiebt_dateien_ins_ziel_und_loescht_par2() {
     assert!(st.contains(&PostStage::Deobfuscate) && st.contains(&PostStage::Cleanup));
     assert!(!Path::new(&j.dir).exists(), "leerer Download-Ordner wird entfernt");
     assert_eq!(r.message, "Fertig: par2 nicht gefunden, Prüfung übersprungen, 2 Datei(en) verschoben");
+    assert!(!r.par2_verified, "ohne par2-Werkzeug nicht bestätigt");
 }
 
 #[tokio::test]
@@ -393,6 +394,7 @@ async fn ueberspringt_par2_wenn_alles_per_md5_bestaetigt() {
     let r = run_post_process(&j, &base_cfg(), &tools, rec.hooks()).await;
     assert!(r.ok, "{}", r.message);
     assert_eq!(r.message, "Fertig: per MD5 geprüft, 2 Datei(en) verschoben");
+    assert!(r.par2_verified, "per MD5 bestätigt zählt als par2-geprüft");
     assert!(!rec.stages().contains(&PostStage::Verify));
     assert!(rec.logs().iter().any(|l| l.contains("zweite Prüfung übersprungen")));
     // Größe geändert → keine Bestätigung mehr
@@ -432,6 +434,7 @@ async fn echtes_par2_intakter_satz_verifiziert_und_verschiebt() {
     let r = run_post_process(&j, &base_cfg(), &par2_tools(&par2), rec.hooks()).await;
     assert!(r.ok, "{}", r.message);
     assert!(!r.repaired);
+    assert!(r.par2_verified);
     let st = rec.stages();
     assert!(st.contains(&PostStage::Verify) && !st.contains(&PostStage::Repair));
     for (n, b) in &data {
@@ -457,6 +460,7 @@ async fn echtes_par2_repariert_beschaedigte_und_fehlende_dateien() {
     let r = run_post_process(&j, &base_cfg(), &par2_tools(&par2), rec.hooks()).await;
     assert!(r.ok, "{}", r.message);
     assert!(r.repaired);
+    assert!(r.par2_verified);
     assert!(rec.stages().contains(&PostStage::Repair));
     assert_eq!(names(&j.target_dir), vec!["Film.Name.mkv", "Film.Name.nfo", "extra.bin"]);
     for (n, b) in &data {
@@ -629,8 +633,9 @@ async fn echtes_7zip_zip_volumes_mit_wurzelordner_und_verschachtelt() {
     let r = run_post_process(&j, &base_cfg(), &tools, rec.hooks()).await;
     assert!(r.ok, "{} {:?}", r.message, rec.logs());
     assert_eq!(r.extracted, sv(&["rel.zip.001", "inner.7z"]));
-    assert_eq!(names(&j.target_dir), vec!["echt.txt", "film.mkv", "sub"]);
-    assert_eq!(names(&dir), vec!["rel.nfo"]);
+    // lose Dateien (nfo) werden nach dem Entpacken wie ohne Archive mit verschoben
+    assert_eq!(names(&j.target_dir), vec!["echt.txt", "film.mkv", "rel.nfo", "sub"]);
+    assert!(names(&dir).is_empty(), "{:?}", names(&dir));
     assert!(rec.logs().iter().any(|l| l.starts_with("Wurzelordner entfernt: Wurzel")));
     // Fortschritt kommt beim Entpacken an
     assert!(rec.progress().iter().any(|x| x.stage == Some(PostStage::Extract) && x.percent.is_some()));

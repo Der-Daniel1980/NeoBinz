@@ -41,12 +41,21 @@ pub struct NntpError {
     pub message: String,
     /// Server lehnt nur wegen zu vieler gleichzeitiger Verbindungen ab (kein Zugangsdatenfehler).
     pub limit: bool,
+    /// Fehler betrifft den Artikel, nicht Verbindung oder Server: BODY-Antwort weder 222 noch 430/423,
+    /// Abbruch oder Zeitüberschreitung mitten im Rumpf, ungültige Message-ID.
+    pub article: bool,
 }
 
 impl NntpError {
     /// Neuer Fehler ohne Limit-Kennzeichen.
     pub fn new(code: u16, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), limit: false }
+        Self { code, message: message.into(), limit: false, article: false }
+    }
+
+    /// Derselbe Fehler, als Artikelfehler gekennzeichnet.
+    pub fn for_article(mut self) -> Self {
+        self.article = true;
+        self
     }
 }
 
@@ -77,7 +86,18 @@ impl Error {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Error::ArticleNotFound(_))
     }
+
+    /// Fehler des Artikels (zählt gegen das Segment), nicht der Verbindung oder des Servers.
+    pub fn is_article_error(&self) -> bool {
+        matches!(self, Error::Nntp(e) if e.article)
+    }
+    /// Ungültige Message-ID (vor dem Senden erkannt): wie „nicht gefunden“ behandeln.
+    pub fn is_invalid_message_id(&self) -> bool {
+        matches!(self, Error::Nntp(e) if e.article && e.code == 0 && e.message.starts_with(INVALID_ID_PREFIX))
+    }
 }
+
+const INVALID_ID_PREFIX: &str = "Ungültige Message-ID: ";
 
 /// Ergebnis-Typ dieses Crates.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -242,7 +262,6 @@ struct Wire {
 struct Response {
     code: u16,
     text: String,
-    body: Option<Vec<u8>>,
 }
 
 /// Fehler eines Vorgangs: `Fatal` zerstört die Verbindung (wie `fail()` in TS), `Soft` nicht.
@@ -398,25 +417,16 @@ impl Session<'_> {
         }
     }
 
-    /// Kommando senden und Antwort lesen; `multi` entscheidet je Statuscode über einen Rumpf.
-    async fn command(&mut self, line: &str, multi: fn(u16) -> bool) -> std::result::Result<Response, NntpError> {
+    /// Kommando senden und die (einzeilige) Antwort lesen.
+    async fn command(&mut self, line: &str) -> std::result::Result<Response, NntpError> {
         self.write_line(line).await?;
-        self.expect(multi).await
+        self.expect().await
     }
 
-    async fn expect(&mut self, multi: fn(u16) -> bool) -> std::result::Result<Response, NntpError> {
+    async fn expect(&mut self) -> std::result::Result<Response, NntpError> {
         let (code, text) = self.read_status().await?;
-        let body = if multi(code) { Some(self.read_body().await?) } else { None };
-        Ok(Response { code, text, body })
+        Ok(Response { code, text })
     }
-}
-
-fn single_line(_: u16) -> bool {
-    false
-}
-
-fn body_follows(code: u16) -> bool {
-    code == 222
 }
 
 fn parse_status(line: &str) -> std::result::Result<(u16, String), NntpError> {
@@ -436,14 +446,14 @@ fn parse_status(line: &str) -> std::result::Result<(u16, String), NntpError> {
 }
 
 async fn authenticate(s: &mut Session<'_>, opts: &NntpOptions) -> std::result::Result<(), OpError> {
-    let mut r = s.command(&format!("AUTHINFO USER {}", opts.username), single_line).await.map_err(OpError::Fatal)?;
+    let mut r = s.command(&format!("AUTHINFO USER {}", opts.username)).await.map_err(OpError::Fatal)?;
     if r.code == 381 {
-        r = s.command(&format!("AUTHINFO PASS {}", opts.password), single_line).await.map_err(OpError::Fatal)?;
+        r = s.command(&format!("AUTHINFO PASS {}", opts.password)).await.map_err(OpError::Fatal)?;
     }
     if r.code == 281 || r.code == 250 {
         return Ok(());
     }
-    let soft = |code: u16, message: String, limit: bool| OpError::Soft(Error::Nntp(NntpError { code, message, limit }));
+    let soft = |code: u16, message: String, limit: bool| OpError::Soft(Error::Nntp(NntpError { code, message, limit, article: false }));
     if matches!(r.code, 481 | 482 | 502) && is_connection_limit(r.code, &r.text) {
         return Err(soft(r.code, format!("Zu viele gleichzeitige Verbindungen ({} {})", r.code, r.text), true));
     }
@@ -606,13 +616,14 @@ impl NntpConnection {
         };
         let wire = slot.insert(wire);
         let mut s = self.session(wire);
-        let greet = s.expect(single_line).await?;
+        let greet = s.expect().await?;
         if greet.code != 200 && greet.code != 201 {
             // Ablehnung schon bei der Begrüßung hat nie mit dem Passwort zu tun – meist Verbindungslimit/Überlast
             return Err(Error::Nntp(NntpError {
                 code: greet.code,
                 message: format!("Server hat die Verbindung nicht akzeptiert ({} {})", greet.code, greet.text),
                 limit: greet.code == 400 || greet.code == 502,
+                article: false,
             }));
         }
         if !self.opts.username.is_empty() {
@@ -627,7 +638,7 @@ impl NntpConnection {
         let id = message_id.strip_prefix('<').unwrap_or(message_id);
         let id = id.strip_suffix('>').unwrap_or(id);
         if id.is_empty() || id.chars().any(|c| c == '<' || c == '>' || is_js_space(c)) {
-            return Err(Error::Nntp(NntpError::new(0, format!("Ungültige Message-ID: {}", first_chars(message_id, 80)))));
+            return Err(Error::Nntp(NntpError::new(0, format!("{INVALID_ID_PREFIX}{}", first_chars(message_id, 80))).for_article()));
         }
         let mut guard = self.wire.lock().await;
         let mut rx = self.close_tx.subscribe();
@@ -656,8 +667,10 @@ impl NntpConnection {
     async fn body_inner(&self, wire: &mut Wire, id: &str) -> std::result::Result<Vec<u8>, OpError> {
         let mut s = self.session(wire);
         let cmd = format!("BODY <{id}>");
-        let mut r = s.command(&cmd, body_follows).await.map_err(OpError::Fatal)?;
-        if r.code == 480 {
+        // Fehler bis zur Statuszeile betreffen die Verbindung, Fehler im Rumpf den Artikel
+        s.write_line(&cmd).await.map_err(OpError::Fatal)?;
+        let (mut code, mut text) = s.read_status().await.map_err(OpError::Fatal)?;
+        if code == 480 {
             if self.opts.username.is_empty() {
                 return Err(OpError::Soft(Error::Nntp(NntpError::new(
                     480,
@@ -665,20 +678,18 @@ impl NntpConnection {
                 ))));
             }
             authenticate(&mut s, &self.opts).await?;
-            r = s.command(&cmd, body_follows).await.map_err(OpError::Fatal)?;
+            s.write_line(&cmd).await.map_err(OpError::Fatal)?;
+            (code, text) = s.read_status().await.map_err(OpError::Fatal)?;
         }
-        if r.code == 222
-            && let Some(b) = r.body
-        {
-            return Ok(b);
+        if code == 222 {
+            return s.read_body().await.map_err(|e| OpError::Fatal(e.for_article()));
         }
-        if r.code == 430 || r.code == 423 {
-            return Err(OpError::Soft(Error::ArticleNotFound(ArticleNotFoundError { code: r.code, message_id: id.to_string() })));
+        if code == 430 || code == 423 {
+            return Err(OpError::Soft(Error::ArticleNotFound(ArticleNotFoundError { code, message_id: id.to_string() })));
         }
-        Err(OpError::Soft(Error::Nntp(NntpError::new(
-            r.code,
-            format!("Unerwartete Serverantwort auf BODY ({} {})", r.code, r.text),
-        ))))
+        Err(OpError::Soft(Error::Nntp(
+            NntpError::new(code, format!("Unerwartete Serverantwort auf BODY ({code} {text})")).for_article(),
+        )))
     }
 
     /// Meldet sich mit QUIT ab (Fehler werden ignoriert) und schließt die Verbindung.
@@ -693,7 +704,7 @@ impl NntpConnection {
                 tokio::select! {
                     biased;
                     _ = rx.changed() => {},
-                    _ = s.command("QUIT", single_line) => {},
+                    _ = s.command("QUIT") => {},
                 }
             }
         }
@@ -778,8 +789,11 @@ mod tests {
         assert_eq!(e.to_string(), "Artikel nicht gefunden: <a@b>");
         assert!(e.is_not_found());
         assert_eq!(e.code(), 430);
-        let e: Error = NntpError { code: 482, message: "x".into(), limit: true }.into();
+        let e: Error = NntpError { code: 482, message: "x".into(), limit: true, article: false }.into();
         assert!(e.is_limit());
-        assert_eq!(e.to_string(), "x");
+        assert!(!e.is_article_error());
+        let e: Error = NntpError::new(500, "y").for_article().into();
+        assert!(e.is_article_error() && !e.is_limit());
+        assert_eq!(e.to_string(), "y");
     }
 }

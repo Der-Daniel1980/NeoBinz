@@ -502,7 +502,7 @@ export async function allVerifiedByMd5(dir: string, mainPar2: string, verified: 
 export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: FoundTools,
   log: (m: string) => void, onStage: (s: PostStage) => void,
   onProgress: (pct: number | null, detail?: string) => void = () => {}): Promise<PostResult> {
-  const result: PostResult = { ok: false, message: '', finalDir: job.dir, renamed: [], repaired: false, extracted: [] };
+  const result: PostResult = { ok: false, message: '', finalDir: job.dir, renamed: [], repaired: false, par2Verified: false, extracted: [] };
   const notes: string[] = [];
   const dir = job.dir;
   const target = job.targetDir;
@@ -549,6 +549,7 @@ export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: Found
         if (await allVerifiedByMd5(dir, mainPath, job.verifiedFiles)) {
           log('par2: alle Dateien wurden schon vollständig per MD5 gegen den par2-Index bestätigt – zweite Prüfung übersprungen');
           notes.push('per MD5 geprüft');
+          result.par2Verified = true;
         } else {
           onStage('verify');
           repairBackupsBefore = new Set(await topFiles(dir));
@@ -558,7 +559,7 @@ export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: Found
             return await finish(false, `par2 nicht startbar: ${v.error}`);
           }
           const vo = interpretPar2(v.code, v.output);
-          if (vo.state === 'ok') notes.push('par2 geprüft');
+          if (vo.state === 'ok') { notes.push('par2 geprüft'); result.par2Verified = true; }
           else if (vo.state === 'impossible') {
             return await finish(false, 'Reparatur nicht möglich: zu viele Blöcke fehlen oder sind beschädigt');
           } else {
@@ -569,6 +570,7 @@ export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: Found
               return await finish(false, ro.state === 'impossible' ? 'Reparatur nicht möglich: zu viele Blöcke fehlen oder sind beschädigt' : `par2-Reparatur fehlgeschlagen (Code ${r.code})`);
             }
             result.repaired = true;
+            result.par2Verified = true;
             notes.push('repariert');
           }
         }
@@ -583,6 +585,22 @@ export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: Found
     await mkdir(target, { recursive: true });
     const sameDir = samePath(dir, target);
     const archiveFiles = new Set<string>();
+    /**
+     * Lose Dateien ins Ziel verschieben (gleiche Regel mit und ohne Archive): alles außer Volumes der
+     * entpackten Archive, par2-Dateien, Reparatur-Sicherungen (datei.1 …) und .neobinz-part-Dateien.
+     */
+    const moveLoose = async (): Promise<number> => {
+      let moved = 0;
+      for (const f of remaining) {
+        if (archiveFiles.has(f) || par2s.includes(f) || f.endsWith('.neobinz-part')) continue;
+        if (repairBackupsBefore.size > 0 && /\.\d+$/.test(f) && !repairBackupsBefore.has(f) && remaining.includes(f.replace(/\.\d+$/, ''))) continue; // par2-Sicherungskopie
+        if (!(await pathExists(join(dir, f)))) continue;
+        const name = await uniqueName(target, f);
+        await moveFile(join(dir, f), join(target, name));
+        moved++;
+      }
+      return moved;
+    };
 
     if (firsts.length > 0) {
       onStage('extract');
@@ -635,18 +653,13 @@ export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: Found
       // verschachtelte Archive (Zwischenprodukte) nach Erfolg löschen
       if (cfg.deleteArchives) for (const p of nestedDone) await rm(p, { force: true }).catch(() => {});
       if (cfg.stripRootFolder) { try { await stripRoot(target, log); } catch (e) { log(`Wurzelordner nicht entfernt: ${(e as Error).message}`); } }
+      // Lose Dateien neben den Archiven (z. B. movie.mkv neben subs.7z, nfo) ebenfalls ins Ziel – erst danach wird aufgeräumt
+      if (!sameDir) await moveLoose();
       result.finalDir = target;
       notes.push(`${result.extracted.length} Archiv(e) entpackt`);
     } else if (!sameDir) {
       // Keine Archive: Dateien (außer par2) ins Ziel verschieben
-      let moved = 0;
-      for (const f of remaining) {
-        if (par2s.includes(f)) continue;
-        if (repairBackupsBefore.size > 0 && /\.\d+$/.test(f) && !repairBackupsBefore.has(f) && remaining.includes(f.replace(/\.\d+$/, ''))) continue; // par2-Sicherungskopie
-        const name = await uniqueName(target, f);
-        await moveFile(join(dir, f), join(target, name));
-        moved++;
-      }
+      const moved = await moveLoose();
       result.finalDir = target;
       notes.push(`${moved} Datei(en) verschoben`);
     } else {

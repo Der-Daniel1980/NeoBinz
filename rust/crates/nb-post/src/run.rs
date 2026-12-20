@@ -235,6 +235,41 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Verschiebt `files` aus `dir` nach `target` (freier Name per `unique_name`). Ausgenommen sind par2-Dateien,
+/// Sicherungen einer par2-Reparatur (`datei.1` …) und Teildateien (`.neobinz-part`).
+/// `None` = abgebrochen, sonst die Anzahl verschobener Dateien.
+async fn move_loose_files(
+    dir: &Path,
+    target: &Path,
+    files: &[String],
+    par2s: &[String],
+    remaining: &[String],
+    repair_backups_before: &HashSet<String>,
+    cancel: &CancelFlag,
+) -> Result<Option<usize>, Error> {
+    let mut moved = 0usize;
+    for f in files {
+        if par2s.contains(f) || f.ends_with(".neobinz-part") {
+            continue;
+        }
+        if !repair_backups_before.is_empty()
+            && RE_BACKUP.is_match(f)
+            && !repair_backups_before.contains(f)
+            && remaining.contains(&RE_BACKUP.replace(f, "").into_owned())
+        {
+            continue; // par2-Sicherungskopie
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let name = unique_name(target, f);
+        let (from, to) = (dir.join(f), target.join(&name));
+        blocking(move || move_file(&from, &to)).await??;
+        moved += 1;
+    }
+    Ok(Some(moved))
+}
+
 /// Führt die komplette Nachbearbeitung eines Jobs aus. Fehler landen in `PostResult` (ok=false, deutsche
 /// Meldung); bei Abbruch über `hooks.cancel` wird das laufende Werkzeug beendet und
 /// „Nachbearbeitung abgebrochen“ gemeldet (ohne Skript).
@@ -327,6 +362,7 @@ async fn stages(job: &PostJob, cfg: &PostConfig, tools: &FoundTools, rep: &Rep, 
             if all_verified_by_md5(&dir, &main_path, &job.verified_files) {
                 rep.log("par2: alle Dateien wurden schon vollständig per MD5 gegen den par2-Index bestätigt – zweite Prüfung übersprungen");
                 notes.push("per MD5 geprüft".into());
+                result.par2_verified = true;
             } else {
                 rep.stage(PostStage::Verify);
                 repair_backups_before = top_files(&dir)?.into_iter().collect();
@@ -348,7 +384,10 @@ async fn stages(job: &PostJob, cfg: &PostConfig, tools: &FoundTools, rep: &Rep, 
                     return finish(false, &format!("par2 nicht startbar: {e}"));
                 }
                 match interpret_par2(v.code, &v.output).state {
-                    Par2State::Ok => notes.push("par2 geprüft".into()),
+                    Par2State::Ok => {
+                        notes.push("par2 geprüft".into());
+                        result.par2_verified = true;
+                    }
                     Par2State::Impossible => return finish(false, IMPOSSIBLE),
                     _ => {
                         rep.stage(PostStage::Repair);
@@ -365,6 +404,7 @@ async fn stages(job: &PostJob, cfg: &PostConfig, tools: &FoundTools, rep: &Rep, 
                             return finish(false, &msg);
                         }
                         result.repaired = true;
+                        result.par2_verified = true;
                         notes.push("repariert".into());
                     }
                 }
@@ -486,28 +526,21 @@ async fn stages(job: &PostJob, cfg: &PostConfig, tools: &FoundTools, rep: &Rep, 
                 rep.log(&format!("Wurzelordner nicht entfernt: {e}"));
             }
         }
+        // Lose Dateien neben den Archiven (z. B. movie.mkv + subs.7z) wie im Zweig ohne Archive ins Ziel
+        // verschieben – sonst gelten sie als Reste und „alles aufräumen“ würde sie löschen.
+        if !same_dir {
+            let loose: Vec<String> = remaining.iter().filter(|f| !archive_files.contains(f)).cloned().collect();
+            if move_loose_files(&dir, &target, &loose, &par2s, &remaining, &repair_backups_before, &cancel).await?.is_none() {
+                return Ok(Flow::Cancelled);
+            }
+        }
         result.final_dir = job.target_dir.clone();
         notes.push(format!("{} Archiv(e) entpackt", result.extracted.len()));
     } else if !same_dir {
         // Keine Archive: Dateien (außer par2) ins Ziel verschieben
-        let mut moved = 0usize;
-        for f in &remaining {
-            if par2s.contains(f) {
-                continue;
-            }
-            if !repair_backups_before.is_empty()
-                && RE_BACKUP.is_match(f)
-                && !repair_backups_before.contains(f)
-                && remaining.contains(&RE_BACKUP.replace(f, "").into_owned())
-            {
-                continue; // par2-Sicherungskopie
-            }
-            check_cancel!();
-            let name = unique_name(&target, f);
-            let (from, to) = (dir.join(f), target.join(&name));
-            blocking(move || move_file(&from, &to)).await??;
-            moved += 1;
-        }
+        let Some(moved) = move_loose_files(&dir, &target, &remaining, &par2s, &remaining, &repair_backups_before, &cancel).await? else {
+            return Ok(Flow::Cancelled);
+        };
         result.final_dir = job.target_dir.clone();
         notes.push(format!("{moved} Datei(en) verschoben"));
     } else {

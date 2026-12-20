@@ -16,6 +16,14 @@ export class NntpError extends Error {
   code: number;
   /** Server lehnt nur wegen zu vieler gleichzeitiger Verbindungen ab (kein Zugangsdatenfehler). */
   limit: boolean;
+  /** Verbindung brach ab (Abbruch/Timeout), nachdem der Artikelrumpf schon begonnen hatte – Fehler des Artikels. */
+  midBody = false;
+  /** Server antwortete auf BODY mit einem Code, der weder 222 noch 430/423 ist – Fehler des Artikels. */
+  article = false;
+  /** Message-ID ungültig (Leerzeichen bzw. `<>`) – wie 430 behandeln, ohne den Server zu fragen. */
+  badId = false;
+  /** Verbindung brach nach dem BODY-Befehl ab, bevor die Statuszeile kam. */
+  beforeStatus = false;
   constructor(code: number, message: string, limit = false) {
     super(message);
     this.name = 'NntpError';
@@ -93,6 +101,7 @@ export class NntpConnection {
   private carry: Buffer | null = null;
   private pendingCode = 0;
   private pendingText = '';
+  private bodySent = false; // BODY ist abgeschickt, Statuszeile steht noch aus
 
   constructor(opts: NntpOptions) {
     this.opts = opts;
@@ -163,6 +172,9 @@ export class NntpConnection {
     const s = this.socket;
     const w = this.waiter;
     const of = this.onOpenFail;
+    if (w && this.phase === 'body' && err instanceof NntpError) err.midBody = true;
+    else if (w && this.bodySent && err instanceof NntpError) err.beforeStatus = true;
+    this.bodySent = false;
     this.waiter = null;
     this.resetReceive();
     if (s && !s.destroyed) s.destroy();
@@ -357,20 +369,29 @@ export class NntpConnection {
   body(messageId: string): Promise<Buffer> {
     const id = messageId.replace(/^<|>$/g, '');
     if (/[\s<>]/.test(id) || id === '') {
-      return Promise.reject(new NntpError(0, `Ungültige Message-ID: ${messageId.slice(0, 80)}`));
+      const e = new NntpError(0, `Ungültige Message-ID: ${messageId.slice(0, 80)}`);
+      e.article = true;
+      e.badId = true;
+      return Promise.reject(e);
     }
     return this.enqueue(async () => {
       if (!this._connected) throw new NntpError(0, 'Nicht mit dem Server verbunden');
       const cmd = `BODY <${id}>`;
-      let r = await this.send(cmd, (c) => c === 222);
+      const sendBody = async () => {
+        this.bodySent = true;
+        try { return await this.send(cmd, (c) => c === 222); } finally { this.bodySent = false; }
+      };
+      let r = await sendBody();
       if (r.code === 480) {
         if (!this.opts.username) throw new NntpError(480, 'Server verlangt eine Anmeldung, aber kein Benutzername ist konfiguriert');
         await this.authenticate();
-        r = await this.send(cmd, (c) => c === 222);
+        r = await sendBody();
       }
       if (r.code === 222 && r.body) return r.body;
       if (r.code === 430 || r.code === 423) throw new ArticleNotFoundError(id, r.code);
-      throw new NntpError(r.code, `Unerwartete Serverantwort auf BODY (${r.code} ${r.text})`);
+      const e = new NntpError(r.code, `Unerwartete Serverantwort auf BODY (${r.code} ${r.text})`);
+      e.article = true;
+      throw e;
     });
   }
 

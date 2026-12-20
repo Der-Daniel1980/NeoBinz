@@ -35,6 +35,12 @@ fn work_err(e: nb_nntp::Error) -> WorkErr {
     if e.is_not_found() {
         return WorkErr::NotFound;
     }
+    if e.is_invalid_message_id() {
+        return WorkErr::BadId { msg: e.to_string() };
+    }
+    if e.is_article_error() {
+        return WorkErr::Article { msg: e.to_string() };
+    }
     let code = e.code();
     WorkErr::Conn { msg: e.to_string(), code: (code != 0).then_some(code), limit: e.is_limit() }
 }

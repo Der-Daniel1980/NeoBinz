@@ -134,7 +134,8 @@ test('alles schon vorhanden: nur Kennungen laden, par2 nicht ein zweites Mal', {
   const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
   mocks.push(srv);
   const cfg = makeCfg(srv.port, 'adoptall');
-  const old = join(cfg.downloadDir, 'Komplett.altesid');
+  // eigener Ordner eines früheren Versuchs (<Name>.<12 Hex>): darf aufgeräumt werden – fremde Ordner nie (A5)
+  const old = join(cfg.downloadDir, 'Komplett.0123456789ab');
   mkdirSync(old, { recursive: true });
   writeFileSync(join(old, 'voll.part1.bin'), a);
   writeFileSync(join(old, 'voll.part2.bin'), b);

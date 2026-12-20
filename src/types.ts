@@ -114,6 +114,8 @@ export interface PostResult {
   finalDir: string;
   renamed: Array<{ from: string; to: string }>;
   repaired: boolean;
+  /** par2 meldete „alles korrekt“, eine Reparatur war erfolgreich oder alle Dateien sind per MD5 bestätigt. */
+  par2Verified: boolean;
   extracted: string[];   // Archive, die entpackt wurden
 }
 

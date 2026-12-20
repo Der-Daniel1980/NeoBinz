@@ -65,6 +65,13 @@ export interface AppContext {
   shutdown?: () => void;
 }
 
+/** Pfad einer Anfrage ohne Query und Fragment (für Protokolle). */
+export function pathOnly(url: string | undefined): string {
+  const u = url ?? '/';
+  const cut = u.search(/[?#]/);
+  return cut >= 0 ? u.slice(0, cut) : u;
+}
+
 export function startHttpServer(ctx: AppContext): Promise<Server> {
   const sseClients = new Set<ServerResponse>();
   const appWindows = new Set<ServerResponse>(); // nur App-Fenster (--app), keine normalen Browser-Tabs
@@ -80,7 +87,8 @@ export function startHttpServer(ctx: AppContext): Promise<Server> {
   const server = createServer((req, res) => {
     handle(req, res).catch((e: any) => {
       const status = e instanceof HttpError ? e.status : (e?.status ?? 500);
-      if (status >= 500) engine.log('error', `HTTP ${req.method} ${req.url}: ${e?.message ?? e}`);
+      // nur Methode und Pfad, nie die Query (kann apikey, nzbkey, password oder fremde URLs enthalten)
+      if (status >= 500) engine.log('error', `HTTP ${req.method} ${pathOnly(req.url)}: ${e?.message ?? e}`);
       if (!res.headersSent) sendJson(res, status, { error: String(e?.message ?? e) });
       else res.end();
     });

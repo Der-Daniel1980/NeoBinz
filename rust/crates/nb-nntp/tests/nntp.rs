@@ -212,6 +212,11 @@ async fn ungueltige_message_id_crlf_injection_wird_abgelehnt() {
     let e = nntp_err(c.body("a@x>\r\nQUIT").await.unwrap_err());
     assert!(e.message.contains("Ungültige Message-ID"), "{}", e.message);
     assert!(matches!(c.body("<>").await, Err(Error::Nntp(_))));
+    // Artikelfehler wie 430 (nächster Server bzw. FAILED), kein Verbindungsfehler
+    let e = c.body("a b@x").await.unwrap_err();
+    assert!(e.is_invalid_message_id() && e.is_article_error(), "{e}");
+    let other: Error = nb_nntp::NntpError::new(0, "Verbindung getrennt").into();
+    assert!(!other.is_invalid_message_id());
     assert!(c.connected());
     c.close();
     mock.close().await;

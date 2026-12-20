@@ -29,12 +29,53 @@ export function sanitizeFilename(input: string, fallback = 'datei'): string {
   s = s.trim().replace(/[. ]+$/g, '');
   if (s === '' || s === '.' || s === '..') s = fallback;
   if (WIN_RESERVED.test(s)) s = '_' + s;
-  if (s.length > 200) {
+  // Höchstens 200 Zeichen (Codepoints – Surrogatpaare werden nie zerteilt), Endung bis 12 Zeichen bleibt
+  const cps = [...s];
+  if (cps.length > 200) {
     const dot = s.lastIndexOf('.');
-    const ext = dot > 0 && s.length - dot <= 12 ? s.slice(dot) : '';
-    s = s.slice(0, 200 - ext.length) + ext;
+    const ext = dot > 0 ? [...s.slice(dot)] : [];
+    const keep = ext.length > 0 && ext.length <= 12 ? ext : [];
+    let stem = cps.slice(0, 200 - keep.length).join('');
+    if (!keep.length) stem = stem.replace(/[. ]+$/, ''); // Windows verwirft abschließende Punkte/Leerzeichen
+    s = (stem + keep.join('')) || fallback;
+  }
+  // zusätzlich höchstens 240 Byte UTF-8 (Linux erlaubt 255 Byte je Name), Endung bis 16 Byte bleibt
+  if (Buffer.byteLength(s, 'utf8') > MAX_NAME_BYTES) {
+    const dot = s.lastIndexOf('.');
+    const ext = dot > 0 ? s.slice(dot) : '';
+    const keep = ext && Buffer.byteLength(ext, 'utf8') <= 16 ? ext : '';
+    const stem = keep ? s.slice(0, dot) : s;
+    let cut = truncateUtf8(stem, MAX_NAME_BYTES - Buffer.byteLength(keep, 'utf8'));
+    if (!keep) cut = cut.replace(/[. ]+$/, '');
+    s = (cut + keep) || fallback;
   }
   return s;
+}
+
+/** Höchstlänge eines Datei- bzw. Ordnernamens in Byte (UTF-8). */
+export const MAX_NAME_BYTES = 240;
+
+/** Kürzt auf höchstens `maxBytes` Byte UTF-8, nur an Zeichengrenzen (Codepoints, keine halben Surrogatpaare). */
+export function truncateUtf8(s: string, maxBytes: number): string {
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let out = '';
+  let n = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (n + b > maxBytes) break;
+    out += ch;
+    n += b;
+  }
+  return out;
+}
+
+/**
+ * Entfernt Geheimnisse aus Lognachrichten: `apikey=…`, `api_key=…`, `nzbkey=…`, `password=…`,
+ * `pass=…`, `key=…`, `token=…` werden zu `…=********` (Groß-/Kleinschreibung egal).
+ */
+export function redactSecrets(msg: string): string {
+  // Muster wie in Rust: Wortgrenze davor (also nicht „monkey=…“), Groß-/Kleinschreibung egal
+  return msg.replace(/\b(apikey|api_key|nzbkey|password|pass|key|token)=([^&\s<>"']+)/gi, (_m, k: string) => `${k}=********`);
 }
 
 export function id(): string {

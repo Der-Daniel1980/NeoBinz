@@ -9,7 +9,7 @@ use crate::compat::{self, Par2FileEntry, YencPart};
 use crate::views::*;
 use base64::Engine as _;
 use nb_core::config::{data_dir, write_json_atomic};
-use nb_core::util::{format_bytes, new_id, now_ms, sanitize_filename, TokenBucket};
+use nb_core::util::{format_bytes, new_id, now_ms, redact_secrets, sanitize_filename, truncate_utf8, TokenBucket};
 use nb_core::{Config, FoundTools, NzbDocument, NzbFile, PostResult, PostStage, ServerConfig};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -25,9 +25,37 @@ const PENDING: u8 = 0;
 const ACTIVE: u8 = 1;
 const DONE: u8 = 2;
 const FAILED: u8 = 3;
-/// Verbindungsfehler pro Segment & Server, danach wie „nicht gefunden“
+/// Artikelfehler pro Segment & Server, danach wie „nicht gefunden“
 const MAX_SOFT_ERRORS: u8 = 4;
 const NO_LEVEL: u32 = u32::MAX;
+/// Höchstlänge des Namensteils eines Job-Ordners (vor „.<12 Hex>“) in Byte
+const JOB_DIR_NAME_BYTES: usize = 200;
+/// Wiederholungen beim Fertigstellen einer Datei (nach 2, 4, 8, 16, 32 s)
+const COMPLETE_RETRIES: u32 = 5;
+
+/// Testmodus `NEOBINZ_TEST_FAST=1`: kürzere Wartezeiten (Server-Backoff, Verbindungslimit,
+/// Fertigstellen), damit Black-Box-Tests nicht minutenlang warten.
+fn test_fast() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| std::env::var("NEOBINZ_TEST_FAST").is_ok_and(|v| v == "1"))
+}
+
+/// Backoff eines Servers nach Verbindungs-/Anmeldefehlern: 5 s → 10 s → … höchstens 300 s.
+fn next_server_backoff(prev: u64) -> u64 {
+    let (first, max) = if test_fast() { (1000, 4000) } else { (5000, 300_000) };
+    if prev == 0 { first } else { (prev * 2).min(max) }
+}
+
+/// Wartezeit vor dem n-ten Versuch (1-basiert), eine Datei fertigzustellen: 2, 4, 8, 16, 32 s.
+fn complete_retry_delay(attempt: u32) -> Duration {
+    let ms = 1000u64 << attempt.min(10);
+    Duration::from_millis(if test_fast() { ms / 10 } else { ms })
+}
+
+/// Namensteil des Job-Ordners (vor „.<12 Hex>“), höchstens 200 Byte.
+fn job_dir_base(name: &str) -> &str {
+    truncate_utf8(name, JOB_DIR_NAME_BYTES)
+}
 
 #[derive(Debug, Clone)]
 pub struct AppError {
@@ -102,6 +130,10 @@ struct JobFile {
     adopt_again: bool,
     /// fertig geladen, aber noch nicht umbenannt – Nachbearbeitung muss warten
     finalizing: bool,
+    /// Fertigstellen (truncate/rename) endgültig gescheitert – Datei gilt trotzdem als abgeschlossen
+    complete_error: Option<String>,
+    /// fehlgeschlagene Versuche, die Datei fertigzustellen
+    complete_tries: u32,
 }
 
 impl JobFile {
@@ -135,8 +167,10 @@ struct Job {
     log: VecDeque<String>,
     post_pct: Option<f64>,
     post_detail: Option<String>,
-    /// Ordner mit evtl. schon vorhandenen Dateien (früherer/abgebrochener Versuch)
+    /// Ordner mit evtl. schon vorhandenen Dateien (früherer/abgebrochener Versuch) – Suchorte
     adopt_dirs: Vec<PathBuf>,
+    /// Ordner, aus denen tatsächlich eine Datei per MD5 übernommen wurde (nur diese werden aufgeräumt)
+    adopted_dirs: Vec<PathBuf>,
     check_total: usize,
     /// Dateiliste mit MD5 aus der par2-Indexdatei
     par2_entries: Option<Vec<Par2FileEntry>>,
@@ -167,8 +201,27 @@ struct ServerRuntime {
     limit_logged: i64,
     /// angemeldete, offene Verbindungen
     live: u32,
+    /// aktueller Backoff nach Verbindungs-/Anmeldefehlern (ms), 0 = keiner
+    backoff_ms: u64,
+    /// Fehlerserie läuft (Warnung schon protokolliert)
+    failing: bool,
     /// aktiviert und vollständig konfiguriert
     usable: bool,
+    /// Beginn der laufenden Serie von Verbindungs-/Anmeldefehlern ohne erfolgreiche BODY-Antwort (0 = keine)
+    fail_since: i64,
+    /// letzte erfolgreiche BODY-Antwort (222 oder 430)
+    last_body_ok: i64,
+    /// seit 30 min nicht nutzbar: zählt für fehlende Artikel nicht mehr (`level_for`)
+    dead: bool,
+}
+
+/// Ab wann ein Server als dauerhaft nicht nutzbar gilt (30 min; Testmodus 3 s) und wie frisch die
+/// erfolgreiche Antwort eines anderen Servers dafür sein muss (5 min; Testmodus 3 s).
+fn dead_after_ms() -> i64 {
+    if test_fast() { 3000 } else { 30 * 60_000 }
+}
+fn other_ok_within_ms() -> i64 {
+    if test_fast() { 3000 } else { 5 * 60_000 }
 }
 
 enum Fx {
@@ -198,7 +251,16 @@ struct State {
     post_running: bool,
     dirty: bool,
     last_save: i64,
+    /// nach einem Speicherfehler: frühester nächster Versuch (ms)
+    save_retry_at: i64,
+    save_backoff: i64,
+    /// Fehlversuche seit dem letzten erfolgreichen Speichern
+    save_failures: u32,
     space_pending: bool,
+    /// Server-IDs in der Reihenfolge der `tried`-Bits (wird als `serverIds` gespeichert)
+    tried_ids: Vec<String>,
+    /// überwachter Ordner: schon gemeldete Pfade, die sich nicht umbenennen ließen
+    watch_warned: HashSet<PathBuf>,
     fx: Vec<Fx>,
 }
 
@@ -219,13 +281,30 @@ fn local_time() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
+/// IDs der Server, wie sie den `tried`-Bits entsprechen (höchstens 32).
+fn server_ids(cfg: &Config) -> Vec<String> {
+    cfg.servers.iter().take(32).map(|s| s.id.clone()).collect()
+}
+
 fn level_for(servers: &[ServerRuntime], tried: u32) -> u32 {
+    level_for_with(servers, tried, None)
+}
+
+/// Wie `level_for`; `me` zählt auch dann mit, wenn er als nicht nutzbar gilt – so bekommt ein
+/// ausgefallener Server weiter Arbeit und kann zeigen, dass er wieder geht.
+fn level_for_with(servers: &[ServerRuntime], tried: u32, me: Option<usize>) -> u32 {
     servers
         .iter()
-        .filter(|s| s.usable && tried & s.bit == 0)
-        .map(|s| s.cfg.priority)
+        .enumerate()
+        .filter(|(i, s)| s.usable && (!s.dead || me == Some(*i)) && tried & s.bit == 0)
+        .map(|(_, s)| s.cfg.priority)
         .min()
         .unwrap_or(NO_LEVEL)
+}
+
+/// Gibt es einen aktivierten, nicht ausgefallenen Server?
+fn any_alive(servers: &[ServerRuntime]) -> bool {
+    servers.iter().any(|s| s.usable && !s.dead)
 }
 
 fn rank(f: &JobFile) -> u8 {
@@ -319,14 +398,16 @@ pub fn unique_dir(parent: &Path, name: &str) -> PathBuf {
     p
 }
 
+/// Eigenen Job-Ordner entfernen, wenn darin nur noch Teildateien (`.neobinz-part`) liegen – nicht rekursiv.
 fn remove_if_empty(dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(dir) {
-        let rest = rd
-            .flatten()
-            .filter(|e| !e.file_name().to_string_lossy().ends_with(".neobinz-part"))
-            .count();
-        if rest == 0 {
-            let _ = std::fs::remove_dir_all(dir);
+        let (parts, rest): (Vec<_>, Vec<_>) =
+            rd.flatten().partition(|e| e.file_name().to_string_lossy().ends_with(".neobinz-part") && e.file_type().is_ok_and(|t| t.is_file()));
+        if rest.is_empty() {
+            for e in parts {
+                let _ = std::fs::remove_file(e.path());
+            }
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
@@ -411,7 +492,8 @@ impl State {
     }
 
     fn log(&mut self, level: &'static str, msg: impl Into<String>, job: Option<&str>) {
-        let msg = msg.into();
+        // Schlüssel/Passwörter aus URLs o. Ä. nie ins Protokoll
+        let msg = redact_secrets(&msg.into()).into_owned();
         let mut full = msg.clone();
         if let Some(jid) = job
             && let Some(j) = self.jobs.iter_mut().find(|j| j.id == jid) {
@@ -441,7 +523,7 @@ impl State {
 
     // ------------------------------------------------------------ Verteilung
     fn pick_task(&mut self, si: usize) -> Option<Task> {
-        let primary = level_for(&self.servers, 0);
+        let primary = level_for_with(&self.servers, 0, Some(si));
         let (bit, prio) = (self.servers[si].bit, self.servers[si].cfg.priority);
         let servers = &self.servers;
         let mut chosen: Option<(usize, usize, usize)> = None; // (job, file, seg)
@@ -460,7 +542,7 @@ impl State {
             while i < job.retry.len() {
                 let (fi, s) = job.retry[i];
                 let tried = job.files[fi].tried[s];
-                if tried & bit != 0 || level_for(servers, tried) != prio {
+                if tried & bit != 0 || level_for_with(servers, tried, Some(si)) != prio {
                     i += 1;
                     continue;
                 }
@@ -527,12 +609,135 @@ impl State {
             return;
         }
         f.status[t.s] = PENDING;
-        if f.tried[t.s] == 0 {
+        let tried = f.tried[t.s];
+        if tried == 0 {
             f.cursor = f.cursor.min(t.s);
         } else {
             job.retry.push((t.fi, t.s));
         }
+        // Kein Server mehr zuständig (z. B. Backup inzwischen deaktiviert): abschließen statt ewig warten
+        if tried != 0 && level_for(&self.servers, tried) == NO_LEVEL && any_alive(&self.servers) {
+            self.finish_segment(t, FAILED, false);
+        }
         self.wake();
+    }
+
+    /// Jedes PENDING-Segment, für das kein Server mehr zuständig ist, wird als FAILED abgeschlossen
+    /// (sonst hinge der Job für immer). Ohne aktivierten Server wartet der Job stattdessen.
+    fn fail_unreachable_segments(&mut self) {
+        if !any_alive(&self.servers) {
+            return;
+        }
+        let mut todo = vec![];
+        for job in self.jobs.iter().filter(|j| !j.deleted) {
+            for (fi, f) in job.files.iter().enumerate().filter(|(_, f)| !f.finished) {
+                for s in 0..f.status.len() {
+                    if f.status[s] == PENDING && f.tried[s] != 0 && level_for(&self.servers, f.tried[s]) == NO_LEVEL {
+                        todo.push((job.id.clone(), fi, s));
+                    }
+                }
+            }
+        }
+        for (job, fi, s) in todo {
+            self.finish_segment(&Task { job, fi, s, bytes: 0, message_id: String::new() }, FAILED, false);
+        }
+    }
+
+    /// `tried`-Bits unfertiger Dateien löschen (die Serverliste hat sich geändert, die Bits passen nicht mehr).
+    fn reset_tried(job: &mut Job) {
+        for f in job.files.iter_mut().filter(|f| !f.finished) {
+            f.tried.fill(0);
+            f.soft_errors.fill(0);
+            f.cursor = 0;
+        }
+        job.retry.clear();
+    }
+
+    /// Erste erfolgreiche Antwort nach einer Fehlerserie: Backoff zurücksetzen, „wieder erreichbar“.
+    fn server_ok(&mut self, si: usize, epoch: u64) {
+        let Some(s) = self.srv(si, epoch) else { return };
+        s.backoff_ms = 0;
+        s.last_body_ok = now_ms();
+        s.fail_since = 0;
+        s.dead = false; // wieder nutzbar, ohne Meldung
+        if s.failing {
+            s.failing = false;
+            let name = s.cfg.name.clone();
+            self.log("info", format!("Server {name}: wieder erreichbar"), None);
+        }
+    }
+
+    /// Verbindungs-/Anmeldefehler: Server für den Backoff sperren (Segment wird ohne Zählung zurückgelegt).
+    fn server_failed(&mut self, si: usize, epoch: u64, msg: &str) {
+        let Some(s) = self.srv(si, epoch) else { return };
+        s.errors += 1;
+        s.last_error = Some(msg.to_string());
+        let now = now_ms();
+        if s.fail_since == 0 {
+            s.fail_since = now;
+        }
+        if now < s.blocked_until {
+            return; // gleiche Runde: eine andere Verbindung hat den Server schon gesperrt
+        }
+        s.backoff_ms = next_server_backoff(s.backoff_ms);
+        s.blocked_until = now + s.backoff_ms as i64;
+        if !s.failing {
+            s.failing = true;
+            let (name, secs) = (s.cfg.name.clone(), s.backoff_ms.div_ceil(1000));
+            self.log("warn", format!("Server {name}: {msg} – neuer Versuch in {secs} s"), None);
+        }
+    }
+
+    /// Server, die seit 30 min nur Verbindungs-/Anmeldefehler liefern, während ein anderer Server in den
+    /// letzten 5 min erfolgreich geantwortet hat, gelten als ausgefallen: fehlende Artikel werden dann
+    /// nicht mehr für sie aufgehoben. Fallen alle aus, ist das ein Ausfall – dann wird nur gewartet.
+    fn check_dead_servers(&mut self) {
+        let now = now_ms();
+        let mut newly = vec![];
+        for i in 0..self.servers.len() {
+            let s = &self.servers[i];
+            if !s.usable || s.dead || s.fail_since == 0 || now - s.fail_since < dead_after_ms() {
+                continue;
+            }
+            // Ein anderer Server antwortet (in den letzten 5 min bzw. seit kurz vor Beginn der Fehlerserie)
+            // und steckt selbst nicht in einer Fehlerserie – sonst ist es eher ein Ausfall der eigenen Leitung.
+            // Ohne die zweite Bedingung hinge der Job, sobald der andere Server alles andere geladen hat.
+            let since = s.fail_since;
+            let other_ok = self.servers.iter().enumerate().any(|(j, o)| {
+                j != i
+                    && o.usable
+                    && !o.dead
+                    && o.fail_since == 0
+                    && o.last_body_ok > 0
+                    && (now - o.last_body_ok <= other_ok_within_ms() || o.last_body_ok >= since - other_ok_within_ms())
+            });
+            if other_ok {
+                newly.push(i);
+            }
+        }
+        if newly.is_empty() {
+            return;
+        }
+        for i in newly {
+            self.servers[i].dead = true;
+            let name = self.servers[i].cfg.name.clone();
+            self.log("warn", format!("Server {name}: seit 30 min nicht nutzbar – wird für fehlende Artikel übersprungen"), None);
+        }
+        self.fail_unreachable_segments();
+        self.wake();
+    }
+
+    /// Plattenfehler beim Schreiben eines Teils: alle Downloads pausieren (einmal protokolliert).
+    fn disk_error(&mut self, msg: &str) {
+        if self.paused {
+            return;
+        }
+        self.paused = true;
+        self.pause_reason = Some("Schreibfehler".into());
+        self.log("error", format!("Schreibfehler: {msg} – Downloads pausiert"), None);
+        self.dirty = true;
+        self.wake();
+        self.emit(Event::Change);
     }
 
     /// Laufzeitdaten des Servers `si` – nur solange die Worker-Generation `epoch` aktuell ist
@@ -619,7 +824,13 @@ impl State {
     fn check_job_progress(&mut self, jid: &str) {
         let post_par2 = self.cfg.post.par2;
         let Some(job) = self.job_mut(jid) else { return };
-        if !job.files.iter().filter(|f| !f.held && !f.skipped).all(|f| f.finished && !f.finalizing) {
+        // fertig = abgeschlossen und umbenannt (oder ohne Artikel, oder endgültig gescheitert)
+        if !job
+            .files
+            .iter()
+            .filter(|f| !f.held && !f.skipped)
+            .all(|f| f.finished && !f.finalizing && (f.final_name.is_some() || f.seg_done == 0 || f.complete_error.is_some()))
+        {
             return;
         }
         let held = job.files.iter().filter(|f| f.held).count();
@@ -728,6 +939,7 @@ impl State {
             "Downloads fortgesetzt".into()
         };
         self.log("info", msg, None);
+        self.dirty = true; // die globale Pause gehört in queue.json
         self.wake();
         self.emit(Event::Change);
     }
@@ -773,6 +985,8 @@ impl State {
                     adopt_busy: false,
                     adopt_again: false,
                     finalizing: false,
+                    complete_error: None,
+                    complete_tries: 0,
                 }
             })
             .collect();
@@ -803,7 +1017,7 @@ impl State {
         }
         let _ = smallest;
         Job {
-            dir: PathBuf::from(&self.cfg.download_dir).join(format!("{name}.{jid}")),
+            dir: PathBuf::from(&self.cfg.download_dir).join(format!("{}.{jid}", job_dir_base(&name))),
             id: jid,
             name,
             password,
@@ -827,6 +1041,7 @@ impl State {
             post_pct: None,
             post_detail: None,
             adopt_dirs: vec![],
+            adopted_dirs: vec![],
             check_total: 0,
             par2_entries: None,
             existing: None,
@@ -946,6 +1161,9 @@ impl State {
                         if f.md5ok {
                             o["md5ok"] = json!(true);
                         }
+                        if let Some(e) = &f.complete_error {
+                            o["completeError"] = json!(e);
+                        }
                         o
                     })
                     .collect();
@@ -957,7 +1175,7 @@ impl State {
                 })
             })
             .collect();
-        json!({ "version": 1, "paused": self.paused, "jobs": jobs })
+        json!({ "version": 1, "paused": self.paused, "serverIds": self.tried_ids, "jobs": jobs })
     }
 }
 
@@ -968,6 +1186,7 @@ impl Engine {
         let bucket = TokenBucket::new(cfg.speed_limit_bps);
         Engine(Arc::new(Inner {
             st: Mutex::new(State {
+                tried_ids: server_ids(&cfg),
                 cfg,
                 jobs: vec![],
                 history: vec![],
@@ -984,7 +1203,11 @@ impl Engine {
                 post_running: false,
                 dirty: false,
                 last_save: 0,
+                save_retry_at: 0,
+                save_backoff: 0,
+                save_failures: 0,
                 space_pending: false,
+                watch_warned: HashSet::new(),
                 fx: vec![],
             }),
             notify: Notify::new(),
@@ -1078,6 +1301,8 @@ impl Engine {
         std::fs::create_dir_all(&cfg.download_dir)?;
         std::fs::create_dir_all(&cfg.complete_dir)?;
         std::fs::create_dir_all(data_dir().join("nzb"))?;
+        // Reste abgebrochener Speichervorgänge (queue.json.<pid>.<seq>.tmp …)
+        nb_core::config::cleanup_tmp_files(&data_dir());
         let tools = compat::find_tools(&cfg.tools, &self.0.app_dir).await;
         self.with(|st| st.tools = tools.clone());
         self.load_state().await;
@@ -1117,6 +1342,7 @@ impl Engine {
         for id in ids {
             self.with(|st| st.check_job_progress(&id));
         }
+        self.recover_watch_dir().await;
         Ok(())
     }
 
@@ -1186,12 +1412,28 @@ impl Engine {
                     last_ok: 0,
                     limit_logged: 0,
                     live: 0,
+                    backoff_ms: 0,
+                    failing: false,
+                    fail_since: 0,
+                    last_body_ok: 0,
+                    dead: false,
                     usable: cfg.enabled && !(!cfg.username.is_empty() && cfg.password.is_empty()),
                     cfg: cfg.clone(),
                 })
                 .collect();
+            // Andere Serverliste (gelöscht, umsortiert …): die tried-Bits passen nicht mehr
+            let ids = server_ids(&st.cfg);
+            if ids != st.tried_ids {
+                for j in st.jobs.iter_mut() {
+                    State::reset_tried(j);
+                }
+                st.tried_ids = ids;
+                st.dirty = true;
+            }
             // Nach Serveränderung dürfen „nicht gefunden“-Segmente neu versucht werden
             st.requeue_failed_for_new_servers();
+            // … und Segmente, für die kein Server mehr zuständig ist, werden abgeschlossen
+            st.fail_unreachable_segments();
             st.wake();
             let plan: Vec<(usize, u32)> =
                 st.servers.iter().enumerate().filter(|(_, s)| s.usable).map(|(i, s)| (i, s.cfg.connections)).collect();
@@ -1216,7 +1458,6 @@ impl Engine {
 
     async fn run_worker(&self, si: usize, epoch: u64) {
         let mut conn: Option<compat::Conn> = None;
-        let mut backoff: u64 = 0;
         let mut idle_since = now_ms();
         let mut rng_state = (si as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_ms() as u64;
         let mut rand_ms = move |max: u64| {
@@ -1226,11 +1467,13 @@ impl Engine {
             rng_state % max.max(1)
         };
         while self.alive(epoch) {
+            let has_conn = conn.as_ref().is_some_and(|c| c.connected());
             let (blocked, task, srv_cfg) = self.with(|st| {
                 if st.epoch != epoch || si >= st.servers.len() {
                     return (true, None, None);
                 }
-                if now_ms() < st.servers[si].blocked_until {
+                // gesperrter Server: keine neuen Verbindungen; wer schon verbunden ist, lädt weiter
+                if !has_conn && now_ms() < st.servers[si].blocked_until {
                     return (true, None, None);
                 }
                 let task = if st.paused { None } else { st.pick_task(si) };
@@ -1272,41 +1515,39 @@ impl Engine {
                 }
             });
             match outcome {
-                Ok(()) => backoff = 0,
+                Ok(()) => self.with(|st| st.server_ok(si, epoch)),
                 Err(WorkErr::NotFound) => {
-                    self.with(|st| st.mark_not_found(&task, si, epoch));
-                }
-                Err(WorkErr::Conn { msg, code, limit }) => {
-                    let had_conn = conn.take().is_some();
-                    let auth_fail = matches!(code, Some(481 | 482 | 502));
-                    // Verbindungslimit: der Server meldet es so, oder andere Verbindungen laden gerade
-                    // erfolgreich (dann können die Zugangsdaten nicht falsch sein).
-                    let (is_limit, log_limit) = self.with(|st| {
-                        let Some(s) = st.srv(si, epoch) else { return (false, false) };
-                        if had_conn {
-                            s.live = s.live.saturating_sub(1);
-                        }
-                        let is_limit = limit || (auth_fail && (s.live > 0 || now_ms() - s.last_ok < 5 * 60_000));
-                        let mut log_limit = false;
-                        if is_limit {
-                            st.release_segment(&task);
-                            let s = &mut st.servers[si];
-                            if now_ms() - s.limit_logged > 5 * 60_000 {
-                                s.limit_logged = now_ms();
-                                log_limit = true;
-                            }
-                        }
-                        (is_limit, log_limit)
+                    self.with(|st| {
+                        st.server_ok(si, epoch); // der Server antwortet
+                        st.mark_not_found(&task, si, epoch)
                     });
-                    if is_limit {
-                        if log_limit {
-                            let (name, n) = (srv.name.clone(), srv.connections);
-                            self.log("warn", format!("Server {name}: Anbieter lässt gerade nicht alle {n} Verbindungen zu ({msg}) – überzählige Verbindungen versuchen es später erneut"));
+                }
+                Err(WorkErr::BadId { msg }) => {
+                    self.with(|st| {
+                        st.mark_not_found(&task, si, epoch);
+                        if let Some(s) = st.srv(si, epoch) {
+                            s.last_error = Some(msg.clone());
                         }
-                        tokio::time::sleep(Duration::from_millis(20_000 + rand_ms(20_000))).await;
-                        continue;
+                    });
+                }
+                Err(WorkErr::Disk { msg }) => {
+                    // Plattenfehler: weder Artikel noch Server bestrafen, Verbindung bleibt; alles pausieren
+                    self.with(|st| {
+                        st.release_segment(&task);
+                        st.disk_error(&msg);
+                    });
+                }
+                Err(WorkErr::Article { msg }) => {
+                    // Fehler des Artikels (Abbruch im Rumpf, unerwartete BODY-Antwort): zählt gegen das Segment
+                    if conn.as_ref().is_some_and(|c| !c.connected()) {
+                        conn = None;
+                        self.with(|st| {
+                            if let Some(s) = st.srv(si, epoch) {
+                                s.live = s.live.saturating_sub(1);
+                            }
+                        });
                     }
-                    let log_auth = self.with(|st| {
+                    self.with(|st| {
                         let mut give_up = false;
                         if let Some(j) = st.job_mut(&task.job) {
                             let se = &mut j.files[task.fi].soft_errors[task.s];
@@ -1321,28 +1562,47 @@ impl Engine {
                         } else {
                             st.release_segment(&task);
                         }
-                        let Some(s) = st.srv(si, epoch) else { return false };
-                        s.errors += 1;
-                        s.last_error = Some(msg.clone());
-                        if auth_fail && now_ms() - s.limit_logged > 60_000 {
-                            s.limit_logged = now_ms();
-                            return true;
+                        if let Some(s) = st.srv(si, epoch) {
+                            s.errors += 1;
+                            s.last_error = Some(msg.clone());
                         }
-                        false
                     });
-                    if auth_fail {
-                        // nur diese Verbindung pausiert; laufende Verbindungen des Servers laden weiter
-                        if log_auth {
-                            self.log("error", format!("Server {}: {msg} – neuer Versuch in 60 s", srv.name));
+                }
+                Err(WorkErr::Conn { msg, code, limit }) => {
+                    let had_conn = conn.take().is_some();
+                    let auth_fail = matches!(code, Some(481 | 482 | 502));
+                    let jitter = if test_fast() { 1000 + rand_ms(1000) } else { 20_000 + rand_ms(20_000) };
+                    // Verbindungslimit: der Server meldet es so, oder andere Verbindungen laden gerade
+                    // erfolgreich (dann können die Zugangsdaten nicht falsch sein).
+                    let (is_limit, log_limit) = self.with(|st| {
+                        // Verbindungs-/Serverfehler zählen nie gegen den Artikel
+                        st.release_segment(&task);
+                        let Some(s) = st.srv(si, epoch) else { return (false, false) };
+                        if had_conn {
+                            s.live = s.live.saturating_sub(1);
                         }
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                    } else {
-                        backoff = if backoff == 0 { 1000 } else { (backoff * 2).min(30_000) };
-                        if backoff >= 8000 {
-                            self.log("warn", format!("Server {}: {msg} – warte {} s", srv.name, backoff / 1000));
+                        let is_limit = limit || (auth_fail && (s.live > 0 || now_ms() - s.last_ok < 5 * 60_000));
+                        let mut log_limit = false;
+                        if is_limit {
+                            // sperrt nur neue Verbindungen – bestehende laden weiter
+                            s.blocked_until = s.blocked_until.max(now_ms() + jitter as i64);
+                            if now_ms() - s.limit_logged > 5 * 60_000 {
+                                s.limit_logged = now_ms();
+                                log_limit = true;
+                            }
+                        } else {
+                            st.server_failed(si, epoch, &msg);
                         }
-                        tokio::time::sleep(Duration::from_millis(backoff)).await;
+                        (is_limit, log_limit)
+                    });
+                    if is_limit {
+                        if log_limit {
+                            let (name, n) = (srv.name.clone(), srv.connections);
+                            self.log("warn", format!("Server {name}: Anbieter lässt gerade nicht alle {n} Verbindungen zu ({msg}) – überzählige Verbindungen versuchen es später erneut"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(jitter)).await;
                     }
+                    // sonst: Server ist über blocked_until gesperrt, die Schleife wartet
                 }
             }
         }
@@ -1356,22 +1616,60 @@ impl Engine {
         }
     }
 
-    async fn process_task(&self, conn: &mut Option<compat::Conn>, si: usize, epoch: u64, srv: &ServerConfig, task: &Task) -> Result<(), WorkErr> {
-        if conn.as_ref().is_none_or(|c| !c.connected()) {
-            *conn = None;
-            let c = compat::Conn::connect(srv, 60_000).await?;
-            *conn = Some(c);
-            self.with(|st| {
-                if let Some(s) = st.srv(si, epoch) {
-                    s.last_ok = now_ms(); // Anmeldung klappt – Zugangsdaten sind richtig
-                    s.live += 1;
-                    s.last_error = None;
-                }
-            });
+    /// Abbruch nach BODY, aber vor der Statuszeile: Hat derselbe Server in den letzten 60 s erfolgreich
+    /// geantwortet (222/430), liegt es am Artikel (Soft-Error) – sonst bleibt es ein Verbindungsfehler.
+    /// So erzeugt ein Server, der bei einem bestimmten Artikel trennt, keine Endlosschleife.
+    fn body_abort_kind(&self, si: usize, epoch: u64, e: WorkErr) -> WorkErr {
+        match e {
+            WorkErr::Conn { msg, code: None, limit: false } => {
+                let recent = self.with(|st| st.srv(si, epoch).is_some_and(|s| s.last_body_ok > 0 && now_ms() - s.last_body_ok <= 60_000));
+                if recent { WorkErr::Article { msg } } else { WorkErr::Conn { msg, code: None, limit: false } }
+            }
+            other => other,
         }
-        let c = conn.as_mut().unwrap();
+    }
+
+    async fn connect_conn(&self, conn: &mut Option<compat::Conn>, si: usize, epoch: u64, srv: &ServerConfig) -> Result<(), WorkErr> {
+        *conn = None;
+        let c = compat::Conn::connect(srv, 60_000).await?;
+        *conn = Some(c);
+        self.with(|st| {
+            if let Some(s) = st.srv(si, epoch) {
+                s.last_ok = now_ms(); // Anmeldung klappt – Zugangsdaten sind richtig
+                s.live += 1;
+                s.last_error = None;
+            }
+        });
+        Ok(())
+    }
+
+    async fn process_task(&self, conn: &mut Option<compat::Conn>, si: usize, epoch: u64, srv: &ServerConfig, task: &Task) -> Result<(), WorkErr> {
+        let mut fresh = false;
+        if conn.as_ref().is_none_or(|c| !c.connected()) {
+            self.connect_conn(conn, si, epoch, srv).await?;
+            fresh = true;
+        }
         self.0.bucket.take(task.bytes).await;
-        let body = c.body(&task.message_id).await?;
+        let first = match conn.as_ref() {
+            Some(c) => c.body(&task.message_id).await,
+            None => Err(WorkErr::Conn { msg: "Nicht mit dem Server verbunden".into(), code: None, limit: false }),
+        };
+        let body = match first {
+            // Eine länger offene Verbindung kann der Server inzwischen geschlossen haben: einmal neu verbinden
+            Err(WorkErr::Conn { code: None, .. }) if !fresh => {
+                self.with(|st| {
+                    if let Some(s) = st.srv(si, epoch) {
+                        s.live = s.live.saturating_sub(1);
+                    }
+                });
+                self.connect_conn(conn, si, epoch, srv).await?;
+                match conn.as_ref() {
+                    Some(c) => c.body(&task.message_id).await.map_err(|e| self.body_abort_kind(si, epoch, e))?,
+                    None => return Err(WorkErr::Conn { msg: "Nicht mit dem Server verbunden".into(), code: None, limit: false }),
+                }
+            }
+            other => other.map_err(|e| self.body_abort_kind(si, epoch, e))?,
+        };
         let n = body.len() as u64;
         self.0.bytes_window.fetch_add(n, Ordering::Relaxed);
         self.with(|st| {
@@ -1384,6 +1682,30 @@ impl Engine {
             .map_err(|_| WorkErr::NotFound)?
             .map_err(|_| WorkErr::NotFound)?; // Dekodierfehler: wie „nicht gefunden“
         let crc_bad = part.crc_ok == Some(false);
+        if crc_bad {
+            // CRC-Fehler bzw. fehlendes =yend: lieber auf einem anderen zuständigen Server versuchen
+            let retried = self.with(|st| {
+                let Some(bit) = st.srv(si, epoch).map(|s| s.bit) else { return false };
+                let Some(ji) = st.jobs.iter().position(|j| j.id == task.job) else { return false };
+                let tried = st.jobs[ji].files[task.fi].tried[task.s] | bit;
+                if level_for(&st.servers, tried) == NO_LEVEL {
+                    return false;
+                }
+                let job = &mut st.jobs[ji];
+                let f = &mut job.files[task.fi];
+                if f.status[task.s] != ACTIVE {
+                    return true;
+                }
+                f.tried[task.s] = tried;
+                f.status[task.s] = PENDING;
+                job.retry.push((task.fi, task.s));
+                st.wake();
+                true
+            });
+            if retried {
+                return Ok(());
+            }
+        }
         self.write_part(task, part).await?;
         self.with(|st| {
             st.finish_segment(task, DONE, crc_bad);
@@ -1422,7 +1744,6 @@ impl Engine {
     }
 
     async fn write_part(&self, t: &Task, part: YencPart) -> Result<(), WorkErr> {
-        let decode_err = |m: &str| WorkErr::Conn { msg: m.to_string(), code: None, limit: false };
         let pos = {
             let mut skip = false;
             let mut out_of_range = false;
@@ -1479,8 +1800,8 @@ impl Engine {
         match res {
             Ok(Ok(())) => Ok(()),
             _ if gone => Ok(()), // Job wurde inzwischen gelöscht – kein Serverfehler
-            Ok(Err(e)) => Err(decode_err(&format!("Schreiben fehlgeschlagen: {e}"))),
-            Err(e) => Err(decode_err(&e.to_string())),
+            Ok(Err(e)) => Err(WorkErr::Disk { msg: e.to_string() }),
+            Err(e) => Err(WorkErr::Disk { msg: e.to_string() }),
         }
     }
 
@@ -1492,6 +1813,10 @@ impl Engine {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    fn complete_file_boxed<'a>(&'a self, jid: &'a str, fi: usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = AResult<()>> + Send + 'a>> {
+        Box::pin(self.complete_file(jid, fi))
     }
 
     async fn complete_file(&self, jid: &str, fi: usize) -> AResult<()> {
@@ -1527,35 +1852,74 @@ impl Engine {
             let _ = std::fs::remove_file(&part);
             self.log_job("warn", format!("{}: keine Artikel verfügbar", subject.unwrap_or_else(|| "Datei".into())), jid);
         } else {
+            let (dir2, part2, name2) = (dir.clone(), part.clone(), name.clone());
             let renamed = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-                if let (Some(h), Some(sz)) = (&handle, file_size) {
-                    let _ = h.set_len(sz);
+                if let Some(sz) = file_size {
+                    match &handle {
+                        Some(h) => h.set_len(sz)?,
+                        None => std::fs::OpenOptions::new().write(true).open(&part2)?.set_len(sz)?,
+                    }
                 }
                 drop(handle);
-                let (n, _reserved) = reserve_unique_name(&dir, &name);
-                std::fs::rename(&part, dir.join(&n))?;
+                let (n, _reserved) = reserve_unique_name(&dir2, &name2);
+                std::fs::rename(&part2, dir2.join(&n))?;
                 Ok(n)
             })
-            .await;
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
             let final_name = match renamed {
-                Ok(Ok(n)) => n,
-                other => {
-                    self.with(|st| {
-                        if let Some(j) = st.job_mut(jid) {
-                            j.files[fi].finalizing = false;
+                Ok(n) => n,
+                Err(e) => {
+                    // truncate/rename gescheitert (Rechte, Virenscanner, zu langer Name …): später erneut versuchen
+                    let err = e.to_string();
+                    let (tries, give_up) = self.with(|st| {
+                        let Some(j) = st.job_mut(jid) else { return (0, false) };
+                        let f = &mut j.files[fi];
+                        f.finalizing = false;
+                        f.finished = false;
+                        f.complete_tries += 1;
+                        let give_up = f.complete_tries > COMPLETE_RETRIES;
+                        if give_up {
+                            f.complete_error = Some(err.clone());
+                            f.finished = true;
                         }
+                        let tries = f.complete_tries;
+                        st.dirty = true;
+                        (tries, give_up)
                     });
-                    return Err(match other {
-                        Ok(Err(e)) => e.into(),
-                        Err(e) => AppError::internal(e.to_string()),
-                        Ok(Ok(_)) => unreachable!(),
-                    });
+                    if tries == 0 {
+                        return Ok(()); // Job inzwischen weg
+                    }
+                    if !give_up {
+                        if tries == 1 {
+                            let secs = complete_retry_delay(1).as_secs().max(1);
+                            self.log_job("warn", format!("{name}: konnte nicht fertiggestellt werden: {err} – neuer Versuch in {secs} s"), jid);
+                        }
+                        let me = self.clone();
+                        let j = jid.to_string();
+                        let epoch = self.with(|st| st.epoch);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(complete_retry_delay(tries)).await;
+                            // Engine inzwischen gestoppt (bzw. neu gestartet): nichts mehr tun
+                            if !me.alive(epoch) {
+                                return;
+                            }
+                            if let Err(e) = me.complete_file_boxed(&j, fi).await {
+                                me.log_job("error", format!("Datei abschließen: {e}"), &j);
+                            }
+                        });
+                        return Ok(());
+                    }
+                    self.log_job("error", format!("{name}: konnte nicht fertiggestellt werden: {err}"), jid);
+                    self.with(|st| st.check_job_progress(jid));
+                    return Ok(());
                 }
             };
             let warn = self.with(|st| {
                 let j = st.job_mut(jid)?;
                 let f = &mut j.files[fi];
                 f.final_name = Some(final_name.clone());
+                f.complete_tries = 0;
                 (f.seg_failed > 0).then(|| format!("{final_name}: {} von {} Artikeln fehlen", f.seg_failed, f.seg_count()))
             });
             if let Some(w) = warn {
@@ -1683,29 +2047,46 @@ impl Engine {
                 return Next::Retry;
             }
             let failed_segs: usize = j.files.iter().map(|f| f.seg_failed).sum();
+            let crc_errors: usize = j.files.iter().map(|f| f.crc_errors as usize).sum();
             let size: u64 = j.files.iter().filter(|f| !f.skipped).map(|f| f.total_bytes).sum();
             let started = j.started.unwrap_or(j.added);
+            let mut ok = result.ok;
             let mut message = result.message.clone();
-            if failed_segs > 0 && result.ok {
+            if failed_segs > 0 && result.ok && result.repaired {
                 message.push_str(&format!(" ({failed_segs} fehlende Artikel repariert)"));
+            }
+            // Fehlende/fehlerhafte Artikel ohne erfolgreiche par2-Prüfung: nicht als „Fertig“ melden
+            let damaged = failed_segs + crc_errors;
+            if damaged > 0 && result.ok && !result.par2_verified {
+                ok = false;
+                message = format!("{message} – unvollständig: {damaged} Artikel fehlen bzw. fehlerhaft, keine par2-Prüfung möglich");
+            }
+            // Dateien, die sich nicht fertigstellen ließen
+            let hints: Vec<String> = j
+                .files
+                .iter()
+                .filter_map(|f| f.complete_error.as_ref().map(|e| format!("{}: konnte nicht fertiggestellt werden: {e}", choose_name(f))))
+                .collect();
+            if !hints.is_empty() {
+                ok = false;
+                message = format!("{message} – {}", hints.join("; "));
             }
             let entry = HistoryView {
                 id: j.id.clone(),
                 name: j.name.clone(),
-                status: if result.ok { "done".into() } else { "failed".into() },
+                status: if ok { "done".into() } else { "failed".into() },
                 size_bytes: size,
                 completed_at: now_ms(),
                 duration_sec: ((now_ms() - started) as f64 / 1000.0).round() as i64,
                 path: result.final_dir.clone(),
-                message,
+                message: message.clone(),
                 log: j.log.iter().rev().take(100).rev().cloned().collect(),
             };
-            let adopt = j.adopt_dirs.clone();
+            let adopt = j.adopted_dirs.clone();
             let dir = j.dir.clone();
-            let ok = result.ok;
             st.log(
                 if ok { "info" } else { "error" },
-                format!("{}: {}", if ok { "Fertig" } else { "Fehlgeschlagen" }, result.message),
+                format!("{}: {}", if ok { "Fertig" } else { "Fehlgeschlagen" }, if ok { &result.message } else { &message }),
                 Some(jid),
             );
             st.history.insert(0, entry);
@@ -1784,7 +2165,8 @@ impl Engine {
             return Err(AppError::bad("Nur http/https-Links werden unterstützt"));
         }
         let client = crate::http::client(Duration::from_secs(60));
-        let res = client.get(u.clone()).send().await.map_err(|e| AppError::new(502, format!("Download der NZB fehlgeschlagen: {e}")))?;
+        // reqwest-Fehler enthalten sonst die URL samt API-Schlüssel
+        let res = client.get(u.clone()).send().await.map_err(|e| AppError::new(502, format!("Download der NZB fehlgeschlagen: {}", e.without_url())))?;
         if !res.status().is_success() {
             return Err(AppError::new(502, format!("Download der NZB fehlgeschlagen: HTTP {}", res.status().as_u16())));
         }
@@ -1792,7 +2174,7 @@ impl Engine {
             return Err(AppError::bad("NZB ist zu groß"));
         }
         let cd = res.headers().get("content-disposition").and_then(|v| v.to_str().ok()).map(str::to_string);
-        let text = res.text().await.map_err(|e| AppError::new(502, e.to_string()))?;
+        let text = res.text().await.map_err(|e| AppError::new(502, e.without_url().to_string()))?;
         let mut fname = name.filter(|n| !n.is_empty());
         if fname.is_none()
             && let Some(cd) = cd {
@@ -1984,7 +2366,9 @@ impl Engine {
                 }
             }
             st.emit(Event::Tick);
-            st.dirty && now_ms() - st.last_save >= 3000
+            st.check_dead_servers();
+            let now = now_ms();
+            st.dirty && now - st.last_save >= 3000 && now >= st.save_retry_at
         });
         if save {
             self.save_now().await;
@@ -2150,19 +2534,90 @@ impl Engine {
             if fresh {
                 continue; // wird evtl. noch geschrieben
             }
-            let res = match std::fs::read(&p) {
-                Ok(b) => self.add_nzb(&String::from_utf8_lossy(&b), &name, None, None, None, false).await.map(|_| ()),
-                Err(e) => Err(AppError::from(e)),
-            };
-            match res {
-                Ok(()) => {
-                    let _ = std::fs::rename(&p, format!("{}.hinzugefuegt", p.display()));
+            // Zuerst umbenennen, dann importieren: so wird jede NZB genau einmal übernommen,
+            // auch wenn sich die Datei hinterher nicht als „hinzugefügt“ markieren lässt.
+            let claimed = PathBuf::from(format!("{}.wird-hinzugefuegt", p.display()));
+            if let Err(err) = std::fs::rename(&p, &claimed) {
+                let first = self.with(|st| st.watch_warned.insert(p.clone()));
+                if first {
+                    self.log("warn", format!("Überwachter Ordner: {name}: kann nicht umbenannt werden ({err}) – NZB wird nicht übernommen"));
                 }
-                Err(err) => {
-                    self.log("error", format!("Überwachter Ordner: {name}: {err}"));
-                    let _ = std::fs::rename(&p, format!("{}.fehler", p.display()));
+                continue;
+            }
+            self.import_claimed(&p, &claimed, &name).await;
+        }
+    }
+
+    /// Importiert eine schon in `….nzb.wird-hinzugefuegt` umbenannte NZB und markiert sie danach als
+    /// `….nzb.hinzugefuegt` bzw. bei einem Fehler `….nzb.fehler`.
+    async fn import_claimed(&self, orig: &Path, claimed: &Path, name: &str) {
+        let res = match std::fs::read(claimed) {
+            Ok(b) => self.add_nzb(&String::from_utf8_lossy(&b), name, None, None, None, false).await.map(|_| ()),
+            Err(e) => Err(AppError::from(e)),
+        };
+        match res {
+            Ok(()) => {
+                // x.nzb.hinzugefuegt, sonst x.nzb.hinzugefuegt.1 … .9
+                let base = format!("{}.hinzugefuegt", orig.display());
+                let mut last_err = None;
+                for i in 0..10 {
+                    let target = if i == 0 { base.clone() } else { format!("{base}.{i}") };
+                    // die Ausweichnamen überschreiben nie etwas (der erste Name verhält sich wie bisher)
+                    if i > 0 && Path::new(&target).exists() {
+                        last_err.get_or_insert_with(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                        continue;
+                    }
+                    match std::fs::rename(claimed, &target) {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(e) = last_err {
+                    // merken, damit der Start die Datei nicht erneut importiert
+                    remember_watch_import(claimed);
+                    let cn = claimed.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.log("warn", format!("Überwachter Ordner: {name}: übernommen, aber nicht umbenannt ({e}) – bleibt als {cn} liegen"));
                 }
             }
+            Err(err) => {
+                self.log("error", format!("Überwachter Ordner: {name}: {err}"));
+                let _ = std::fs::rename(claimed, format!("{}.fehler", orig.display()));
+            }
+        }
+    }
+
+    /// Beim Start: NZBs, deren Import ein Absturz unterbrochen hat (`*.nzb.wird-hinzugefuegt`), einmal übernehmen.
+    async fn recover_watch_dir(&self) {
+        const SUFFIX: &str = ".wird-hinzugefuegt";
+        let dir = self.config().watch_dir;
+        if dir.is_empty() {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let imported = load_watch_imports();
+        let mut found: Vec<(PathBuf, String)> = vec![];
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            let Some(orig) = fname.strip_suffix(SUFFIX) else { continue };
+            if !e.file_type().is_ok_and(|t| t.is_file()) || !orig.to_lowercase().ends_with(".nzb") {
+                continue;
+            }
+            // schon importiert, nur das Umbenennen hatte nicht geklappt
+            let p = e.path();
+            if let Some(id) = watch_import_id(&p)
+                && imported.contains(&id)
+            {
+                continue;
+            }
+            found.push((p, orig.to_string()));
+        }
+        found.sort();
+        for (claimed, orig_name) in found {
+            let orig = claimed.with_file_name(&orig_name);
+            self.import_claimed(&orig, &claimed, &orig_name).await;
         }
     }
 
@@ -2194,13 +2649,14 @@ impl Engine {
             out.push(job.dir.clone());
         }
         let lname = job.name.to_lowercase();
+        let lbase = job_dir_base(&job.name).to_lowercase();
         if let Ok(rd) = std::fs::read_dir(&download_dir) {
             for e in rd.flatten() {
                 if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     continue;
                 }
                 let n = e.file_name().to_string_lossy().to_lowercase();
-                if n != lname && !n.starts_with(&format!("{lname}.")) {
+                if !is_adopt_candidate(&n, &lname, &lbase) {
                     continue;
                 }
                 let d = e.path();
@@ -2497,6 +2953,7 @@ impl Engine {
             n
         };
         let size = e.size;
+        let src_dir = src.parent().map(Path::to_path_buf);
         self.with(|st| {
             let Some(j) = st.job_mut(jid) else { return };
             if j.deleted {
@@ -2514,6 +2971,12 @@ impl Engine {
             f.final_name = Some(name.clone());
             f.md5ok = true;
             j.retry.retain(|(x, _)| *x != fi);
+            // nur Ordner, aus denen wirklich übernommen wurde, werden später aufgeräumt
+            if let Some(parent) = src_dir.as_ref()
+                && !j.adopted_dirs.iter().any(|d| path_key(d) == path_key(parent))
+            {
+                j.adopted_dirs.push(parent.clone());
+            }
             st.log("info", format!("{name}: schon vorhanden und per MD5 bestätigt – wird nicht neu geladen"), Some(jid));
             st.end_check(jid, fi);
             st.check_job_progress(jid);
@@ -2521,49 +2984,20 @@ impl Engine {
         Ok(())
     }
 
-    /// Nach erfolgreichem Abschluss: Ordner früherer Versuche, in denen nur noch par2-Dateien liegen,
-    /// wegräumen (nur wenn par2-Dateien ohnehin gelöscht werden sollen).
-    async fn cleanup_adopt_leftovers(&self, jid: &str, adopt: &[PathBuf], job_dir: &Path) {
+    /// Nach erfolgreichem Abschluss: Ordner früherer Versuche, aus denen Dateien übernommen wurden,
+    /// entfernen – nur wenn sie danach leer sind (`remove_dir`, nichts wird gelöscht).
+    async fn cleanup_adopt_leftovers(&self, _jid: &str, adopt: &[PathBuf], job_dir: &Path) {
         for d in adopt {
             if path_key(d) == path_key(job_dir) {
                 continue;
             }
-            let Ok(rd) = std::fs::read_dir(d) else { continue };
-            let mut files = vec![];
-            let mut only_par2 = true;
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                let p = e.path();
-                let Ok(ft) = e.file_type() else { continue };
-                if !ft.is_file() {
-                    only_par2 = false;
-                    break;
-                }
-                if n.ends_with(".neobinz-part") || n.to_lowercase().ends_with(".par2") || compat::is_par2_file(&p) {
-                    files.push(p);
-                } else {
-                    only_par2 = false;
-                    break;
-                }
-            }
-            if !only_par2 {
-                continue;
-            }
-            for p in &files {
-                let _ = std::fs::remove_file(p);
-            }
             let _ = std::fs::remove_dir(d);
-            if !files.is_empty() {
-                // Job ist schon aus der Liste entfernt: Name aus der Historie
-                let name = self.with(|st| st.history.iter().find(|h| h.id == jid).map(|h| h.name.clone())).unwrap_or_default();
-                self.log("info", format!("[{name}] Reste des früheren Versuchs entfernt ({} par2-Dateien in {})", files.len(), d.display()));
-            }
         }
     }
 
     /// Option „alles aufräumen“: nach Erfolg die Ordner früherer Versuche desselben Downloads löschen.
-    /// Eigene Auftragsordner (`Name.<12 Hex>`) werden ganz gelöscht; fremde Ordner, aus denen Dateien
-    /// übernommen wurden (z. B. von Alt.Binz), nur ihre Dateien auf oberster Ebene – Unterordner bleiben.
+    /// Eigene Auftragsordner (`Name.<12 Hex>` mit genau diesem Namen) werden ganz gelöscht; fremde Ordner,
+    /// aus denen Dateien übernommen wurden (z. B. von Alt.Binz), nur entfernt, wenn sie danach leer sind.
     async fn cleanup_earlier_attempts(&self, jid: &str, adopt: &[PathBuf], job_dir: &Path, final_dir: &str) {
         use nb_core::util::{is_strictly_inside, is_within};
         let (dl, complete, used) = self.with(|st| {
@@ -2607,11 +3041,7 @@ impl Engine {
                     n = count(&d2);
                     let _ = std::fs::remove_dir_all(&d2);
                 } else {
-                    for e in std::fs::read_dir(&d2).into_iter().flatten().flatten() {
-                        if e.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(e.path()).is_ok() {
-                            n += 1;
-                        }
-                    }
+                    // fremder Ordner: keine Dateien löschen, nur leer gewordene Ordner entfernen
                     let _ = std::fs::remove_dir(&d2);
                 }
                 n
@@ -2685,11 +3115,32 @@ impl Engine {
             write_json_atomic(&dir.join("history.json"), &history)
         })
         .await;
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => self.log("error", format!("Speichern fehlgeschlagen: {e}")),
-            Err(e) => self.log("error", format!("Speichern fehlgeschlagen: {e}")),
-        }
+        let err = match res {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        self.with(|st| match err {
+            None => {
+                if st.save_failures > 0 {
+                    let n = st.save_failures;
+                    st.log("info", format!("Speichern wieder möglich (nach {n} Fehlversuchen)"), None);
+                }
+                st.save_failures = 0;
+                st.save_backoff = 0;
+                st.save_retry_at = 0;
+            }
+            Some(e) => {
+                // nichts verlieren: erneut versuchen (3 s, 6 s, 12 s … höchstens 60 s), nur den ersten Fehler melden
+                st.dirty = true;
+                st.save_backoff = if st.save_backoff == 0 { 3000 } else { (st.save_backoff * 2).min(60_000) };
+                st.save_retry_at = now_ms() + st.save_backoff;
+                if st.save_failures == 0 {
+                    st.log("error", format!("Speichern fehlgeschlagen: {e}"), None);
+                }
+                st.save_failures += 1;
+            }
+        });
     }
 
     async fn load_state(&self) {
@@ -2702,9 +3153,13 @@ impl Engine {
         let Some(jobs) = q.get("jobs").and_then(Value::as_array) else { return };
         let all_dirs: Vec<PathBuf> = jobs.iter().filter_map(|j| j.get("dir").and_then(Value::as_str)).map(PathBuf::from).collect();
         let b64 = base64::engine::general_purpose::STANDARD;
+        // tried-Bits gehören zur gespeicherten Serverliste; passt sie nicht (mehr), werden sie verworfen
+        let saved_ids: Option<Vec<String>> =
+            q.get("serverIds").and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect());
+        let reset_tried = saved_ids.as_ref() != Some(&self.with(|st| st.tried_ids.clone()));
         for sj in jobs {
             let sname = sj.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            match self.restore_job(sj, &dir, &all_dirs, &b64).await {
+            match self.restore_job(sj, &dir, &all_dirs, &b64, reset_tried).await {
                 Ok(()) => {}
                 Err(e) => self.log("error", format!("Job „{sname}“ konnte nicht wiederhergestellt werden: {e}")),
             }
@@ -2714,7 +3169,7 @@ impl Engine {
         }
     }
 
-    async fn restore_job(&self, sj: &Value, dir: &Path, all_dirs: &[PathBuf], b64: &base64::engine::GeneralPurpose) -> AResult<()> {
+    async fn restore_job(&self, sj: &Value, dir: &Path, all_dirs: &[PathBuf], b64: &base64::engine::GeneralPurpose, reset_tried: bool) -> AResult<()> {
         let s = |k: &str| sj.get(k).and_then(Value::as_str).map(str::to_string);
         let id = s("id").ok_or_else(|| AppError::bad("ID fehlt"))?;
         let xml = std::fs::read_to_string(dir.join("nzb").join(format!("{id}.nzb")))?;
@@ -2744,16 +3199,24 @@ impl Engine {
             f.final_name = sf.get("finalName").and_then(Value::as_str).map(str::to_string);
             f.crc_errors = sf.get("crcErrors").and_then(Value::as_u64).unwrap_or(0) as u32;
             f.md5ok = sf.get("md5ok").and_then(Value::as_bool).unwrap_or(false);
+            f.complete_error = sf.get("completeError").and_then(Value::as_str).map(str::to_string);
             if let Some(st) = sf.get("status").and_then(Value::as_str).and_then(|t| b64.decode(t).ok())
                 && st.len() == f.status.len() {
                     f.status.copy_from_slice(&st);
                 }
             if let Some(tr) = sf.get("tried").and_then(Value::as_str).and_then(|t| b64.decode(t).ok())
-                && tr.len() == f.tried.len() * 4 {
+                && tr.len() == f.tried.len() * 4
+                && (!reset_tried || f.finished) {
                     for (i, c) in tr.as_chunks::<4>().0.iter().enumerate() {
                         f.tried[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                     }
                 }
+            // „fertig“, aber nie umbenannt (Absturz beim Fertigstellen bzw. ältere Version): erneut fertigstellen.
+            // Vor der Prüfung unten, damit eine schon umbenannte Datei (Teildatei fehlt) erkannt wird.
+            let unnamed = f.finished && f.final_name.is_none() && f.complete_error.is_none() && f.status.contains(&DONE);
+            if unnamed {
+                f.finished = false;
+            }
             // Wurde eine Teildatei gelöscht? Dann alle „fertig“-Segmente zurücksetzen
             if !f.finished && !Self::part_path(&jdir, f.index).exists() {
                 // Absturz zwischen Umbenennen und Speichern? Dann liegt die fertige Datei schon da.
@@ -2767,6 +3230,10 @@ impl Engine {
                     }
                     f.finished = true;
                     f.final_name = Some(nm);
+                } else if unnamed {
+                    // Artikel waren alle da, die Datei ist aber weder als Teil noch fertig vorhanden
+                    f.finished = true;
+                    f.complete_error = Some("Teildatei fehlt".into());
                 } else {
                     f.status.fill(PENDING);
                 }
@@ -2796,7 +3263,20 @@ impl Engine {
         }
         let job = self.start_adopt_check(job, all_dirs).await;
         let index_done = job.files.iter().any(|x| x.is_par2 && !x.is_recovery) && job.files.iter().all(|x| !x.is_par2 || x.is_recovery || x.finished);
-        self.with(|st| st.jobs.push(job));
+        // alle Artikel da, Datei aber noch nicht fertiggestellt → jetzt nachholen
+        let to_complete: Vec<usize> = job
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.finished && !f.checking && f.seg_count() > 0 && f.seg_done + f.seg_failed == f.seg_count())
+            .map(|(i, _)| i)
+            .collect();
+        self.with(|st| {
+            st.jobs.push(job);
+            for fi in to_complete {
+                st.fx.push(Fx::CompleteFile(id.clone(), fi));
+            }
+        });
         if index_done {
             self.on_index_done(&id).await;
         }
@@ -2808,8 +3288,14 @@ impl Engine {
 pub enum WorkErr {
     /// Artikel fehlt/defekt auf diesem Server (430/423, Dekodierfehler)
     NotFound,
-    /// Verbindungs-/Protokollfehler
+    /// Fehler des Artikels: BODY-Antwort weder 222 noch 430, Abbruch mitten im Rumpf (zählt gegen das Segment)
+    Article { msg: String },
+    /// Ungültige Message-ID in der NZB: sofort wie 430 (nächster Server bzw. FAILED), Verbindung bleibt
+    BadId { msg: String },
+    /// Verbindungs-, Anmelde- oder Serverfehler (zählt nie gegen das Segment; Server wird gesperrt)
     Conn { msg: String, code: Option<u16>, limit: bool },
+    /// Schreibfehler auf der Platte (Downloads werden pausiert)
+    Disk { msg: String },
 }
 
 #[cfg(test)]
@@ -2849,6 +3335,68 @@ mod tests {
     }
 }
 
+/// Eintrag in `watch-imported.json`: Pfad, Größe und mtime (ms) einer `.wird-hinzugefuegt`-Datei,
+/// die schon importiert ist, sich aber nicht umbenennen ließ.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct WatchImport {
+    path: String,
+    size: u64,
+    mtime: i64,
+}
+
+const WATCH_IMPORTS_MAX: usize = 200;
+
+fn watch_imports_path() -> PathBuf {
+    data_dir().join("watch-imported.json")
+}
+
+fn watch_import_id(p: &Path) -> Option<WatchImport> {
+    let m = std::fs::metadata(p).ok()?;
+    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    Some(WatchImport { path: p.to_string_lossy().into_owned(), size: m.len(), mtime })
+}
+
+fn load_watch_imports() -> Vec<WatchImport> {
+    nb_core::config::read_json(&watch_imports_path()).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+/// Neuen Eintrag anhängen (höchstens 200, die ältesten fliegen zuerst raus), atomar geschrieben.
+fn remember_watch_import(p: &Path) {
+    let Some(id) = watch_import_id(p) else { return };
+    let list = push_watch_import(load_watch_imports(), id);
+    let _ = write_json_atomic(&watch_imports_path(), &list);
+}
+
+fn push_watch_import(mut list: Vec<WatchImport>, id: WatchImport) -> Vec<WatchImport> {
+    list.retain(|x| x.path != id.path);
+    list.push(id);
+    if list.len() > WATCH_IMPORTS_MAX {
+        let n = list.len() - WATCH_IMPORTS_MAX;
+        list.drain(..n);
+    }
+    list
+}
+
+#[cfg(test)]
+mod watch_import_tests {
+    use super::*;
+    #[test]
+    fn hoechstens_200_aelteste_zuerst_raus() {
+        let mut l = vec![];
+        for i in 0..205u64 {
+            l = push_watch_import(l, WatchImport { path: format!("/w/{i}.nzb.wird-hinzugefuegt"), size: i, mtime: 1 });
+        }
+        assert_eq!(l.len(), 200);
+        assert_eq!(l[0].size, 5);
+        assert_eq!(l[199].size, 204);
+        // gleicher Pfad wird ersetzt, nicht doppelt geführt
+        l = push_watch_import(l, WatchImport { path: "/w/100.nzb.wird-hinzugefuegt".into(), size: 7, mtime: 2 });
+        assert_eq!(l.len(), 200);
+        assert_eq!(l.iter().filter(|x| x.path.ends_with("/100.nzb.wird-hinzugefuegt")).count(), 1);
+        assert_eq!(l[199].size, 7);
+    }
+}
+
 /// Entfernt eine Endung „.nzb“ (beliebige Schreibweise). Byteweise verglichen, damit Namen wie
 /// „Söhne“ nicht mitten in einem Umlaut geschnitten werden.
 pub fn strip_nzb_ext(name: &str) -> &str {
@@ -2877,8 +3425,62 @@ fn strip_job_suffix(name: &str) -> &str {
     }
 }
 
+/// Kommt ein Ordner (Name klein geschrieben) als früherer Versuch des Jobs `lname` in Frage?
+/// NeoBinz-Ordner „<X>.<12 Hex>“ nur, wenn X genau der Jobname (bzw. sein gekürzter Ordnername `lbase`)
+/// ist – sonst gehört er zu einem anderen Auftrag. Fremde Ordner (z. B. Alt.Binz): „Jobname“ oder „Jobname.…“.
+fn is_adopt_candidate(n: &str, lname: &str, lbase: &str) -> bool {
+    let stem = strip_job_suffix(n);
+    if stem.len() < n.len() {
+        stem == lname || stem == lbase
+    } else {
+        n == lname || (n.len() > lname.len() && n.starts_with(lname) && n.as_bytes()[lname.len()] == b'.')
+    }
+}
+
 #[cfg(test)]
 mod job_suffix_tests {
+    #[test]
+    fn adopt_kandidaten() {
+        use super::is_adopt_candidate as c;
+        assert!(c("film", "film", "film"));
+        assert!(c("film.0123456789ab", "film", "film"));
+        assert!(c("film.sammlung", "film", "film"), "fremder Ordner „Film.…“ – Dateien nur per MD5 übernommen");
+        assert!(!c("film.2023.german.0123456789ab", "film", "film"), "anderer NeoBinz-Auftrag");
+        assert!(!c("filmabend", "film", "film"));
+        assert!(!c("anderer.0123456789ab", "film", "film"));
+        let long = "ö".repeat(130);
+        let base = super::job_dir_base(&long).to_string();
+        assert!(c(&format!("{base}.0123456789ab"), &long, &base), "gekürzter Ordnername");
+    }
+
+    #[test]
+    fn wartezeiten() {
+        // ohne NEOBINZ_TEST_FAST
+        if super::test_fast() {
+            return;
+        }
+        let mut b = 0;
+        let mut seen = vec![];
+        for _ in 0..9 {
+            b = super::next_server_backoff(b);
+            seen.push(b / 1000);
+        }
+        assert_eq!(seen, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        let d: Vec<u64> = (1..=5).map(|i| super::complete_retry_delay(i).as_secs()).collect();
+        assert_eq!(d, [2, 4, 8, 16, 32]);
+    }
+
+    #[test]
+    fn job_ordner_kuerzen() {
+        let n = "Ö".repeat(130);
+        let b = super::job_dir_base(&n);
+        assert_eq!(b.len(), 200);
+        assert_eq!(b, "Ö".repeat(100));
+        assert_eq!(super::job_dir_base("kurz"), "kurz");
+        let mixed = format!("a{}", "€".repeat(80)); // 1 + 240 Byte → 1 + 66×3 = 199
+        assert_eq!(super::job_dir_base(&mixed).len(), 199);
+    }
+
     #[test]
     fn suffix() {
         assert_eq!(super::strip_job_suffix("Train Sim.0e6bbc614b66"), "Train Sim");

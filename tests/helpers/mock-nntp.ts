@@ -15,12 +15,48 @@ export interface MockNntpOptions {
   /** Optional: höchstens so viele angemeldete Verbindungen; weitere bekommen limitText (Standard: 502 ohne Hinweis). */
   maxConnections?: number;
   limitText?: string;
+  // ---- Fehlerfälle (0.6.1). Alle Optionen werden bei jeder Verbindung bzw. jedem Befehl neu gelesen,
+  //      lassen sich also zur Laufzeit über `mock.opts` umschalten.
+  /** Fester Port (Standard 0 = beliebiger freier Port). */
+  port?: number;
+  /** Verbindung sofort nach dem Annehmen schließen, ohne Begrüßung („Verbindung vom Server getrennt“). */
+  rejectConnections?: boolean;
+  /** Eigene Begrüßungszeile statt „200 mock NNTP ready“ (z. B. „502 Service unavailable“). */
+  greeting?: string;
+  /** Antwort auf ein falsches Passwort (Standard „481 Authentication failed“), z. B. „482 Authentication rejected“. */
+  authFailText?: string;
+  /** Diese Artikel (messageId ohne <>) mit einem verfälschten Datenbyte ausliefern → CRC-Fehler beim Dekodieren. */
+  corruptIds?: Set<string>;
+  /** Bei BODY für diese Artikel die Verbindung trennen, ohne eine Statuszeile zu senden. */
+  dropOnBodyIds?: Set<string>;
 }
 
 export interface MockNntp {
   port: number;
   close(): Promise<void>;
   stats: { bodyRequests: number; connections: number; authAttempts: number; limitRejects: number };
+  /** Die (veränderbaren) Optionen des Servers. */
+  opts: MockNntpOptions;
+  /** Lauschen beenden und offene Verbindungen trennen: neue Verbindungen werden abgelehnt (ECONNREFUSED). */
+  stopListening(): Promise<void>;
+  /** Wieder auf demselben Port lauschen. */
+  startListening(): Promise<void>;
+}
+
+/** Verfälscht ein Byte in der ersten Datenzeile eines yEnc-Artikels (CRC stimmt danach nicht mehr). */
+export function corruptArticle(raw: Buffer): Buffer {
+  const out = Buffer.from(raw);
+  let line = 0;
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] === 0x0a) { line++; continue; }
+    // erste Zeile nach =ybegin/=ypart, die keine Steuerzeile ist
+    if (line >= 1 && out[i - 1] === 0x0a && out[i] !== 0x3d) {
+      for (let j = i + 1; j < out.length && out[j] !== 0x0d && out[j] !== 0x0a; j++) {
+        if (out[j] !== 0x3d && out[j - 1] !== 0x3d && out[j] !== 0x2e) { out[j] = out[j] === 0x41 ? 0x42 : 0x41; return out; }
+      }
+    }
+  }
+  return out;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -99,7 +135,7 @@ export async function startMockNntp(opts: MockNntpOptions): Promise<MockNntp> {
           authedCount++;
           await write('281 Authentication accepted\r\n');
         } else {
-          await write('481 Authentication failed\r\n');
+          await write(`${opts.authFailText ?? '481 Authentication failed'}\r\n`);
         }
       } else if (upper.startsWith('BODY ')) {
         if (!authed) { await write('480 Authentication required\r\n'); return; }
@@ -107,10 +143,11 @@ export async function startMockNntp(opts: MockNntpOptions): Promise<MockNntp> {
         if (opts.hangOnBody) return;
         if (opts.latencyMs) await sleep(opts.latencyMs);
         const id = line.slice(5).trim().replace(/^<|>$/g, '');
+        if (opts.dropOnBodyIds?.has(id)) { sock.destroy(); return; }
         const art = opts.articles.get(id);
         if (!art) { await write('430 No such article\r\n'); return; }
         await write(`222 0 <${id}> body follows\r\n`);
-        await write(dotStuff(art));
+        await write(dotStuff(opts.corruptIds?.has(id) ? corruptArticle(art) : art));
         await write('.\r\n');
       } else if (upper === 'QUIT') {
         await write('205 Bye\r\n');
@@ -130,22 +167,34 @@ export async function startMockNntp(opts: MockNntpOptions): Promise<MockNntp> {
       }
     });
 
-    void write('200 mock NNTP ready\r\n');
+    if (opts.rejectConnections) { sock.destroy(); return; }
+    void write(`${opts.greeting ?? '200 mock NNTP ready'}\r\n`);
   });
 
-  await new Promise<void>((resolve, reject) => {
+  const listen = (p: number) => new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve());
+    server.listen(p, '127.0.0.1', () => { server.off('error', reject); resolve(); });
   });
+  await listen(opts.port ?? 0);
   const port = (server.address() as net.AddressInfo).port;
+  let listening = true;
+  const stopListening = () => new Promise<void>((resolve) => {
+    if (!listening) { resolve(); return; }
+    listening = false;
+    for (const s of sockets) s.destroy();
+    server.close(() => resolve());
+  });
 
   return {
     port,
     stats,
-    close: () =>
-      new Promise<void>((resolve) => {
-        for (const s of sockets) s.destroy();
-        server.close(() => resolve());
-      }),
+    opts,
+    stopListening,
+    startListening: async () => {
+      if (listening) return;
+      await listen(port);
+      listening = true;
+    },
+    close: stopListening,
   };
 }

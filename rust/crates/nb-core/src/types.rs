@@ -175,6 +175,9 @@ pub struct PostResult {
     pub final_dir: String,
     pub renamed: Vec<Renamed>,
     pub repaired: bool,
+    /// par2 hat alles bestätigt (geprüft ok, erfolgreich repariert oder alle Dateien per MD5 bestätigt)
+    #[serde(default)]
+    pub par2_verified: bool,
     /// Archive, die entpackt wurden
     pub extracted: Vec<String>,
 }

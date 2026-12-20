@@ -124,8 +124,21 @@ export function configPath(): string {
   return join(dataDir(), 'config.json');
 }
 
+/**
+ * Erster Start (nur dann Alt.Binz-Einstellungen übernehmen)? Nicht, wenn nur `config.json` fehlt bzw.
+ * kaputt ist, aber `config.json.bak` existiert – dann ist das ein unterbrochenes Speichern.
+ */
+export function isFirstRun(): boolean {
+  const p = configPath();
+  return !existsSync(p) && !existsSync(p + '.bak');
+}
+
 export async function loadConfig(): Promise<Config> {
   const p = configPath();
+  if (!existsSync(p) && existsSync(p + '.bak')) {
+    // Absturz zwischen „alte Datei → .bak“ und „tmp → Datei“: die Sicherung ist der letzte Stand
+    try { return normalizeConfig(JSON.parse(await fs.readFile(p + '.bak', 'utf8'))); } catch { /* weiter mit Standard */ }
+  }
   if (!existsSync(p)) {
     const c = defaultConfig();
     await saveConfig(c);
@@ -161,13 +174,50 @@ export function writeJsonAtomic(p: string, data: unknown): Promise<void> {
   const next = prev.catch(() => {}).then(async () => {
     await fs.mkdir(dirname(p), { recursive: true });
     const tmp = `${p}.${process.pid}.${++tmpSeq}.tmp`;
-    await fs.writeFile(tmp, text, 'utf8');
-    if (existsSync(p)) await fs.copyFile(p, p + '.bak').catch(() => {});
-    await fs.rename(tmp, p);
+    try {
+      // 1. tmp schreiben und auf die Platte bringen
+      const fh = await fs.open(tmp, 'w');
+      try {
+        await fh.writeFile(text, 'utf8');
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      // 2. bisherige Datei per rename zur Sicherung machen (kein copy: kann bei voller Platte die .bak kürzen)
+      let backedUp = false;
+      if (existsSync(p)) {
+        await fs.rename(p, p + '.bak');
+        backedUp = true;
+      }
+      try {
+        await fs.rename(tmp, p);
+      } catch (e) {
+        // Sicherung zurück an ihren Platz, damit `p` nicht fehlt
+        if (backedUp) await fs.rename(p + '.bak', p).catch(() => {});
+        throw e;
+      }
+    } catch (e) {
+      // 3. bei jedem Fehler keine halbe tmp-Datei liegen lassen
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw e;
+    }
   });
   writeChains.set(key, next);
   next.then(() => {}, () => {}).finally(() => { if (writeChains.get(key) === next) writeChains.delete(key); });
   return next;
+}
+
+/** Reste abgebrochener Schreibvorgänge (`<name>.json.<pid>.<seq>.tmp`) im Datenordner löschen (nicht die des eigenen Prozesses). */
+export async function removeStaleTmpFiles(dir: string = dataDir()): Promise<number> {
+  let n = 0;
+  let names: string[] = [];
+  try { names = await fs.readdir(dir); } catch { return 0; }
+  for (const name of names) {
+    const m = /^.+\.json\.(\d+)\.\d+\.tmp$/.exec(name);
+    if (!m || Number(m[1]) === process.pid) continue;
+    await fs.rm(join(dir, name), { force: true }).then(() => { n++; }, () => {});
+  }
+  return n;
 }
 
 export async function saveConfig(c: Config): Promise<void> {

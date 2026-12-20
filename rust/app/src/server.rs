@@ -296,15 +296,14 @@ pub fn router(ctx: Arc<Ctx>) -> axum::Router {
 async fn handle(axum::extract::State(ctx): axum::extract::State<Arc<Ctx>>, req: axum::extract::Request) -> Response {
     let (parts, body) = req.into_parts();
     let method = parts.method.clone();
-    let path = parts.uri.path().to_string();
-    let label = format!("{} {}", method, parts.uri);
+    // nur Methode und Pfad protokollieren – die Query kann API-Schlüssel und Passwörter enthalten
+    let label = format!("{} {}", method, parts.uri.path());
     match handle_inner(&ctx, parts, body).await {
         Ok(r) => r,
         Err(e) => {
             if e.status >= 500 {
                 ctx.engine.log("error", format!("HTTP {label}: {}", e.msg));
             }
-            let _ = path;
             json_resp(e.status, &json!({ "error": e.msg }))
         }
     }

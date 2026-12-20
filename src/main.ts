@@ -8,7 +8,7 @@ import { promises as fs, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, saveConfig, dataDir, configPath, defaultConfig } from './config.ts';
+import { loadConfig, saveConfig, dataDir, defaultConfig, isFirstRun } from './config.ts';
 import { importAltBinz } from './altbinz-import.ts';
 import { ensureBundledNzbMonkey } from './integration.ts';
 import { Engine, VERSION } from './engine.ts';
@@ -225,7 +225,7 @@ async function main(): Promise<void> {
   if (argv.includes('--mcp')) {
     // KI-Schnittstelle: spricht mit der laufenden Instanz, startet sie bei Bedarf ohne Fenster
     // config.json nicht selbst anlegen – sonst entfiele beim ersten echten Start der Alt.Binz-Import
-    let c = existsSync(configPath()) ? await loadConfig() : defaultConfig();
+    let c = !isFirstRun() ? await loadConfig() : defaultConfig();
     if (portOpt && Number(portOpt) > 0 && Number(portOpt) < 65536) c = { ...c, ui: { ...c.ui, port: Number(portOpt) } };
     const l = launcher();
     const extra = [...(dataOpt ? ['--data', resolve(dataOpt)] : []), ...(portOpt ? ['--port', portOpt] : [])];
@@ -234,7 +234,7 @@ async function main(): Promise<void> {
   }
   const files = argv.filter((a) => !a.startsWith('--')).map((a) => resolve(a)).filter((a) => /\.nzb$/i.test(a) && existsSync(a));
 
-  const firstRun = !existsSync(configPath());
+  const firstRun = isFirstRun();
   let cfg = await loadConfig();
   let importSummary: string[] = [];
   if (firstRun && process.platform === 'win32') {

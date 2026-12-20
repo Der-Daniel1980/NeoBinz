@@ -175,6 +175,14 @@ describe('runPostProcess ohne Archive', () => {
     assert.equal(r.finalDir, j.targetDir);
     assert.deepEqual((await readdir(j.targetDir)).sort(), ['film.mkv', 'film.nfo']);
     assert.ok(stages.includes('deobfuscate') && stages.includes('cleanup'));
+    assert.equal(r.par2Verified, false, 'ohne par2-Werkzeug keine Prüfung');
+  });
+  it('verschiebt keine .neobinz-part-Reste ins Ziel', async () => {
+    const { job: j } = await job({ 'film.mkv': 'daten', '0001.neobinz-part': 'halb' });
+    const r = await run(j, baseCfg, { par2: null, sevenZip: null, unrar: null });
+    assert.equal(r.ok, true, r.message);
+    assert.deepEqual(await readdir(j.targetDir), ['film.mkv']);
+    assert.deepEqual(await readdir(j.dir), ['0001.neobinz-part']);
   });
   it('führt Skript mit {dir} {name} {status} aus (ohne Shell)', async () => {
     const root = await tmp();
@@ -199,9 +207,10 @@ describe('runPostProcess mit Fake-7z', () => {
     assert.equal(r.ok, true, r.message);
     assert.deepEqual(r.extracted, ['rel.part01.rar']);
     assert.equal(r.finalDir, j.targetDir);
-    assert.deepEqual((await readdir(j.targetDir)).sort(), ['film.mkv', 'sub']);
-    // Archive + par2 weg, nfo bleibt
-    assert.deepEqual(await readdir(j.dir), ['rel.nfo']);
+    // lose Dateien neben dem Archiv (nfo) kommen wie im Zweig ohne Archive mit ins Ziel (0.6.1, K2)
+    assert.deepEqual((await readdir(j.targetDir)).sort(), ['film.mkv', 'rel.nfo', 'sub']);
+    // Archive + par2 weg, Download-Ordner leer und entfernt
+    assert.equal(existsSync(j.dir), false);
     assert.ok(stages.includes('extract'));
   });
 
@@ -213,9 +222,21 @@ describe('runPostProcess mit Fake-7z', () => {
     await writeFile(join(j.dir, 'Sample', 'sample.mkv'), 'x');
     const r = await run(j, { ...baseCfg, cleanupAll: true }, tools);
     assert.equal(r.ok, true, r.message);
-    assert.deepEqual(await readdir(j.targetDir), ['film.mkv']);
+    assert.deepEqual((await readdir(j.targetDir)).sort(), ['film.mkv', 'rel.nfo', 'rel.sfv']);
     assert.equal(existsSync(j.dir), false, 'Download-Ordner weg');
   });
+
+  for (const cleanupAll of [false, true]) {
+    it(`lose Datei neben einem Archiv kommt mit ins Ziel (${cleanupAll ? 'mit' : 'ohne'} cleanupAll)`, async () => {
+      const { tools } = await fakeTools();
+      const { job: j } = await job({ 'movie.mkv': 'video', 'subs.7z': JSON.stringify({ files: { 'subs.srt': 'hallo' } }), 'movie.par2': 'p' });
+      const r = await run(j, { ...baseCfg, cleanupAll }, tools);
+      assert.equal(r.ok, true, r.message);
+      assert.deepEqual((await readdir(j.targetDir)).sort(), ['movie.mkv', 'subs.srt']);
+      assert.equal(await readFile(join(j.targetDir, 'movie.mkv'), 'utf8'), 'video');
+      assert.equal(existsSync(j.dir), false, 'Download-Ordner leer und entfernt');
+    });
+  }
 
   it('cleanupAll: bei Fehler bleibt alles liegen', async () => {
     const { tools } = await fakeTools();
@@ -353,6 +374,7 @@ describe('runPostProcess mit echtem par2', { skip: !HAVE_PAR2 && 'par2-Binary fe
     const r = await run(j, baseCfg, tools(), stages, logs);
     assert.equal(r.ok, true, r.message);
     assert.equal(r.repaired, false);
+    assert.equal(r.par2Verified, true, 'par2 meldete „alles korrekt“');
     assert.ok(stages.includes('verify') && !stages.includes('repair'));
     for (const [n, b] of Object.entries(data)) assert.deepEqual(await readFile(join(j.targetDir, n)), b);
     assert.ok(logs.some((l) => /-t\d+/.test(l) || /Threads/.test(l)), 'Thread-Info wird geloggt');
@@ -369,6 +391,7 @@ describe('runPostProcess mit echtem par2', { skip: !HAVE_PAR2 && 'par2-Binary fe
     const r = await run(j, baseCfg, tools(), stages);
     assert.equal(r.ok, true, r.message);
     assert.equal(r.repaired, true);
+    assert.equal(r.par2Verified, true, 'Reparatur erfolgreich');
     assert.ok(stages.includes('repair'));
     assert.deepEqual((await readdir(j.targetDir)).sort(), ['Film.Name.mkv', 'Film.Name.nfo', 'extra.bin']);
     for (const [n, b] of Object.entries(data)) assert.deepEqual(await readFile(join(j.targetDir, n)), b, n);

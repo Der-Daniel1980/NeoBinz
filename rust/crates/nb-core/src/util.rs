@@ -39,9 +39,50 @@ pub fn sanitize_filename(input: &str, fallback: &str) -> String {
             _ => String::new(),
         };
         let keep = 200 - ext.chars().count();
-        s = chars[..keep].iter().collect::<String>() + &ext;
+        let stem: String = chars[..keep].iter().collect();
+        let stem = if ext.is_empty() { stem.trim_end_matches(['.', ' ']).to_string() } else { stem };
+        s = stem + &ext;
+        if s.is_empty() {
+            s = fallback.to_string();
+        }
+    }
+    if s.len() > MAX_NAME_BYTES {
+        // Linux erlaubt 255 Byte je Name: nach Bytes (UTF-8) an Zeichengrenzen kürzen, Endung behalten
+        let ext = match s.rfind('.') {
+            Some(d) if d > 0 && s.len() - d <= 16 => s[d..].to_string(),
+            _ => String::new(),
+        };
+        let stem = truncate_utf8(&s[..s.len() - ext.len()], MAX_NAME_BYTES - ext.len());
+        let stem = if ext.is_empty() { stem.trim_end_matches(['.', ' ']) } else { stem };
+        s = format!("{stem}{ext}");
+        if s.is_empty() {
+            s = fallback.to_string();
+        }
     }
     s
+}
+
+/// Höchstlänge eines Dateinamens aus [`sanitize_filename`] in Byte (UTF-8).
+pub const MAX_NAME_BYTES: usize = 240;
+
+/// Kürzt `s` auf höchstens `max` Byte, ohne ein UTF-8-Zeichen zu zerschneiden.
+pub fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+static SECRET_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)\b(apikey|api_key|nzbkey|password|pass|key|token)=([^&\s<>"']+)"#).expect("gültiger Ausdruck"));
+
+/// Ersetzt in Lognachrichten `apikey=…`, `password=…` usw. durch `…=********`.
+pub fn redact_secrets(msg: &str) -> std::borrow::Cow<'_, str> {
+    SECRET_RE.replace_all(msg, "${1}=********")
 }
 
 /// Zufällige ID aus 12 Hex-Zeichen.
@@ -132,6 +173,53 @@ mod tests {
         let s = sanitize_filename(&long, "datei");
         assert_eq!(s.chars().count(), 200);
         assert!(s.ends_with(".mkv"));
+    }
+
+    #[test]
+    fn sanitize_kuerzt_nach_zeichen_ohne_endpunkte() {
+        // 199 × „a“ + „. “ + Rest ohne gültige Endung: nach dem Kürzen auf 200 Zeichen keine „.“/„ “ am Ende
+        let n = format!("{}. {}", "a".repeat(198), "b".repeat(30));
+        assert_eq!(sanitize_filename(&n, "x"), "a".repeat(198));
+        let dots = format!(".{}", " .".repeat(150));
+        assert_eq!(sanitize_filename(&dots, "ersatz"), "ersatz");
+    }
+
+    #[test]
+    fn sanitize_kuerzt_nach_bytes() {
+        // 130 × „ä“ (2 Byte) + „.mkv“ = 264 Byte → höchstens 240 Byte, Endung bleibt
+        let s = sanitize_filename(&("ä".repeat(130) + ".mkv"), "datei");
+        assert!(s.len() <= 240, "{} Byte", s.len());
+        assert_eq!(s, "ä".repeat(118) + ".mkv");
+        // Emoji (4 Byte) werden nicht zerschnitten
+        let s = sanitize_filename(&("😀".repeat(70) + ".mkv"), "datei");
+        assert!(s.len() <= 240 && s.ends_with(".mkv"));
+        assert_eq!(s, "😀".repeat(59) + ".mkv");
+        // ohne (kurze) Endung: einfach an der Zeichengrenze kürzen
+        let s = sanitize_filename(&"€".repeat(100), "datei");
+        assert_eq!(s, "€".repeat(80));
+        let s = sanitize_filename(&("ö".repeat(150) + ".sehrlangeendung1234"), "datei");
+        assert!(s.len() <= 240 && s.is_char_boundary(s.len()));
+        assert!(!s.ends_with(".sehrlangeendung1234"));
+        // kurze Namen bleiben unverändert
+        assert_eq!(sanitize_filename("Größe.mkv", "datei"), "Größe.mkv");
+        assert_eq!(truncate_utf8("aä", 2), "a");
+        assert_eq!(truncate_utf8("aä", 3), "aä");
+        assert_eq!(truncate_utf8("😀", 3), "");
+    }
+
+    #[test]
+    fn geheimnisse_maskiert() {
+        assert_eq!(
+            redact_secrets("HTTP GET /api?mode=addurl&apikey=abc123&name=http://x/get?apikey=FREMD"),
+            "HTTP GET /api?mode=addurl&apikey=********&name=http://x/get?apikey=********"
+        );
+        assert_eq!(redact_secrets("password=geheim pass=x API_KEY=y nzbkey=z token=t"), "password=******** pass=******** API_KEY=******** nzbkey=******** token=********");
+        assert_eq!(redact_secrets("r=1&key=abc"), "r=1&key=********");
+        assert_eq!(redact_secrets("nichts geheim"), "nichts geheim");
+        // Wortgrenze: „mykey=“ ist kein Schlüsselname; Wert endet vor < > " '
+        assert_eq!(redact_secrets("mykey=offen monkey=1"), "mykey=offen monkey=1");
+        assert_eq!(redact_secrets("<a href=\"?apikey=abc\">x</a>"), "<a href=\"?apikey=********\">x</a>");
+        assert_eq!(redact_secrets("<apikey=abc>"), "<apikey=********>");
     }
 
     #[test]

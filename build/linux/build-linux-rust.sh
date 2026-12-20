@@ -121,8 +121,33 @@ DEST="$HOME/.local/opt/neobinz"
 BIN="$HOME/.local/bin"
 # laufende Instanz beenden (Port aus der Konfiguration, sonst 6790)
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/neobinz/config.json"
-PORT="$(sed -n 's/.*"port": *\([0-9][0-9]*\).*/\1/p' "$CFG" 2>/dev/null | head -n1)"
-curl -s -m 3 -X POST -H 'X-NeoBinz: 1' "http://127.0.0.1:${PORT:-6790}/api/shutdown" >/dev/null 2>&1 && sleep 2 || true
+# >>> neobinz-port (Port aus dem "ui"-Objekt der Konfiguration, sonst 6790; Test: tests/install-port.test.ts)
+PORT=""
+if [ -f "$CFG" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    PORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["ui"]["port"])' "$CFG" 2>/dev/null || true)"
+  fi
+  case "$PORT" in
+    ''|*[!0-9]*)
+      # ohne python3: erst ab der Zeile mit "ui": { das erste "port": nehmen (Server-Ports davor zählen nicht)
+      PORT="$(awk '
+        !ui { i = index($0, "\"ui\""); if (!i) next; r = substr($0, i + 4); if (r !~ /^[ \t]*:[ \t]*\{/) next; ui = 1; $0 = r }
+        ui && match($0, /"port"[ \t]*:[ \t]*[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/^"port"[ \t]*:[ \t]*/, "", s); print s; exit }
+      ' "$CFG" 2>/dev/null || true)"
+      ;;
+  esac
+fi
+case "$PORT" in ''|*[!0-9]*) PORT=6790 ;; esac
+# <<< neobinz-port
+# >>> neobinz-stop (laufende Instanz beenden und bis zu 15 s warten, bis sie nicht mehr antwortet)
+if curl -s -m 3 -X POST -H 'X-NeoBinz: 1' "http://127.0.0.1:$PORT/api/shutdown" >/dev/null 2>&1; then
+  i=0
+  while [ "$i" -lt 15 ] && curl -s -m 1 -H 'X-NeoBinz: 1' "http://127.0.0.1:$PORT/api/ping" >/dev/null 2>&1; do
+    sleep 1
+    i=$((i + 1))
+  done
+fi
+# <<< neobinz-stop
 rm -rf "$DEST"
 mkdir -p "$DEST" "$BIN" "$DATA/applications" "$DATA/mime/packages" "$DATA/icons/hicolor/scalable/apps" "$DATA/icons/hicolor/256x256/apps"
 cp -R "$SRC/." "$DEST/"
@@ -157,8 +182,33 @@ cat > "$TGZ/uninstall.sh" <<'EOF'
 set -eu
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/neobinz/config.json"
-PORT="$(sed -n 's/.*"port": *\([0-9][0-9]*\).*/\1/p' "$CFG" 2>/dev/null | head -n1)"
-curl -s -m 3 -X POST -H 'X-NeoBinz: 1' "http://127.0.0.1:${PORT:-6790}/api/shutdown" >/dev/null 2>&1 && sleep 2 || true
+# >>> neobinz-port (Port aus dem "ui"-Objekt der Konfiguration, sonst 6790; Test: tests/install-port.test.ts)
+PORT=""
+if [ -f "$CFG" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    PORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["ui"]["port"])' "$CFG" 2>/dev/null || true)"
+  fi
+  case "$PORT" in
+    ''|*[!0-9]*)
+      # ohne python3: erst ab der Zeile mit "ui": { das erste "port": nehmen (Server-Ports davor zählen nicht)
+      PORT="$(awk '
+        !ui { i = index($0, "\"ui\""); if (!i) next; r = substr($0, i + 4); if (r !~ /^[ \t]*:[ \t]*\{/) next; ui = 1; $0 = r }
+        ui && match($0, /"port"[ \t]*:[ \t]*[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/^"port"[ \t]*:[ \t]*/, "", s); print s; exit }
+      ' "$CFG" 2>/dev/null || true)"
+      ;;
+  esac
+fi
+case "$PORT" in ''|*[!0-9]*) PORT=6790 ;; esac
+# <<< neobinz-port
+# >>> neobinz-stop (laufende Instanz beenden und bis zu 15 s warten, bis sie nicht mehr antwortet)
+if curl -s -m 3 -X POST -H 'X-NeoBinz: 1' "http://127.0.0.1:$PORT/api/shutdown" >/dev/null 2>&1; then
+  i=0
+  while [ "$i" -lt 15 ] && curl -s -m 1 -H 'X-NeoBinz: 1' "http://127.0.0.1:$PORT/api/ping" >/dev/null 2>&1; do
+    sleep 1
+    i=$((i + 1))
+  done
+fi
+# <<< neobinz-stop
 rm -rf "$HOME/.local/opt/neobinz"
 rm -f "$HOME/.local/bin/neobinz" "$DATA/applications/neobinz.desktop" "$DATA/mime/packages/neobinz.xml" \
       "$DATA/icons/hicolor/scalable/apps/neobinz.svg" "$DATA/icons/hicolor/256x256/apps/neobinz.png"

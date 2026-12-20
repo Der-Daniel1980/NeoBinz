@@ -250,15 +250,33 @@ pub fn config_path() -> PathBuf {
     data_dir().join("config.json")
 }
 
+fn bak_path(p: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.bak", p.display()))
+}
+
+fn read_config_value(p: &Path) -> Option<Value> {
+    std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+}
+
+/// Gibt es schon eine Konfiguration (`config.json` oder eine lesbare `config.json.bak`)?
+/// Nur ohne beide ist es ein „erster Start“ (Alt.Binz-Import).
+pub fn config_exists() -> bool {
+    let p = config_path();
+    p.exists() || read_config_value(&bak_path(&p)).is_some()
+}
+
 /// Lädt die Konfiguration; legt sie bei Bedarf an. Kaputte Dateien werden gesichert, nicht still überschrieben.
+/// Fehlt `config.json`, aber `config.json.bak` ist lesbar, wird die Sicherung verwendet (und nichts überschrieben).
 pub fn load_config() -> Config {
     let p = config_path();
-    if !p.exists() {
-        let c = default_config();
-        let _ = save_config(&c);
-        return c;
-    }
     let base = default_config();
+    if !p.exists() {
+        if let Some(v) = read_config_value(&bak_path(&p)) {
+            return normalize_config(&v, &base);
+        }
+        let _ = save_config(&base);
+        return base;
+    }
     let parsed = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     if let Some(v) = parsed {
         return normalize_config(&v, &base);
@@ -294,17 +312,52 @@ pub fn write_text_atomic(p: &Path, text: &str) -> std::io::Result<()> {
     }
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let tmp = PathBuf::from(format!("{}.{}.{}.tmp", p.display(), std::process::id(), seq));
-    std::fs::write(&tmp, text)?;
-    if p.exists() {
-        let _ = std::fs::copy(p, format!("{}.bak", p.display()));
-    }
-    match std::fs::rename(&tmp, p) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
+    let bak = PathBuf::from(format!("{}.bak", p.display()));
+    let res = (|| -> std::io::Result<()> {
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
         }
+        // vorige Version als .bak behalten – per rename, nicht copy (copy kann bei voller Platte die Sicherung kürzen)
+        let moved = if p.exists() {
+            std::fs::rename(p, &bak)?;
+            true
+        } else {
+            false
+        };
+        if let Err(e) = std::fs::rename(&tmp, p) {
+            if moved {
+                let _ = std::fs::rename(&bak, p);
+            }
+            return Err(e);
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    res
+}
+
+/// Ist `name` ein Rest von [`write_text_atomic`] (`<name>.json.<pid>.<seq>.tmp`)?
+fn is_atomic_tmp(name: &str) -> bool {
+    let Some(rest) = name.strip_suffix(".tmp") else { return false };
+    let mut it = rest.rsplitn(3, '.');
+    let (Some(seq), Some(pid), Some(base)) = (it.next(), it.next(), it.next()) else { return false };
+    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    digits(seq) && digits(pid) && base.len() > 5 && base.to_ascii_lowercase().ends_with(".json")
+}
+
+/// Löscht im Ordner `dir` übrig gebliebene tmp-Dateien von [`write_text_atomic`] (z. B. nach einem
+/// Absturz). Gibt die Anzahl gelöschter Dateien zurück.
+pub fn cleanup_tmp_files(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && is_atomic_tmp(&e.file_name().to_string_lossy()))
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
 }
 
 pub fn save_config(c: &Config) -> std::io::Result<()> {
@@ -379,5 +432,49 @@ mod tests {
             }
         });
         assert!(read_json(&p).unwrap().get("i").is_some());
+        let tmps = std::fs::read_dir(d.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(tmps, 0, "keine tmp-Reste");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_fehler_laesst_keine_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("q.json");
+        write_json_atomic(&p, &json!({"a":1})).unwrap();
+        // Ziel ist ein Ordner: tmp lässt sich schreiben, aber rename(p, p.bak) / rename(tmp, p) schlägt fehl
+        let sub = d.path().join("sub.json");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("x"), "x").unwrap();
+        std::fs::create_dir(d.path().join("sub.json.bak")).unwrap();
+        std::fs::write(d.path().join("sub.json.bak").join("y"), "y").unwrap();
+        assert!(write_json_atomic(&sub, &json!({"b":2})).is_err());
+        // schreibgeschützter Ordner: tmp lässt sich gar nicht anlegen
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro = write_json_atomic(&p, &json!({"a":2}));
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if ro.is_ok() {
+            eprintln!("läuft als root – Rechteprüfung übersprungen");
+        }
+        let tmps: Vec<String> =
+            std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp")).collect();
+        assert!(tmps.is_empty(), "tmp-Reste: {tmps:?}");
+        assert_eq!(read_json(&p).unwrap()["a"], if ro.is_ok() { 2 } else { 1 }, "alte Fassung bleibt lesbar");
+    }
+
+    #[test]
+    fn tmp_reste_beim_start_entfernt() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["queue.json.1234.7.tmp", "history.json.99.1.tmp", "config.json.5.12.tmp"] {
+            std::fs::write(d.path().join(n), "{").unwrap();
+        }
+        for n in ["queue.json", "fremd.tmp", "queue.json.abc.1.tmp", "notiz.txt.1.2.tmp", ".json.1.2.tmp"] {
+            std::fs::write(d.path().join(n), "x").unwrap();
+        }
+        assert_eq!(cleanup_tmp_files(d.path()), 3);
+        let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [".json.1.2.tmp", "fremd.tmp", "notiz.txt.1.2.tmp", "queue.json", "queue.json.abc.1.tmp"]);
     }
 }

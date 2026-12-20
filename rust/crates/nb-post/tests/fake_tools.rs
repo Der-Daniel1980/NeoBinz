@@ -216,9 +216,11 @@ async fn entpackt_raeumt_auf_entfernt_wurzelordner() {
     assert!(r.ok, "{}", r.message);
     assert_eq!(r.extracted, vec!["rel.part01.rar"]);
     assert_eq!(r.final_dir, j.target_dir);
-    assert_eq!(names(&j.target_dir), vec!["film.mkv", "sub"]);
-    // Archive + par2 weg, nfo bleibt
-    assert_eq!(names(&j.dir), vec!["rel.nfo"]);
+    // lose Dateien (nfo) kommen wie im Zweig ohne Archive mit ins Ziel
+    assert_eq!(names(&j.target_dir), vec!["film.mkv", "rel.nfo", "sub"]);
+    // Archive + par2 weg, leerer Download-Ordner entfernt
+    assert!(names(&j.dir).is_empty(), "{:?}", names(&j.dir));
+    assert!(!r.par2_verified, "ohne par2-Werkzeug keine Bestätigung");
     assert!(rec.stages().contains(&PostStage::Extract));
     assert!(rec.logs().iter().any(|l| l == "Entpacke rel.part01.rar …"));
     // Fortschritt aus der 7z-Ausgabe (-bsp1)
@@ -288,6 +290,25 @@ async fn meldet_fehlenden_entpacker() {
     let r = run_post_process(&j, &base_cfg(), &FoundTools::default(), PostHooks::new()).await;
     assert!(!r.ok);
     assert!(r.message.contains("Entpacker"), "{}", r.message);
+}
+
+/// K2: lose Nutzdatei neben einem Archiv geht weder ohne noch mit „alles aufräumen“ verloren.
+async fn lose_datei_neben_archiv_landet_im_ziel() {
+    for cleanup_all in [false, true] {
+        let archive = json(serde_json::json!({ "files": { "subs.srt": "Hallo" } }));
+        let (_r, j) = job(&[("movie.mkv", b"video"), ("subs.7z", &archive), ("rel.sfv", b"s"), ("0003.neobinz-part", b"t")]);
+        let cfg = nb_core::PostConfig { cleanup_all, ..base_cfg() };
+        let r = run_post_process(&j, &cfg, &fake_tools(), PostHooks::new()).await;
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(names(&j.target_dir), vec!["movie.mkv", "rel.sfv", "subs.srt"], "cleanupAll={cleanup_all}");
+        assert_eq!(fs::read(Path::new(&j.target_dir).join("movie.mkv")).unwrap(), b"video");
+        if cleanup_all {
+            assert!(!Path::new(&j.dir).exists());
+        } else {
+            // nur die Teildatei bleibt zurück (wird nicht als Nutzdatei verschoben)
+            assert_eq!(names(&j.dir), vec!["0003.neobinz-part"]);
+        }
+    }
 }
 
 async fn ohne_extract_werden_archive_verschoben() {
@@ -376,6 +397,7 @@ fn main() {
         exit_code_1_ist_erfolg_code_2_fehler,
         meldet_fehlenden_entpacker,
         ohne_extract_werden_archive_verschoben,
+        lose_datei_neben_archiv_landet_im_ziel,
         bricht_entpacken_ab_und_beendet_das_werkzeug,
         path_traversal_im_archiv_wird_entfernt,
     ];

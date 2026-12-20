@@ -18,7 +18,7 @@ mod transfer;
 mod views;
 
 use engine::{Engine, VERSION};
-use nb_core::config::{config_path, data_dir, default_config, load_config, save_config};
+use nb_core::config::{config_exists, config_path, data_dir, default_config, load_config, save_config};
 use nb_core::Config;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -233,7 +233,7 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
     if has("--mcp") {
         // KI-Schnittstelle: spricht mit der laufenden Instanz, startet sie bei Bedarf ohne Fenster.
         // config.json nicht selbst anlegen – sonst entfiele beim ersten echten Start der Alt.Binz-Import.
-        let mut c = if config_path().exists() { load_config() } else { default_config() };
+        let mut c = if config_exists() { load_config() } else { default_config() };
         if let Some(p) = port_opt(&port) {
             c.ui.port = p;
         }
@@ -261,7 +261,7 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("nzb")) && p.is_file())
         .collect();
 
-    let first_run = !config_path().exists();
+    let first_run = !config_exists();
     let mut cfg = load_config();
     let mut import_summary: Vec<String> = vec![];
     if first_run && cfg!(windows) {
