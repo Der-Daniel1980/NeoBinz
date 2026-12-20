@@ -52,6 +52,24 @@ const otherOkMs = () => (testFast() ? 3_000 : 5 * 60_000);
 /** Abbruch vor der Statuszeile zählt als Artikelfehler, wenn derselbe Server so kürzlich auf BODY antwortete. */
 const RECENT_BODY_MS = 60_000;
 /** Höchstzahl der Einträge in watch-imported.json (die ältesten fallen heraus). */
+type WatchReceipt = { path: string; size: number; mtime: number };
+
+async function archiveWatch(source: string, orig: string, suffix: string): Promise<void> {
+  const base = join(dirname(orig), truncateUtf8(basename(orig), 238));
+  for (let i = 0; i < 10; i++) {
+    const target = base + '.' + suffix + (i ? '.' + i : '');
+    try {
+      await fs.link(source, target);
+    } catch (e: any) {
+      if (e.code === 'EEXIST' || existsSync(target)) continue;
+      await fs.copyFile(source, target, fs.constants.COPYFILE_EXCL);
+    }
+    await fs.unlink(source);
+    return;
+  }
+  throw new Error('Alle Ausweichnamen belegt');
+}
+
 const WATCH_IMPORTED_MAX = 200;
 const SAVE_BACKOFF_MS = 3_000;          // Speichern: 3 s → 6 s → 12 s … höchstens 60 s
 const SAVE_BACKOFF_MAX_MS = 60_000;
@@ -177,6 +195,7 @@ export class Engine extends EventEmitter {
   timers: NodeJS.Timeout[] = [];
   watchWarned = new Set<string>();   // überwachter Ordner: Pfade, zu denen schon gewarnt wurde
   watchStartupDone = false;
+  watchPending: WatchReceipt[] = [];
 
   constructor(cfg: Config) {
     super();
@@ -879,7 +898,7 @@ export class Engine extends EventEmitter {
   }
 
   // ---------------------------------------------------------------- Jobs hinzufügen
-  async addNzb(xml: string, fileName: string, opts: { password?: string | null; category?: string | null; name?: string | null; paused?: boolean } = {}): Promise<string> {
+  async addNzb(xml: string, fileName: string, opts: { password?: string | null; category?: string | null; name?: string | null; paused?: boolean } = {}, receipt?: WatchReceipt): Promise<string> {
     const doc = parseNzb(xml);
     if (!doc.files.length) throw new Error('Die NZB enthält keine Dateien');
     let base = basename(fileName || 'download').replace(/\.nzb$/i, '');
@@ -896,7 +915,8 @@ export class Engine extends EventEmitter {
     await fs.writeFile(join(dataDir(), 'nzb', `${jid}.nzb`), serializeNzb(doc), 'utf8');
     await this.startAdoptCheck(job);
     this.jobs.push(job);
-    await this.evaluateSpace().catch(() => { job.spaceChecked = true; });
+    if (receipt) this.watchPending.push(receipt);
+    else await this.evaluateSpace().catch(() => { job.spaceChecked = true; });
     const total = job.files.reduce((a, f) => a + f.totalBytes, 0);
     this.log('info', `Hinzugefügt: ${job.files.length} Dateien, ${formatBytes(total)}${password ? ', mit Passwort' : ''}`, job);
     this.dirty = true;
@@ -1177,9 +1197,15 @@ export class Engine extends EventEmitter {
     const dir = this.cfg.watchDir;
     if (!dir || !existsSync(dir)) return;
     const entries = await fs.readdir(dir, { withFileTypes: true });
+    const long = join(dir, '.neobinz-import');
     if (!this.watchStartupDone) {
       this.watchStartupDone = true;
       const done = await this.loadWatchImported();
+      if (await fs.lstat(long).then(st => st.isDirectory(), () => false)) {
+        for (const e of await fs.readdir(long, { withFileTypes: true })) {
+          if (e.isFile() && /\.nzb$/i.test(e.name)) await this.importWatched(join(long, e.name), join(dir, e.name), e.name, done);
+        }
+      }
       for (const e of entries) {
         if (!e.isFile() || !/\.nzb\.wird-hinzugefuegt$/i.test(e.name)) continue;
         const claimed = join(dir, e.name);
@@ -1195,12 +1221,17 @@ export class Engine extends EventEmitter {
     for (const e of entries) {
       if (!e.isFile() || !/\.nzb$/i.test(e.name)) continue;
       const p = join(dir, e.name);
-      const claimed = `${p}.wird-hinzugefuegt`;
+      const claimed = Buffer.byteLength(e.name) > 237 ? join(long, e.name) : `${p}.wird-hinzugefuegt`;
       try {
         const st = await fs.stat(p);
         if (Date.now() - st.mtimeMs < 2000) continue; // wird evtl. noch geschrieben
       } catch { continue; } // inzwischen weg
       try {
+        if (dirname(claimed) === long) {
+          await fs.mkdir(long, { recursive: true });
+          if (!(await fs.lstat(long)).isDirectory()) throw new Error('Importordner nicht verfügbar');
+        }
+        if (existsSync(claimed)) continue;
         await fs.rename(p, claimed);
       } catch (err: any) {
         if (err?.code === 'ENOENT') continue; // inzwischen entfernt
@@ -1213,32 +1244,46 @@ export class Engine extends EventEmitter {
       this.watchWarned.delete(p);
       await this.importWatched(claimed, p, e.name);
     }
+    if (!this.watchPending.length) return;
+    await this.evaluateSpace();
+    if (!(await this.saveNow())) return;
+    for (const id of this.watchPending) {
+      const claimed = id.path;
+      const name = basename(claimed);
+      const base = dirname(claimed) === long ? name : name.replace(/\.wird-hinzugefuegt$/, '');
+      if (!/\.nzb$/i.test(base)) continue;
+      if (dirname(claimed) === long) {
+        if (!(await fs.lstat(long).then(st => st.isDirectory(), () => false))) continue;
+      } else if (resolve(dirname(claimed)) !== resolve(dir) || base === name) continue;
+      const st = await fs.lstat(claimed).catch(() => null);
+      if (!st?.isFile() || st.size !== id.size || Math.floor(st.mtimeMs) !== id.mtime) continue;
+      await this.finishWatch(claimed, join(dir, base), base);
+    }
+    this.watchPending = [];
+    this.dirty = true;
   }
 
   /** Importiert eine schon als `.wird-hinzugefuegt` markierte NZB (`base` = ursprünglicher Pfad `x.nzb`). */
-  async importWatched(claimed: string, base: string, name: string): Promise<void> {
-    let ok = false;
+  async importWatched(claimed: string, base: string, name: string, done: WatchReceipt[] = []): Promise<void> {
+    const st = await fs.stat(claimed).catch(() => null);
+    if (!st) return;
+    const id = { path: claimed, size: st.size, mtime: Math.floor(st.mtimeMs) };
+    const matches = (x: WatchReceipt) => x.path === claimed && x.size === id.size && x.mtime === id.mtime;
+    if (this.watchPending.some(matches) || done.some(matches)) return;
     try {
-      await this.addNzb(await fs.readFile(claimed, 'utf8'), name);
-      ok = true;
+      await this.addNzb(await fs.readFile(claimed, 'utf8'), name, {}, id);
     } catch (err: any) {
       this.log('error', `Überwachter Ordner: ${name}: ${errMsg(err)}`);
-      await fs.rename(claimed, `${base}.fehler`).catch(() => {});
+      await archiveWatch(claimed, base, 'fehler').catch(() => {});
     }
-    if (!ok) return;
-    // Ein Fehler hier darf den erfolgreichen Import nicht zu „.fehler“ machen; die Datei bleibt
-    // `.wird-hinzugefuegt` und wird im laufenden Betrieb nicht erneut importiert.
-    let firstErr: any = null;
-    for (let i = 0; i <= 9; i++) {
-      const target = i === 0 ? `${base}.hinzugefuegt` : `${base}.hinzugefuegt.${i}`;
-      try {
-        if (i > 0 && existsSync(target)) continue; // ältere Markierung nicht überschreiben
-        await fs.rename(claimed, target);
-        return;
-      } catch (err: any) {
-        firstErr ??= err;
-      }
-    }
+  }
+
+  private async finishWatch(claimed: string, base: string, name: string): Promise<void> {
+    let firstErr;
+    try {
+      await archiveWatch(claimed, base, 'hinzugefuegt');
+      return;
+    } catch (err) { firstErr = err; }
     // Kein Name ging: merken, damit der Neustart die Datei nicht ein zweites Mal übernimmt
     try {
       const st = await fs.stat(claimed);
@@ -1643,7 +1688,7 @@ export class Engine extends EventEmitter {
     }));
     const dir = dataDir();
     try {
-      await writeJsonAtomic(join(dir, 'queue.json'), { version: 1, paused: this.paused, serverIds: this.serverIds(), jobs: queue });
+      await writeJsonAtomic(join(dir, 'queue.json'), { version: 1, paused: this.paused, serverIds: this.serverIds(), jobs: queue, watchPending: this.watchPending });
       await writeJsonAtomic(join(dir, 'history.json'), this.history);
     } catch (e: any) {
       this.dirty = true;
@@ -1673,6 +1718,7 @@ export class Engine extends EventEmitter {
     if (Array.isArray(hist)) this.history = hist;
     const q = await readJson(join(dir, 'queue.json'));
     if (!q || !Array.isArray(q.jobs)) return;
+    if (Array.isArray(q.watchPending)) this.watchPending = q.watchPending.filter((x: WatchReceipt) => typeof x?.path === 'string');
     // `tried`-Bits gehören zu Server-Positionen: andere Serverliste → Bits gelten nicht mehr
     const savedIds = Array.isArray(q.serverIds) ? q.serverIds.map(String) : null;
     const resetTried = !savedIds || savedIds.join('\n') !== this.serverIds().join('\n');

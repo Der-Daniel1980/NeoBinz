@@ -314,6 +314,36 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     return { engine, watch, make };
   }
 
+  test('0.6.2: lange Namen, Kollision und dauerhafte Übernahme im selben Durchgang', async () => {
+    const { engine, watch, make } = setup();
+    const old = join(watch, 'test.nzb.hinzugefuegt');
+    writeFileSync(old, 'bestehend');
+    const long = join(watch, 'ä'.repeat(120) + '.nzb');
+    writeFileSync(long, nzb);
+    utimesSync(long, 1, 1);
+    await engine.scanWatchDir();
+    assert.equal(readFileSync(old, 'utf8'), 'bestehend');
+    assert.ok(existsSync(old + '.1'));
+    assert.equal(existsSync(long), false);
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 2);
+  });
+
+  test('0.6.2: Abbruch nach Queue-Speicherung, vor Umbenennen', async () => {
+    const { engine, watch, make } = setup();
+    const finish = engine.saveNow.bind(engine);
+    engine.saveNow = async () => { await finish(); return false; };
+    await engine.scanWatchDir();
+    assert.ok(existsSync(join(watch, 'test.nzb.wird-hinzugefuegt')));
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 1);
+    assert.ok(existsSync(join(watch, 'test.nzb.hinzugefuegt')));
+  });
+
   test('Verzeichnis test.nzb.hinzugefuegt blockiert das Umbenennen → Ausweichname .hinzugefuegt.1, genau ein Import (auch nach Neustart)', async () => {
     const { engine, watch, make } = setup();
     mkdirSync(join(watch, 'test.nzb.hinzugefuegt'));

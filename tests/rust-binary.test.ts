@@ -1062,3 +1062,18 @@ test('A10: globale Pause landet in queue.json', { skip }, async () => {
     await waitFor('paused=false in queue.json', async () => JSON.parse(readFileSync(q, 'utf8')).paused === false, 10_000, app);
   } finally { await stopApp(app); }
 });
+
+test('0.6.2: Importmarkierung erst nach Queue-Speicherung, lange Namen, kein Überschreiben', { skip }, async () => {
+  const { watch, tweak } = watchSetup('w-batch');
+  const old = join(watch, 'test.nzb.hinzugefuegt');
+  writeFileSync(old, 'bestehend');
+  dropNzb(watch, 'test.nzb');
+  dropNzb(watch, 'ä'.repeat(120) + '.nzb');
+  const app = await startApp('w-batch', [], tweak);
+  try {
+    await waitFor('Archiviert', async () => existsSync(old + '.1'), 15_000, app);
+    assert.equal(readFileSync(old, 'utf8'), 'bestehend');
+    assert.equal(JSON.parse(readFileSync(join(app.data, 'queue.json'), 'utf8')).jobs.length, 2);
+    assert.equal(readdirSync(watch).filter(n => n.endsWith('.nzb')).length, 0);
+  } finally { await stopApp(app); }
+});
