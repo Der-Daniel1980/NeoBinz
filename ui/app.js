@@ -1,5 +1,6 @@
 // NeoBinz Oberfläche – reines ES-Modul, keine Abhängigkeiten.
 import { t, setLang, getLang, locale, applyStatic } from './i18n.js';
+import { aggregate, chartMonths, groupByYear, inPeriod, monthKeyOf, periodOptions, selToValue, shiftMonth, valueToSel } from './stats-view.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -1033,73 +1034,135 @@ async function loadStats() {
   const body = $('#statsBody');
   statsLoadedAt = Date.now();
   try {
-    renderStats(body, await api('GET', '/api/stats'));
+    S.statsData = await api('GET', '/api/stats');
+    renderStats(body);
   } catch (e) {
     body.replaceChildren(h('div', { class: 'empty' }, t('st.error', { msg: e.message || e })));
   }
 }
 // solange der Reiter offen ist, alle 10 s auffrischen
-setInterval(() => { if (S.tab === 'stats' && !document.hidden && Date.now() - statsLoadedAt >= 10_000) loadStats(); }, 2_000);
+// (nicht, während die Zeitraum-Liste offen bzw. ausgewählt ist – sonst schließt sie sich)
+setInterval(() => {
+  if (S.tab === 'stats' && !document.hidden && document.activeElement?.id !== 'statsPeriod' && Date.now() - statsLoadedAt >= 10_000) loadStats();
+}, 2_000);
 
-const monthKeyOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 function monthLabel(key, style = 'long') {
   const [y, m] = key.split('-').map(Number);
   return new Date(y, m - 1, 1).toLocaleDateString(locale(), style === 'long' ? { month: 'long', year: 'numeric' } : { month: 'short' });
 }
+function periodLabel(sel) {
+  if (sel.kind === 'month') return monthLabel(sel.key);
+  if (sel.kind === 'year') return t('st.yearLabel', { year: sel.key });
+  return t('st.all');
+}
+function selectPeriod(sel) {
+  S.statsSel = sel;
+  if (S.statsData) renderStats($('#statsBody'));
+}
+/** Tastatur: Enter/Leertaste wie Klick */
+const onActivate = (fn) => ({ onclick: fn, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn(); } } });
 
-function renderStats(body, s) {
-  const byMonth = new Map((s.months || []).map((m) => [m.month, m]));
+function renderStats(body) {
+  const s = S.statsData;
   const now = new Date();
-  const cur = byMonth.get(monthKeyOf(now)) || { bytes: 0, done: 0, failed: 0 };
+  const curMonth = monthKeyOf(now);
+  const opts = periodOptions(s.months, now);
+  // gemerkte Auswahl, solange es den Zeitraum gibt; sonst der laufende Monat
+  const known = (x) => x && (x.kind === 'all' || [...opts.years, ...opts.months].some((o) => o.kind === x.kind && o.key === x.key));
+  const sel = known(S.statsSel) ? S.statsSel : { kind: 'month', key: curMonth };
+  S.statsSel = sel;
+  const sum = aggregate(s.months, sel);
+
+  // Zeitraum-Auswahl mit Vor/Zurück
+  const select = h('select', { id: 'statsPeriod', onchange: (e) => { const v = valueToSel(e.target.value); if (v) selectPeriod(v); } },
+    h('option', { value: 'all' }, t('st.all')),
+    h('optgroup', { label: t('st.years') }, opts.years.map((o) => h('option', { value: selToValue(o) }, o.key))),
+    h('optgroup', { label: t('st.monthsGroup') }, opts.months.map((o) => h('option', { value: selToValue(o) }, monthLabel(o.key)))));
+  select.value = selToValue(sel);
+  const firstMonth = opts.months[opts.months.length - 1].key;
+  const step = (d) => {
+    if (sel.kind === 'month') return { kind: 'month', key: shiftMonth(sel.key, d) };
+    if (sel.kind === 'year') return { kind: 'year', key: String(Number(sel.key) + d) };
+    return null;
+  };
+  const inRange = (x) => x && (x.kind === 'month' ? x.key >= firstMonth && x.key <= curMonth : x.key >= firstMonth.slice(0, 4) && x.key <= curMonth.slice(0, 4));
+  const prev = step(-1), next = step(1);
+  const bar = h('div', { class: 'stat-toolbar' },
+    h('label', { for: 'statsPeriod', class: 'stat-label' }, t('st.period')),
+    h('button', { class: 'btn btn-small', type: 'button', 'aria-label': t('st.prev'), title: t('st.prev'), disabled: !inRange(prev), onclick: () => selectPeriod(prev) }, '‹'),
+    select,
+    h('button', { class: 'btn btn-small', type: 'button', 'aria-label': t('st.next'), title: t('st.next'), disabled: !inRange(next), onclick: () => selectPeriod(next) }, '›'),
+    sel.kind === 'month' && sel.key === curMonth ? null
+      : h('button', { class: 'btn btn-small btn-ghost', type: 'button', onclick: () => selectPeriod({ kind: 'month', key: curMonth }) }, t('st.thisMonth')));
+
   const tile = (label, value, sub) => h('div', { class: 'card stat-tile' },
     h('div', { class: 'stat-label' }, label), h('div', { class: 'stat-value' }, value), sub ? h('div', { class: 'muted stat-sub' }, sub) : null);
+  const sinceDate = new Date(s.since).toLocaleDateString(locale(), { dateStyle: 'long' });
   const tiles = h('div', { class: 'stat-tiles' },
-    tile(t('st.total'), fmtBytes(s.total.bytes)),
-    tile(t('st.thisMonth'), fmtBytes(cur.bytes), monthLabel(monthKeyOf(now))),
-    tile(t('st.done'), num(s.total.done, 0)),
-    tile(t('st.failed'), num(s.total.failed, 0)));
-  const since = h('p', { class: 'muted stat-since' }, t('st.since', { date: new Date(s.since).toLocaleDateString(locale(), { dateStyle: 'long' }) }));
+    tile(t('st.downloaded'), fmtBytes(sum.bytes), periodLabel(sel)),
+    tile(t('st.done'), num(sum.done, 0), periodLabel(sel)),
+    tile(t('st.failed'), num(sum.failed, 0), periodLabel(sel)),
+    tile(t('st.total'), fmtBytes(s.total.bytes), t('st.sinceShort', { date: sinceDate })));
+  const since = h('p', { class: 'muted stat-since' }, t('st.since', { date: sinceDate }));
   if (!s.months.length) {
-    body.replaceChildren(tiles, h('div', { class: 'empty' }, t('st.empty')), since);
+    body.replaceChildren(bar, tiles, h('div', { class: 'empty' }, t('st.empty')), since);
     return;
   }
 
-  // Balken: die letzten 12 Monate einschließlich des laufenden, auch leere
-  const last = [];
-  for (let i = 11; i >= 0; i--) {
-    const k = monthKeyOf(new Date(now.getFullYear(), now.getMonth() - i, 1));
-    last.push({ month: k, bytes: 0, done: 0, failed: 0, ...byMonth.get(k) });
-  }
-  const max = Math.max(...last.map((m) => m.bytes), 1);
+  // Balken: 12 Monate (siehe chartMonths), auch leere; Klick wählt den Monat
+  const byMonth = new Map(s.months.map((m) => [m.month, m]));
+  const shown = chartMonths(sel, now).map((k) => ({ month: k, bytes: 0, done: 0, failed: 0, ...byMonth.get(k) }));
+  const max = Math.max(...shown.map((m) => m.bytes), 1);
   const tip = h('div', { class: 'stat-tip', role: 'tooltip', hidden: true });
-  const show = (bar, m) => {
+  let chart;
+  const show = (barEl, m) => {
     tip.textContent = t('st.barTip', { month: monthLabel(m.month), bytes: fmtBytes(m.bytes), done: num(m.done, 0) });
     tip.hidden = false;
-    const r = bar.getBoundingClientRect(), pr = chart.getBoundingClientRect();
+    const r = barEl.getBoundingClientRect(), pr = chart.getBoundingClientRect();
     tip.style.left = `${r.left - pr.left + r.width / 2}px`;
     tip.style.top = `${Math.max(0, r.top - pr.top)}px`;
   };
   const hide = () => { tip.hidden = true; };
-  const cols = last.map((m) => {
-    const bar = h('div', { class: 'stat-bar' });
-    bar.style.height = m.bytes ? `max(4px, ${(m.bytes / max) * 100}%)` : '0';
-    const col = h('div', {
-      class: 'stat-col', tabindex: 0, 'aria-label': `${monthLabel(m.month)}: ${fmtBytes(m.bytes)}`,
-      onmouseenter: () => show(bar, m), onfocus: () => show(bar, m), onmouseleave: hide, onblur: hide,
-    }, h('div', { class: 'stat-plot' }, bar), h('div', { class: 'stat-x' }, monthLabel(m.month, 'short')));
-    return col;
+  const dim = sel.kind === 'month';
+  const cols = shown.map((m, i) => {
+    const barEl = h('div', { class: 'stat-bar' + (dim && !inPeriod(m.month, sel) ? ' dim' : '') });
+    barEl.style.height = m.bytes ? `max(4px, ${(m.bytes / max) * 100}%)` : '0';
+    const short = monthLabel(m.month, 'short') + (i === 0 || m.month.endsWith('-01') ? ` ${m.month.slice(2, 4)}` : '');
+    const future = m.month > curMonth;
+    return h('div', {
+      class: 'stat-col' + (inPeriod(m.month, sel) && dim ? ' sel' : ''), tabindex: future ? null : 0, role: 'button',
+      'aria-pressed': String(dim && inPeriod(m.month, sel)), 'aria-label': `${monthLabel(m.month)}: ${fmtBytes(m.bytes)}`,
+      onmouseenter: () => show(barEl, m), onfocus: () => show(barEl, m), onmouseleave: hide, onblur: hide,
+      ...(future ? {} : onActivate(() => selectPeriod({ kind: 'month', key: m.month }))),
+    }, h('div', { class: 'stat-plot' }, barEl), h('div', { class: 'stat-x' }, short));
   });
-  const chart = h('div', { class: 'stat-chart' },
+  chart = h('div', { class: 'stat-chart' },
     h('div', { class: 'stat-grid' }, h('span', { class: 'stat-max' }, fmtBytes(max))),
     h('div', { class: 'stat-cols' }, cols), tip);
-  const chartCard = h('div', { class: 'card stat-card' }, h('h3', {}, t('st.chart')), chart);
+  const yearChart = shown[0].month.endsWith('-01') && shown[11].month.endsWith('-12');
+  const chartTitle = yearChart ? t('st.chartYear', { year: shown[0].month.slice(0, 4) }) : t('st.chart');
+  const chartCard = h('div', { class: 'card stat-card' }, h('h3', {}, chartTitle), chart);
 
+  // Tabelle: Jahre mit Summe, darunter ihre Monate; Klick wählt Jahr bzw. Monat
+  const rows = [];
+  for (const y of groupByYear(s.months)) {
+    const ysel = { kind: 'year', key: y.year };
+    rows.push(h('tr', { class: 'stat-year' + (sel.kind === 'year' && sel.key === y.year ? ' sel' : ''), tabindex: 0, ...onActivate(() => selectPeriod(ysel)) },
+      h('td', {}, t('st.yearLabel', { year: y.year })), h('td', { class: 'num' }, fmtBytes(y.total.bytes)),
+      h('td', { class: 'num' }, num(y.total.done, 0)), h('td', { class: 'num' }, num(y.total.failed, 0))));
+    for (const m of y.months) {
+      const msel = { kind: 'month', key: m.month };
+      rows.push(h('tr', { class: 'stat-month' + (sel.kind === 'month' && sel.key === m.month ? ' sel' : ''), tabindex: 0, ...onActivate(() => selectPeriod(msel)) },
+        h('td', {}, monthLabel(m.month)), h('td', { class: 'num' }, fmtBytes(m.bytes)), h('td', { class: 'num' }, num(m.done, 0)), h('td', { class: 'num' }, num(m.failed, 0))));
+    }
+  }
   const table = h('table', { class: 'stat-table' },
-    h('thead', {}, h('tr', {}, h('th', {}, t('st.month')), h('th', { class: 'num' }, t('st.bytes')), h('th', { class: 'num' }, t('st.done')), h('th', { class: 'num' }, t('st.failed')))),
-    h('tbody', {}, s.months.map((m) => h('tr', {},
-      h('td', {}, monthLabel(m.month)), h('td', { class: 'num' }, fmtBytes(m.bytes)), h('td', { class: 'num' }, num(m.done, 0)), h('td', { class: 'num' }, num(m.failed, 0))))));
-  const tableCard = h('div', { class: 'card stat-card' }, h('h3', {}, t('st.months')), table);
-  body.replaceChildren(tiles, chartCard, tableCard, since);
+    h('thead', {}, h('tr', {}, h('th', {}, t('st.period')), h('th', { class: 'num' }, t('st.bytes')), h('th', { class: 'num' }, t('st.done')), h('th', { class: 'num' }, t('st.failed')))),
+    h('tbody', {}, rows));
+  const tableCard = h('div', { class: 'card stat-card' }, h('h3', {}, t('st.months')), h('p', { class: 'muted stat-hint' }, t('st.clickHint')), table);
+  const focused = document.activeElement?.id === 'statsPeriod';
+  body.replaceChildren(bar, tiles, chartCard, tableCard, since);
+  if (focused) $('#statsPeriod')?.focus();
 }
 
 // ---------------------------------------------------------------- Einstellungen exportieren / importieren

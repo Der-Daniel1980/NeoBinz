@@ -163,6 +163,8 @@ Fertig! Eine NZB-Datei ins Fenster ziehen oder doppelklicken: NeoBinz lädt, rep
 Im Reiter **Statistik** steht, wie viel NeoBinz geladen hat, insgesamt und je Monat, dazu die Zahl der fertigen
 und fehlgeschlagenen Downloads. Beim ersten Start von Version 0.7.0 füllt NeoBinz die Statistik aus dem
 bisherigen Verlauf. Danach zählt es die tatsächlich geladene Datenmenge mit.
+Oben unter **Zeitraum** wählst du einen Monat, ein Jahr oder den gesamten Zeitraum. Mit **‹ ›** blätterst du weiter,
+und ein Klick auf einen Balken oder eine Zeile der Tabelle wählt diesen Monat bzw. dieses Jahr.
 
 ![Statistik (Beispielwerte)](bilder/linux/11-statistik.png)
 
