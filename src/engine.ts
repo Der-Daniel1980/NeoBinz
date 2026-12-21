@@ -72,12 +72,67 @@ export function mtimeMsFromNs(ns: bigint): number {
   return Number(ns / 1_000_000n);
 }
 
-/** Größe und mtime (ms, aus ns abgerundet) ohne Symlinks zu folgen; `null`, wenn nicht vorhanden. */
+/** „Nicht vorhanden“ (im Unterschied zu „nicht abfragbar“, z. B. EACCES, EIO, Netzlaufwerk-Fehler). */
+const isMissing = (e: any): boolean => e?.code === 'ENOENT' || e?.code === 'ENOTDIR';
+
+/**
+ * Größe und mtime (ms, aus ns abgerundet) ohne Symlinks zu folgen; `null` nur, wenn wirklich nicht vorhanden
+ * (ENOENT, ENOTDIR). Jeder andere Fehler wird geworfen: Der Pfad ist dann nicht abfragbar, nicht weg.
+ */
 async function fileId(p: string): Promise<FileId | null> {
   try {
     const st = await fs.lstat(p, { bigint: true });
     return { size: Number(st.size), mtime: mtimeMsFromNs(st.mtimeNs), isFile: st.isFile() };
-  } catch { return null; }
+  } catch (e) {
+    if (isMissing(e)) return null;
+    throw e;
+  }
+}
+
+/** Zustand einer Markierung: vorhanden (Größe, mtime), wirklich weg (`missing`) oder nicht abfragbar (`unknown`). */
+type MarkerState = { size: number; mtime: number } | 'missing' | 'unknown';
+
+/**
+ * Nur „wirklich weg“ darf eine Quittung oder einen Nachweis entfernen: lstat scheitert mit ENOENT/ENOTDIR oder
+ * der Pfad ist keine reguläre Datei. Jeder andere Fehler heißt „nicht abfragbar“ (behalten, später erneut versuchen).
+ * `long` ist `.neobinz-import`: als Symlink wird der Ordner nie angefasst (Markierung gilt als nicht abfragbar).
+ */
+async function markerState(claimed: string, long: string): Promise<MarkerState> {
+  try {
+    if (dirname(claimed) === long) {
+      const d = await fs.lstat(long);
+      if (d.isSymbolicLink()) return 'unknown';
+      if (!d.isDirectory()) return 'missing';
+    }
+    const st = await fileId(claimed);
+    return st?.isFile ? { size: st.size, mtime: st.mtime } : 'missing';
+  } catch (e) {
+    return isMissing(e) ? 'missing' : 'unknown';
+  }
+}
+
+/**
+ * Ursprünglicher Name `x.nzb` zu einer Markierung im überwachten Ordner `dir` (`x.nzb.wird-hinzugefuegt` bzw.
+ * `.neobinz-import/x.nzb`); `null`, wenn der Pfad keine Markierung dieses Ordners ist.
+ */
+function watchOrigName(dir: string, long: string, claimed: string): string | null {
+  const name = basename(claimed);
+  let base: string;
+  if (dirname(claimed) === long) base = name;
+  else if (resolve(dirname(claimed)) === resolve(dir) && name.endsWith('.wird-hinzugefuegt')) base = name.slice(0, -'.wird-hinzugefuegt'.length);
+  else return null;
+  return /\.nzb$/i.test(base) ? base : null;
+}
+
+/** Erneutes Archivieren offener Quittungen: 5 s → 10 s → 20 s → 40 s → höchstens 60 s. */
+const WATCH_RETRY_MS = 5_000;
+const WATCH_RETRY_MAX_MS = 60_000;
+/** Der Takt (5 s) darf etwas früher kommen, ohne dass ein fälliger Durchgang ausfällt. */
+const WATCH_RETRY_SLACK_MS = 250;
+
+/** Nächster Abstand nach einem Durchgang, der offene Quittungen übrig ließ, ohne Fortschritt (0 = noch keiner). */
+export function nextWatchRetryMs(prev: number): number {
+  return prev ? Math.min(prev * 2, WATCH_RETRY_MAX_MS) : WATCH_RETRY_MS;
 }
 
 /** Höchstlänge eines Dateinamens (Byte) und Platz für die längste Ausweichnummer. */
@@ -334,6 +389,14 @@ export class Engine extends EventEmitter {
   watchLost: WatchReceipt[] = [];
   /** Beim Start aus queue.json übernommene Quittungen (Archivieren mit Identitätsprüfung, B5). */
   watchRestored = new Set<WatchReceipt>();
+  /** Zählt jede Änderung an `watchPending`; `watchSavedRev` ist der Stand im zuletzt gespeicherten queue.json. */
+  watchRev = 0;
+  watchSavedRev = 0;
+  /** Offene Quittungen ohne Fortschritt: aktueller Abstand (0 = keiner) und frühester nächster Archivier-Durchgang. */
+  watchRetryMs = 0;
+  watchRetryAt = 0;
+  /** NZB-Namen des letzten Durchgangs: eine neu aufgetauchte Datei setzt den Abstand zurück. */
+  watchSeen = new Set<string>();
 
   constructor(cfg: Config) {
     super();
@@ -1163,7 +1226,7 @@ export class Engine extends EventEmitter {
     await writeFileDurable(join(dataDir(), 'nzb', `${jid}.nzb`), serializeNzb(doc));
     await this.startAdoptCheck(job);
     this.jobs.push(job);
-    if (receipt) this.watchPending.push({ path: receipt.path, size: receipt.size, mtime: receipt.mtime, jobId: jid });
+    if (receipt) { this.watchPending.push({ path: receipt.path, size: receipt.size, mtime: receipt.mtime, jobId: jid }); this.watchRev++; }
     else await this.evaluateSpace().catch(() => { job.spaceChecked = true; });
     const total = job.files.reduce((a, f) => a + f.totalBytes, 0);
     this.log('info', `Hinzugefügt: ${job.files.length} Dateien, ${formatBytes(total)}${password ? ', mit Passwort' : ''}`, job);
@@ -1477,6 +1540,7 @@ export class Engine extends EventEmitter {
   private async scanWatchDirOnce(): Promise<void> {
     const dir = this.cfg.watchDir;
     if (!dir || !existsSync(dir)) return;
+    const scanAt = Date.now();
     const entries = await fs.readdir(dir, { withFileTypes: true });
     const long = join(dir, '.neobinz-import');
     const added: string[] = []; // in diesem Durchgang angelegte Aufträge (für die gebündelte Platzprüfung)
@@ -1487,7 +1551,7 @@ export class Engine extends EventEmitter {
       for (const e of entries) {
         if (e.isFile() && e.name.endsWith('.neobinz-tmp')) await fs.unlink(join(dir, e.name)).catch(() => {});
       }
-      const done = await this.loadWatchImported();
+      const done = await this.tidyWatchImported(dir, long);
       if (await fs.lstat(long).then(st => st.isDirectory(), () => false)) {
         let inner: import('node:fs').Dirent[] | null = null;
         try { inner = await fs.readdir(long, { withFileTypes: true }); } catch {
@@ -1501,13 +1565,18 @@ export class Engine extends EventEmitter {
       for (const e of entries) {
         if (!e.isFile() || !/\.nzb\.wird-hinzugefuegt$/i.test(e.name)) continue;
         const base = e.name.slice(0, -'.wird-hinzugefuegt'.length);
-        // schon übernommen, ließ sich nur nicht umbenennen (gleicher Pfad, gleiche Größe und mtime): importWatched prüft `done`
+        // schon übernommen, ließ sich nur nicht umbenennen (Eintrag mit gleichem Pfad): importWatched prüft `done`
         note(await this.importWatched(join(dir, e.name), join(dir, base), base, done, true));
       }
       this.watchLost = [];
     }
+    // neu aufgetauchte NZB (gegenüber dem letzten Durchgang) oder neu übernommene Datei: Abstand zurück auf 5 s
+    let fresh = false;
+    const seen = new Set<string>();
     for (const e of entries) {
       if (!e.isFile() || !/\.nzb$/i.test(e.name)) continue;
+      seen.add(e.name);
+      if (!this.watchSeen.has(e.name)) fresh = true;
       const p = join(dir, e.name);
       const claimed = Buffer.byteLength(e.name) > 237 ? join(long, e.name) : `${p}.wird-hinzugefuegt`;
       try {
@@ -1533,31 +1602,37 @@ export class Engine extends EventEmitter {
       }
       this.watchWarned.delete(p);
       this.watchWarned.delete(claimed);
+      fresh = true;
       note(await this.importWatched(claimed, p, e.name));
     }
+    this.watchSeen = seen;
     if (added.length) {
       // eine Platzprüfung für alle neuen Aufträge dieses Durchgangs, auch wenn danach nicht gespeichert werden kann
       const fresh = this.jobs.filter((j) => added.includes(j.id));
       await this.evaluateSpace().catch(() => { for (const j of fresh) j.spaceChecked = true; this.wake(); });
       if (testFast()) this.log('info', `Testmodus: gebündelte Platzprüfung für ${added.length} Aufträge aus dem überwachten Ordner`);
     }
-    if (!this.watchPending.length) return;
+    if (!this.watchPending.length) { this.watchRetryMs = 0; this.watchRetryAt = 0; return; }
+    // Offene Quittungen ohne Fortschritt: erneutes Archivieren und Schreiben mit wachsendem Abstand (5 s … 60 s).
+    // Neue NZBs wurden oben im normalen Takt übernommen; eine neue Datei setzt den Abstand zurück.
+    if (fresh) { this.watchRetryMs = 0; this.watchRetryAt = 0; }
+    else if (scanAt + WATCH_RETRY_SLACK_MS < this.watchRetryAt) return;
     // Speicher-Backoff aktiv: nicht selbst speichern; archiviert wird nach dem nächsten erfolgreichen Speichern
     if (this.saveFailures > 0 && Date.now() < this.saveRetryAt) return;
-    if (!(await this.saveNow())) return;
+    // Auftrag und Quittung müssen im selben gespeicherten Stand stehen; unverändert wird nicht neu geschrieben
+    if (this.watchSavedRev !== this.watchRev && !(await this.saveNow())) return;
     const pending = [...this.watchPending];
     const fallback = new Map<string, WatchReceipt>();
     const retry = new Set<string>();
     for (const id of pending) {
       const claimed = id.path;
       const name = basename(claimed);
-      const base = dirname(claimed) === long ? name : name.replace(/\.wird-hinzugefuegt$/, '');
-      if (!/\.nzb$/i.test(base)) continue;
-      if (dirname(claimed) === long) {
-        if (!(await fs.lstat(long).then(st => st.isDirectory(), () => false))) continue;
-      } else if (resolve(dirname(claimed)) !== resolve(dir) || base === name) continue;
-      const st = await fileId(claimed);
-      if (!st?.isFile) continue; // Markierung inzwischen weg: Quittung ohne Meldung entfernen
+      const base = watchOrigName(dir, long, claimed);
+      if (base === null) continue;
+      const st = await markerState(claimed, long);
+      // nicht abfragbar (EACCES, EIO, Netzlaufwerk): Quittung behalten und später erneut versuchen
+      if (st === 'unknown') { retry.add(claimed); continue; }
+      if (st === 'missing') continue; // Markierung wirklich weg: Quittung ohne Meldung entfernen
       if (st.size !== id.size || st.mtime !== id.mtime) {
         // eine neuere Quittung für genau diese Datei (Neustart nach Absturz) erledigt das Archivieren
         if (pending.some((o) => o !== id && o.path === claimed && o.size === st.size && o.mtime === st.mtime)) continue;
@@ -1583,8 +1658,10 @@ export class Engine extends EventEmitter {
     if (fallback.size) {
       const index = join(dataDir(), 'watch-imported.json');
       try {
-        const list = (await this.loadWatchImported()).filter(x => !fallback.has(x.path));
-        await writeJsonAtomic(index, [...list, ...fallback.values()]);
+        const old = await this.loadWatchImported();
+        // nur schreiben, wenn sich der Inhalt ändert
+        const same = (x: WatchReceipt) => old.some((o) => o.path === x.path && o.size === x.size && o.mtime === x.mtime);
+        if (![...fallback.values()].every(same)) await writeJsonAtomic(index, [...old.filter(x => !fallback.has(x.path)), ...fallback.values()]);
         this.watchWarned.delete(index);
       } catch (err) {
         for (const path of fallback.keys()) retry.add(path);
@@ -1595,15 +1672,56 @@ export class Engine extends EventEmitter {
       }
     }
     const completed = new Set(pending.filter(x => !retry.has(x.path)));
-    this.watchPending = this.watchPending.filter(x => !completed.has(x));
-    for (const x of completed) this.watchRestored.delete(x);
-    this.dirty = true;
+    if (completed.size) {
+      this.watchPending = this.watchPending.filter(x => !completed.has(x));
+      for (const x of completed) this.watchRestored.delete(x);
+      this.watchRev++;
+      this.dirty = true;
+    }
+    // Rest bleibt offen und nichts wurde erledigt: Abstand verdoppeln; bei Fortschritt wieder 5 s
+    if (retry.size && !completed.size) {
+      this.watchRetryMs = nextWatchRetryMs(this.watchRetryMs);
+      this.watchRetryAt = scanAt + this.watchRetryMs;
+    } else { this.watchRetryMs = 0; this.watchRetryAt = 0; }
+  }
+
+  /**
+   * Einmal je Start: watch-imported.json aufräumen und liegen gebliebene Markierungen doch noch archivieren.
+   * Markierung wirklich weg → Eintrag entfernen; nicht abfragbar → behalten; unverändert → einmal archivieren
+   * (gelingt es, Eintrag entfernen); verändert → Eintrag bleibt, nichts wird archiviert (sonst käme die Markierung
+   * beim nächsten Start erneut). Einträge, die nicht zu diesem Ordner gehören, bleiben unverändert.
+   * Das Archiv liegt sicher (Ordner-fsync in `archiveWatch`), bevor die Liste neu geschrieben wird.
+   */
+  private async tidyWatchImported(dir: string, long: string): Promise<WatchReceipt[]> {
+    const list = await this.loadWatchImported();
+    const keep: WatchReceipt[] = [];
+    for (const x of list) {
+      const base = watchOrigName(dir, long, x.path);
+      if (base === null) { keep.push(x); continue; }
+      const st = await markerState(x.path, long);
+      if (st === 'missing') continue;
+      if (st === 'unknown' || st.size !== x.size || st.mtime !== x.mtime) { keep.push(x); continue; }
+      try {
+        await archiveWatch(x.path, join(dir, base), 'hinzugefuegt', true);
+      } catch (err) {
+        keep.push(x);
+        if (!this.watchWarned.has(x.path)) {
+          this.watchWarned.add(x.path);
+          this.log('warn', `Überwachter Ordner: ${base}: übernommen, aber nicht umbenannt (${errMsg(err)}) – bleibt als ${basename(x.path)} liegen`);
+        }
+      }
+    }
+    if (keep.length !== list.length) {
+      // scheitert das Schreiben, räumt der nächste Start auf (die Markierungen sind dann weg)
+      await writeJsonAtomic(join(dataDir(), 'watch-imported.json'), keep).catch(() => {});
+    }
+    return keep;
   }
 
   /** Auftrag verlässt die Warteschlange (fertig, fehlgeschlagen, gelöscht): offene Quittungen merken sich das (`jobDone`). */
   private markWatchJobDone(jid: string): void {
     for (const r of this.watchPending) {
-      if (r.jobId === jid && !r.jobDone) { r.jobDone = true; this.dirty = true; }
+      if (r.jobId === jid && !r.jobDone) { r.jobDone = true; this.watchRev++; this.dirty = true; }
     }
   }
 
@@ -1615,7 +1733,7 @@ export class Engine extends EventEmitter {
     // a) gehört zur laufenden Übernahme: der nächste Durchgang nimmt die neue Datei
     if (this.watchPending.some((x) => x.path === claimed)) return false;
     // b) schon übernommen (watch-imported.json): wegarchivieren, dann die neue Datei normal übernehmen
-    const st = await fileId(claimed);
+    const st = await fileId(claimed).catch(() => null); // nicht abfragbar: weiter mit c)
     if (st?.isFile && (await this.loadWatchImported()).some((x) => x.path === claimed && x.size === st.size && x.mtime === st.mtime)) {
       try {
         await archiveWatch(claimed, p, 'hinzugefuegt', true);
@@ -1637,11 +1755,13 @@ export class Engine extends EventEmitter {
    * vor diesem Start da (nur aus dem Start-Durchgang gesetzt).
    */
   async importWatched(claimed: string, base: string, name: string, done: WatchReceipt[] = [], startup = false): Promise<string | null> {
-    const st = await fileId(claimed);
+    const st = await fileId(claimed).catch(() => null); // nicht abfragbar: jetzt nicht übernehmen
     if (!st?.isFile) return null;
     const id = { path: claimed, size: st.size, mtime: st.mtime };
     const matches = (x: WatchReceipt) => x.path === claimed && x.size === id.size && x.mtime === id.mtime;
-    if (this.watchPending.some(matches) || done.some(matches)) return null;
+    // Nachweis in watch-imported.json (nur beim Start übergeben): schon übernommen. Es zählt der Pfad – auch eine
+    // inzwischen veränderte Markierung wird nicht erneut übernommen, sie bleibt mit ihrem Eintrag liegen.
+    if (this.watchPending.some(matches) || done.some((x) => x.path === claimed)) return null;
     // Nur beim Start für schon vorhandene Markierungen: Quittung aus queue.json mit bekanntem Auftrag gilt schon bei
     // gleichem Pfad (verändert → B3 am Ende des Durchgangs). Eine im normalen Durchgang neu markierte Datei ist neu.
     if (startup && this.watchPending.some((x) => x.path === claimed && x.jobId !== undefined && this.watchRestored.has(x))) return null;
@@ -2054,6 +2174,7 @@ export class Engine extends EventEmitter {
    */
   async saveNow(): Promise<boolean> {
     this.dirty = false;
+    const watchRev = this.watchRev;
     const queue = this.jobs.map((j) => ({
       id: j.id, name: j.name, password: j.password, category: j.category, added: j.added,
       started: j.started, paused: j.paused, dir: j.dir, recoveryUnheld: j.recoveryUnheld, postRetried: j.postRetried, spaceIgnore: j.spaceIgnore,
@@ -2083,6 +2204,7 @@ export class Engine extends EventEmitter {
       return false;
     }
     this.lastSave = Date.now();
+    this.watchSavedRev = watchRev;
     if (this.saveFailures > 0) this.log('info', `Speichern wieder möglich (nach ${this.saveFailures} Fehlversuchen)`);
     this.saveFailures = 0;
     this.saveBackoff = 0;

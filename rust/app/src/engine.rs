@@ -299,6 +299,14 @@ struct State {
     watch_pending: Vec<WatchImport>,
     /// Quittungen aus queue.json, deren Auftrag beim Start fehlte (Markierung wird erneut übernommen)
     watch_lost: Vec<WatchImport>,
+    /// zählt jede Änderung an `watch_pending`; `watch_saved_rev` ist der Stand im zuletzt gespeicherten queue.json
+    watch_rev: u64,
+    watch_saved_rev: u64,
+    /// offene Quittungen ohne Fortschritt: aktueller Abstand (0 = keiner) und frühester nächster Archivier-Durchgang (ms)
+    watch_retry_ms: i64,
+    watch_retry_at: i64,
+    /// NZB-Namen des letzten Durchgangs: eine neu aufgetauchte Datei setzt den Abstand zurück
+    watch_seen: HashSet<String>,
     fx: Vec<Fx>,
 }
 
@@ -558,6 +566,7 @@ impl State {
             changed = true;
         }
         if changed {
+            self.watch_rev += 1;
             self.dirty = true;
         }
     }
@@ -1360,6 +1369,11 @@ impl Engine {
                 watch_warned: HashSet::new(),
                 watch_pending: Vec::new(),
                 watch_lost: Vec::new(),
+                watch_rev: 0,
+                watch_saved_rev: 0,
+                watch_retry_ms: 0,
+                watch_retry_at: 0,
+                watch_seen: HashSet::new(),
                 fx: vec![],
             }),
             notify: Notify::new(),
@@ -2374,6 +2388,7 @@ impl Engine {
             if let Some(mut id) = receipt {
                 id.job_id = Some(jid.clone());
                 st.watch_pending.push(id);
+                st.watch_rev += 1;
             }
         });
         if !batch {
@@ -2770,13 +2785,21 @@ impl Engine {
             return;
         }
         let dir = PathBuf::from(dir);
+        let scan_at = now_ms();
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
         let mut added = 0usize;
+        // neu aufgetauchte NZB (gegenüber dem letzten Durchgang) oder neu übernommene Datei: Abstand zurück auf 5 s
+        let mut fresh_file = false;
+        let mut seen = HashSet::new();
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !e.file_type().map(|t| t.is_file()).unwrap_or(false) || !name.to_lowercase().ends_with(".nzb") {
                 continue;
             }
+            if !self.with(|st| st.watch_seen.contains(&name)) {
+                fresh_file = true;
+            }
+            seen.insert(name.clone());
             let p = e.path();
             let fresh = e.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|d| d < Duration::from_secs(2));
             if fresh {
@@ -2807,11 +2830,13 @@ impl Engine {
                 st.watch_warned.remove(&p);
                 st.watch_warned.remove(&claimed);
             });
+            fresh_file = true;
             if self.import_claimed(&p, &claimed, &name, false).await {
                 added += 1;
             }
         }
-        self.commit_imports(&dir, added).await;
+        self.with(|st| st.watch_seen = seen);
+        self.commit_imports(&dir, added, fresh_file, scan_at).await;
         remove_import_dir_if_empty(&dir);
     }
 
@@ -2892,7 +2917,8 @@ impl Engine {
     }
 
     // Auftrag und Quittung stehen im selben Snapshot. Erst danach die Quelle archivieren.
-    async fn commit_imports(&self, dir: &Path, added: usize) {
+    // `fresh`: in diesem Durchgang ist eine neue Datei aufgetaucht oder übernommen worden; `scan_at`: Beginn des Durchgangs.
+    async fn commit_imports(&self, dir: &Path, added: usize, fresh: bool, scan_at: i64) {
         if added > 0 {
             // eine Platzprüfung für alle neuen Aufträge des Durchgangs
             self.evaluate_space(None).await;
@@ -2902,46 +2928,54 @@ impl Engine {
         }
         let pending = self.with(|st| st.watch_pending.clone());
         if pending.is_empty() {
+            self.with(|st| {
+                st.watch_retry_ms = 0;
+                st.watch_retry_at = 0;
+            });
+            return;
+        }
+        // Offene Quittungen ohne Fortschritt: erneutes Archivieren und Schreiben mit wachsendem Abstand (5 s … 60 s).
+        // Neue NZBs sind schon im normalen Takt übernommen; eine neue Datei setzt den Abstand zurück.
+        let due = self.with(|st| {
+            if fresh {
+                st.watch_retry_ms = 0;
+                st.watch_retry_at = 0;
+            }
+            scan_at + WATCH_RETRY_SLACK_MS >= st.watch_retry_at
+        });
+        if !due {
             return;
         }
         // Speicher-Backoff aktiv: nicht selbst speichern; archiviert wird nach dem nächsten erfolgreichen Speichern
-        let backoff = self.with(|st| st.save_failures > 0 && now_ms() < st.save_retry_at);
-        if backoff || !self.save_now().await {
+        let (backoff, unsaved) = self.with(|st| (st.save_failures > 0 && now_ms() < st.save_retry_at, st.watch_saved_rev != st.watch_rev));
+        // Auftrag und Quittung müssen im selben gespeicherten Stand stehen; unverändert wird nicht neu geschrieben
+        if backoff || (unsaved && !self.save_now().await) {
             return;
         }
         let mut fallback = Vec::new();
         let mut retry = HashSet::new();
         for r in &pending {
             let p = Path::new(&r.path);
-            let Some(orig) = watch_orig_name(dir, p) else { continue };
-            // Markierung inzwischen weg: Quittung still entfernen
-            match p.symlink_metadata() {
-                Ok(m) if !m.is_file() => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => {}
-            }
-            let Some(cur) = watch_import_id(p) else {
-                retry.insert(r.path.clone());
-                continue;
-            };
             let marker = file_name_of(p);
-            if !cur.same_file(r) {
-                // eine andere Quittung für genau diese Datei (Neustart nach Absturz) erledigt das Archivieren
-                if pending.iter().any(|o| !std::ptr::eq(o, r) && o.same_file(&cur)) {
-                    continue;
+            match receipt_step(dir, r, &pending) {
+                ReceiptStep::Done => {}
+                ReceiptStep::Retry => {
+                    retry.insert(r.path.clone());
                 }
-                // verändert (z. B. Sync-Tool): nicht archivieren, aber auch nicht beim Neustart erneut übernehmen
-                fallback.push(cur);
-                if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
-                    self.log("warn", format!("Überwachter Ordner: {orig}: wurde während der Übernahme verändert – bleibt als {marker} liegen"));
+                ReceiptStep::Changed(cur, orig) => {
+                    fallback.push(cur);
+                    if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
+                        self.log("warn", format!("Überwachter Ordner: {orig}: wurde während der Übernahme verändert – bleibt als {marker} liegen"));
+                    }
                 }
-                continue;
-            }
-            // aus einem früheren Lauf (queue.json): ein schon vorhandenes identisches Archiv zählt als erledigt
-            if let Err(e) = archive_watch_async(p, &dir.join(&orig), "hinzugefuegt", r.restored).await {
-                fallback.push(cur);
-                if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
-                    self.log("warn", format!("Überwachter Ordner: {orig}: übernommen, aber nicht umbenannt ({e}) – bleibt als {marker} liegen"));
+                // aus einem früheren Lauf (queue.json): ein schon vorhandenes identisches Archiv zählt als erledigt
+                ReceiptStep::Archive(cur, orig) => {
+                    if let Err(e) = archive_watch_async(p, &dir.join(&orig), "hinzugefuegt", r.restored).await {
+                        fallback.push(cur);
+                        if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
+                            self.log("warn", format!("Überwachter Ordner: {orig}: übernommen, aber nicht umbenannt ({e}) – bleibt als {marker} liegen"));
+                        }
+                    }
                 }
             }
         }
@@ -2950,21 +2984,65 @@ impl Engine {
             let paths: Vec<_> = fallback.iter().map(|r| r.path.clone()).collect();
             let saved = tokio::task::spawn_blocking(move || remember_watch_imports(fallback)).await;
             let index = watch_imports_path();
-            if matches!(saved, Ok(Ok(()))) {
-                self.with(|st| st.watch_warned.remove(&index));
-            } else {
-                retry.extend(paths);
-                if self.with(|st| st.watch_warned.insert(index)) {
-                    self.log("warn", "Überwachter Ordner: watch-imported.json nicht gespeichert – Quittungen bleiben in queue.json.");
+            let err = match saved {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            match err {
+                None => {
+                    self.with(|st| st.watch_warned.remove(&index));
+                }
+                Some(e) => {
+                    retry.extend(paths);
+                    if self.with(|st| st.watch_warned.insert(index)) {
+                        self.log("warn", format!("Überwachter Ordner: watch-imported.json nicht gespeichert ({e}) – Quittungen bleiben in queue.json."));
+                    }
                 }
             }
         }
         // erst Ordner sichern (Link/rename und Löschen der Markierung), dann die Quittungen entfernen
         sync_watch_dirs(dir).await;
         self.with(|st| {
-            st.watch_pending.retain(|r| retry.contains(&r.path) || !pending.iter().any(|p| p.same_file(r) && p.job_id == r.job_id));
-            st.dirty = true;
+            let progress = finish_receipts(&mut st.watch_pending, &pending, &retry);
+            if progress {
+                st.watch_rev += 1;
+                st.dirty = true;
+            }
+            // Rest bleibt offen und nichts wurde erledigt: Abstand verdoppeln; bei Fortschritt wieder 5 s
+            if !retry.is_empty() && !progress {
+                st.watch_retry_ms = next_watch_retry_ms(st.watch_retry_ms);
+                st.watch_retry_at = scan_at + st.watch_retry_ms;
+            } else {
+                st.watch_retry_ms = 0;
+                st.watch_retry_at = 0;
+            }
         });
+    }
+
+    /// Einmal je Start: watch-imported.json aufräumen und liegen gebliebene Markierungen doch noch archivieren
+    /// (siehe [`tidy_watch_imports`]). Das Archiv liegt sicher (Ordner-fsync), bevor die Liste neu geschrieben wird.
+    async fn tidy_watch_imported(&self, dir: &Path) -> Vec<WatchImport> {
+        let d = dir.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || {
+            let list = load_watch_imports();
+            let n = list.len();
+            let (keep, failed) = tidy_watch_imports(&d, list);
+            if keep.len() != n {
+                // scheitert das Schreiben, räumt der nächste Start auf (die Markierungen sind dann weg)
+                let _ = write_json_atomic(&watch_imports_path(), &keep);
+            }
+            (keep, failed)
+        })
+        .await;
+        let Ok((keep, failed)) = res else { return load_watch_imports() };
+        for (p, orig, e) in failed {
+            if self.with(|st| st.watch_warned.insert(p.clone())) {
+                let marker = file_name_of(&p);
+                self.log("warn", format!("Überwachter Ordner: {orig}: übernommen, aber nicht umbenannt ({e}) – bleibt als {marker} liegen"));
+            }
+        }
+        keep
     }
 
     /// Beim Start: NZBs, deren Import ein Absturz unterbrochen hat (`*.nzb.wird-hinzugefuegt`), einmal übernehmen.
@@ -2982,7 +3060,7 @@ impl Engine {
             self.with(|st| st.watch_lost.clear());
             return;
         };
-        let imported = load_watch_imports();
+        let imported = self.tidy_watch_imported(&dir).await;
         let mut found: Vec<(PathBuf, String)> = vec![];
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
@@ -2990,11 +3068,10 @@ impl Engine {
             if !e.file_type().is_ok_and(|t| t.is_file()) || !orig.to_lowercase().ends_with(".nzb") {
                 continue;
             }
-            // schon importiert, nur das Umbenennen hatte nicht geklappt
+            // schon importiert, nur das Umbenennen hatte nicht geklappt: es zählt der Pfad – auch eine inzwischen
+            // veränderte Markierung wird nicht erneut übernommen, sie bleibt mit ihrem Eintrag liegen
             let p = e.path();
-            if let Some(id) = watch_import_id(&p)
-                && imported.iter().any(|x| x.same_file(&id))
-            {
+            if imported.iter().any(|x| x.path == p.to_string_lossy()) {
                 continue;
             }
             found.push((p, orig.to_string()));
@@ -3007,7 +3084,7 @@ impl Engine {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if e.file_type().is_ok_and(|t| t.is_file())
                     && name.to_lowercase().ends_with(".nzb")
-                    && !watch_import_id(&e.path()).is_some_and(|id| imported.iter().any(|x| x.same_file(&id)))
+                    && !imported.iter().any(|x| x.path == e.path().to_string_lossy())
                 {
                     found.push((e.path(), name));
                 }
@@ -3022,7 +3099,7 @@ impl Engine {
             }
         }
         self.with(|st| st.watch_lost.clear());
-        self.commit_imports(&dir, added).await;
+        self.commit_imports(&dir, added, true, now_ms()).await;
         remove_import_dir_if_empty(&dir);
     }
 
@@ -3509,11 +3586,11 @@ impl Engine {
     // ------------------------------------------------------------ Persistenz
     pub async fn save_now(&self) -> bool {
         let _g = self.0.save_lock.lock().await;
-        let (queue, history, stats) = self.with(|st| {
+        let (queue, history, stats, watch_rev) = self.with(|st| {
             st.dirty = false;
             st.last_save = now_ms();
             let stats = std::mem::take(&mut st.stats_dirty).then(|| st.stats.to_value());
-            (st.snapshot_queue(), serde_json::to_value(&st.history).unwrap_or(Value::Array(vec![])), stats)
+            (st.snapshot_queue(), serde_json::to_value(&st.history).unwrap_or(Value::Array(vec![])), stats, st.watch_rev)
         });
         let had_stats = stats.is_some();
         let dir = data_dir();
@@ -3544,6 +3621,7 @@ impl Engine {
                 st.save_failures = 0;
                 st.save_backoff = 0;
                 st.save_retry_at = 0;
+                st.watch_saved_rev = st.watch_saved_rev.max(watch_rev);
             }
             Some(e) => {
                 // nichts verlieren: erneut versuchen (3 s, 6 s, 12 s … höchstens 60 s), nur den ersten Fehler melden
@@ -3956,9 +4034,6 @@ fn watch_orig_name(dir: &Path, p: &Path) -> Option<String> {
     let parent = p.parent()?;
     let long = dir.join(WATCH_LONG_DIR);
     let orig = if parent == long {
-        if !long.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            return None;
-        }
         name
     } else if parent == dir {
         name.strip_suffix(".wird-hinzugefuegt")?
@@ -3966,6 +4041,143 @@ fn watch_orig_name(dir: &Path, p: &Path) -> Option<String> {
         return None;
     };
     orig.to_lowercase().ends_with(".nzb").then(|| orig.to_string())
+}
+
+/// Zustand einer Markierung: vorhanden (Pfad, Größe, mtime), wirklich weg oder nicht abfragbar.
+#[derive(Debug, PartialEq)]
+enum MarkerState {
+    Present(WatchImport),
+    Missing,
+    Unknown,
+}
+
+/// „Nicht vorhanden“ (im Unterschied zu „nicht abfragbar“, z. B. EACCES, EIO, Netzlaufwerk-Fehler).
+fn is_missing(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
+/// Nur „wirklich weg“ darf eine Quittung oder einen Nachweis entfernen: Abfrage scheitert mit „nicht gefunden“
+/// (ENOENT/ENOTDIR) oder der Pfad ist keine reguläre Datei. Jeder andere Fehler heißt „nicht abfragbar“ (behalten,
+/// später erneut versuchen). `.neobinz-import` als Symlink wird nie angefasst (Markierung gilt als nicht abfragbar).
+fn marker_state(dir: &Path, p: &Path) -> MarkerState {
+    let long = dir.join(WATCH_LONG_DIR);
+    if p.parent() == Some(long.as_path()) {
+        match long.symlink_metadata() {
+            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => return MarkerState::Unknown,
+            Ok(_) => return MarkerState::Missing,
+            Err(e) if is_missing(&e) => return MarkerState::Missing,
+            Err(_) => return MarkerState::Unknown,
+        }
+    }
+    match p.symlink_metadata() {
+        Ok(m) if m.is_file() => match m.modified() {
+            Ok(t) => MarkerState::Present(WatchImport {
+                path: p.to_string_lossy().into_owned(),
+                size: m.len(),
+                mtime: mtime_ms(t),
+                job_id: None,
+                job_done: false,
+                restored: false,
+            }),
+            Err(_) => MarkerState::Unknown,
+        },
+        Ok(_) => MarkerState::Missing,
+        Err(e) if is_missing(&e) => MarkerState::Missing,
+        Err(_) => MarkerState::Unknown,
+    }
+}
+
+/// Was der Archivier-Durchgang mit einer Quittung tut.
+#[derive(Debug, PartialEq)]
+enum ReceiptStep {
+    /// erledigt: Markierung wirklich weg, gehört nicht zu diesem Ordner oder eine andere Quittung übernimmt
+    Done,
+    /// Markierung nicht abfragbar (EACCES, EIO, Netzlaufwerk): Quittung behalten und später erneut versuchen
+    Retry,
+    /// verändert (z. B. Sync-Tool): nicht archivieren, aber als übernommen merken (aktuelle Werte, ursprünglicher Name)
+    Changed(WatchImport, String),
+    /// unverändert: archivieren (aktuelle Werte, ursprünglicher Name)
+    Archive(WatchImport, String),
+}
+
+fn receipt_step(dir: &Path, r: &WatchImport, pending: &[WatchImport]) -> ReceiptStep {
+    let p = Path::new(&r.path);
+    let Some(orig) = watch_orig_name(dir, p) else { return ReceiptStep::Done };
+    let cur = match marker_state(dir, p) {
+        MarkerState::Present(cur) => cur,
+        MarkerState::Missing => return ReceiptStep::Done,
+        MarkerState::Unknown => return ReceiptStep::Retry,
+    };
+    if cur.same_file(r) {
+        return ReceiptStep::Archive(cur, orig);
+    }
+    // eine andere Quittung für genau diese Datei (Neustart nach Absturz) erledigt das Archivieren
+    if pending.iter().any(|o| !std::ptr::eq(o, r) && o.same_file(&cur)) {
+        return ReceiptStep::Done;
+    }
+    ReceiptStep::Changed(cur, orig)
+}
+
+/// Nach dem Durchgang: die bearbeiteten Quittungen (`pending`) entfernen, außer denen, die offen bleiben (`retry`).
+/// `true`, wenn mindestens eine Quittung erledigt wurde (Fortschritt).
+fn finish_receipts(list: &mut Vec<WatchImport>, pending: &[WatchImport], retry: &HashSet<String>) -> bool {
+    let n = list.len();
+    list.retain(|r| retry.contains(&r.path) || !pending.iter().any(|p| p.same_file(r) && p.job_id == r.job_id));
+    list.len() != n
+}
+
+/// Enthält die Liste schon jeden Eintrag des Stapels (gleicher Pfad, gleiche Größe, gleiche mtime)?
+fn has_watch_imports(old: &[WatchImport], batch: &[WatchImport]) -> bool {
+    batch.iter().all(|b| old.iter().any(|o| o.same_file(b)))
+}
+
+/// Erneutes Archivieren offener Quittungen: 5 s → 10 s → 20 s → 40 s → höchstens 60 s.
+const WATCH_RETRY_MS: i64 = 5_000;
+const WATCH_RETRY_MAX_MS: i64 = 60_000;
+/// Der Takt (5 s) darf etwas früher kommen, ohne dass ein fälliger Durchgang ausfällt.
+const WATCH_RETRY_SLACK_MS: i64 = 250;
+
+/// Nächster Abstand nach einem Durchgang, der offene Quittungen übrig ließ, ohne Fortschritt (0 = noch keiner).
+fn next_watch_retry_ms(prev: i64) -> i64 {
+    if prev == 0 { WATCH_RETRY_MS } else { (prev * 2).min(WATCH_RETRY_MAX_MS) }
+}
+
+/// Einmal je Start, für jeden Eintrag aus watch-imported.json: Markierung wirklich weg → Eintrag entfernen;
+/// nicht abfragbar → behalten; unverändert → einmal archivieren (gelingt es, Eintrag entfernen); verändert →
+/// Eintrag bleibt, nichts wird archiviert (sonst käme die Markierung beim nächsten Start erneut). Einträge, die
+/// nicht zu diesem Ordner gehören, bleiben unverändert. Ergebnis: die verbleibenden Einträge und die gescheiterten
+/// Ablagen (Markierung, ursprünglicher Name, Fehler). Nach dem Archivieren sind die Ordner per fsync gesichert.
+fn tidy_watch_imports(dir: &Path, list: Vec<WatchImport>) -> (Vec<WatchImport>, Vec<(PathBuf, String, String)>) {
+    let mut keep = Vec::new();
+    let mut failed = Vec::new();
+    let mut archived = false;
+    for x in list {
+        let p = PathBuf::from(&x.path);
+        let Some(orig) = watch_orig_name(dir, &p) else {
+            keep.push(x);
+            continue;
+        };
+        match marker_state(dir, &p) {
+            MarkerState::Missing => {}
+            MarkerState::Present(cur) if cur.same_file(&x) => match archive_watch(&p, &dir.join(&orig), "hinzugefuegt", true) {
+                Ok(_) => archived = true,
+                Err(e) => {
+                    keep.push(x);
+                    failed.push((p, orig, e.to_string()));
+                }
+            },
+            _ => keep.push(x),
+        }
+    }
+    if archived {
+        nb_core::config::sync_dir(dir);
+        let long = dir.join(WATCH_LONG_DIR);
+        if long.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            nb_core::config::sync_dir(&long);
+        }
+    }
+    (keep, failed)
 }
 
 /// Grundname der Archive zu `name` (`x.nzb`): Ist `<name>.<suffix>.99999` länger als 255 Byte, wird nur der
@@ -4166,8 +4378,12 @@ fn parse_watch_imports(v: Option<Value>) -> Vec<WatchImport> {
 // Alle offenen Markierungen behalten. Eine feste Obergrenze würde noch benötigte
 // Nachweise bei großen Importen verdrängen. Pro Durchgang nur einmal schreiben.
 fn remember_watch_imports(batch: Vec<WatchImport>) -> std::io::Result<()> {
-    let list = merge_watch_imports(load_watch_imports(), batch);
-    write_json_atomic(&watch_imports_path(), &list)
+    let old = load_watch_imports();
+    // nur schreiben, wenn sich der Inhalt ändert
+    if has_watch_imports(&old, &batch) {
+        return Ok(());
+    }
+    write_json_atomic(&watch_imports_path(), &merge_watch_imports(old, batch))
 }
 
 /// Eintrag entfernen, nachdem die Markierung doch noch archiviert wurde.
@@ -4533,5 +4749,222 @@ mod archive_watch_tests {
         assert_eq!(watch_orig_name(dir, Path::new("/w/a.nzb.wird-hinzugefuegt")).as_deref(), Some("a.nzb"));
         assert_eq!(watch_orig_name(dir, Path::new("/w/a.txt.wird-hinzugefuegt")), None);
         assert_eq!(watch_orig_name(dir, Path::new("/anders/a.nzb.wird-hinzugefuegt")), None);
+    }
+}
+
+#[cfg(test)]
+mod watch_073_tests {
+    use super::*;
+
+    const SUFFIX: &str = ".wird-hinzugefuegt";
+
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// Markierung `<name>.wird-hinzugefuegt` anlegen; Ergebnis: ihr Eintrag (Pfad, Größe, mtime).
+    fn marker(dir: &Path, name: &str, content: &str) -> WatchImport {
+        let p = dir.join(format!("{name}{SUFFIX}"));
+        std::fs::write(&p, content).unwrap();
+        watch_import_id(&p).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn chmod(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// chmod wirkt nicht als root: dort lassen sich „nicht abfragbare“ Pfade so nicht herstellen.
+    #[cfg(unix)]
+    fn chmod_works(dir: &Path) -> bool {
+        let probe = dir.join("probe");
+        std::fs::create_dir(&probe).unwrap();
+        std::fs::write(probe.join("x"), "x").unwrap();
+        chmod(&probe, 0o444);
+        let blocked = probe.join("x").symlink_metadata().is_err();
+        chmod(&probe, 0o755);
+        std::fs::remove_dir_all(&probe).unwrap();
+        blocked
+    }
+
+    #[test]
+    fn abstand_waechst_bis_60_s() {
+        let mut ms = 0;
+        let mut seen = vec![];
+        for _ in 0..7 {
+            ms = next_watch_retry_ms(ms);
+            seen.push(ms);
+        }
+        assert_eq!(seen, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]);
+    }
+
+    #[test]
+    fn markierung_vorhanden_oder_wirklich_weg() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let m = marker(dir, "a.nzb", "inhalt");
+        assert_eq!(marker_state(dir, Path::new(&m.path)), MarkerState::Present(m.clone()));
+        // ENOENT
+        assert_eq!(marker_state(dir, &dir.join("fehlt.nzb.wird-hinzugefuegt")), MarkerState::Missing);
+        // keine reguläre Datei
+        std::fs::create_dir(dir.join("ordner.nzb.wird-hinzugefuegt")).unwrap();
+        assert_eq!(marker_state(dir, &dir.join("ordner.nzb.wird-hinzugefuegt")), MarkerState::Missing);
+        // ENOTDIR: ein Teil des Pfads ist eine Datei
+        assert_eq!(marker_state(dir, &Path::new(&m.path).join("x.nzb")), MarkerState::Missing);
+        // .neobinz-import fehlt bzw. ist eine Datei: die Markierung darin ist wirklich weg
+        let long = dir.join(WATCH_LONG_DIR);
+        assert_eq!(marker_state(dir, &long.join("x.nzb")), MarkerState::Missing);
+        std::fs::write(&long, "datei").unwrap();
+        assert_eq!(marker_state(dir, &long.join("x.nzb")), MarkerState::Missing);
+        std::fs::remove_file(&long).unwrap();
+        std::fs::create_dir(&long).unwrap();
+        std::fs::write(long.join("x.nzb"), "lang").unwrap();
+        assert!(matches!(marker_state(dir, &long.join("x.nzb")), MarkerState::Present(ref x) if x.size == 4));
+        std::fs::remove_file(long.join("x.nzb")).unwrap();
+        assert_eq!(marker_state(dir, &long.join("x.nzb")), MarkerState::Missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neobinz_import_als_symlink_gilt_als_nicht_abfragbar() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        std::fs::create_dir(dir.join("echt")).unwrap();
+        std::fs::write(dir.join("echt").join("x.nzb"), "lang").unwrap();
+        std::os::unix::fs::symlink(dir.join("echt"), dir.join(WATCH_LONG_DIR)).unwrap();
+        assert_eq!(marker_state(dir, &dir.join(WATCH_LONG_DIR).join("x.nzb")), MarkerState::Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn markierung_nicht_abfragbar_quittung_bleibt() {
+        let d = tempfile::tempdir().unwrap();
+        if !chmod_works(d.path()) {
+            return;
+        }
+        let dir = d.path().join("watch");
+        std::fs::create_dir(&dir).unwrap();
+        let mut a = marker(&dir, "a.nzb", "eins");
+        a.job_id = Some("0123456789ab".into());
+        let mut b = marker(&dir, "b.nzb", "zwei");
+        b.job_id = Some("0123456789ac".into());
+        let pending = vec![a.clone(), b.clone()];
+        // lesbar, aber nicht betretbar: die Abfrage scheitert mit EACCES – das ist nicht „weg“
+        chmod(&dir, 0o444);
+        let state = marker_state(&dir, Path::new(&a.path));
+        let steps: Vec<ReceiptStep> = pending.iter().map(|r| receipt_step(&dir, r, &pending)).collect();
+        chmod(&dir, 0o755);
+        assert_eq!(state, MarkerState::Unknown);
+        assert_eq!(steps, [ReceiptStep::Retry, ReceiptStep::Retry]);
+        // die Quittungen bleiben in der Liste, kein Fortschritt
+        let retry: HashSet<String> = pending.iter().map(|r| r.path.clone()).collect();
+        let mut list = pending.clone();
+        assert!(!finish_receipts(&mut list, &pending, &retry));
+        assert_eq!(list, pending);
+        // nach der Freigabe: archivieren; ist eine Markierung wirklich weg, verschwindet nur ihre Quittung
+        std::fs::remove_file(&b.path).unwrap();
+        assert!(matches!(receipt_step(&dir, &a, &pending), ReceiptStep::Archive(ref cur, ref orig) if cur.same_file(&a) && orig == "a.nzb"));
+        assert_eq!(receipt_step(&dir, &b, &pending), ReceiptStep::Done);
+        let retry: HashSet<String> = [a.path.clone()].into();
+        assert!(finish_receipts(&mut list, &pending, &retry));
+        assert_eq!(list, [a]);
+    }
+
+    #[test]
+    fn quittung_veraendert_oder_fremd() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let a = marker(dir, "a.nzb", "eins");
+        // andere Größe: nicht archivieren, mit den aktuellen Werten merken
+        let old = WatchImport { size: a.size + 1, ..a.clone() };
+        assert_eq!(receipt_step(dir, &old, std::slice::from_ref(&old)), ReceiptStep::Changed(a.clone(), "a.nzb".into()));
+        // eine zweite Quittung für genau diese Datei erledigt das Archivieren
+        let pending = vec![old.clone(), a.clone()];
+        assert_eq!(receipt_step(dir, &pending[0], &pending), ReceiptStep::Done);
+        assert_eq!(receipt_step(dir, &pending[1], &pending), ReceiptStep::Archive(a.clone(), "a.nzb".into()));
+        // Pfad außerhalb des überwachten Ordners
+        let other = WatchImport { path: "/anderswo/x.nzb.wird-hinzugefuegt".into(), ..a.clone() };
+        assert_eq!(receipt_step(dir, &other, std::slice::from_ref(&other)), ReceiptStep::Done);
+    }
+
+    #[test]
+    fn nachweis_nur_bei_aenderung_schreiben() {
+        let e = |p: &str, size| WatchImport { path: p.into(), size, mtime: 1, job_id: None, job_done: false, restored: false };
+        let old = vec![e("/w/a", 1), e("/w/b", 2)];
+        assert!(has_watch_imports(&old, &[e("/w/b", 2)]));
+        assert!(has_watch_imports(&old, &[e("/w/b", 2), e("/w/a", 1)]));
+        assert!(!has_watch_imports(&old, &[e("/w/b", 3)]), "andere Größe");
+        assert!(!has_watch_imports(&old, &[e("/w/a", 1), e("/w/c", 1)]), "neuer Pfad");
+        assert!(!has_watch_imports(&[], &[e("/w/a", 1)]));
+    }
+
+    #[test]
+    fn aufraeumen_fehlend_unveraendert_veraendert() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let a = marker(dir, "a.nzb", "eins"); // wird gelöscht
+        let b = marker(dir, "b.nzb", "zwei"); // wird verändert
+        let c = marker(dir, "c.nzb", "drei"); // unverändert
+        let e = marker(dir, "e.nzb", "fünf"); // unverändert, identisches Archiv liegt schon da (Absturz)
+        let long = dir.join(WATCH_LONG_DIR);
+        std::fs::create_dir(&long).unwrap();
+        std::fs::write(long.join("lang.nzb"), "lang").unwrap();
+        let l = watch_import_id(&long.join("lang.nzb")).unwrap();
+        let foreign = WatchImport { path: "/anderswo/x.nzb.wird-hinzugefuegt".into(), ..a.clone() };
+        let odd = WatchImport { path: dir.join("kein-nzb.txt.wird-hinzugefuegt").to_string_lossy().into_owned(), ..a.clone() };
+        std::fs::remove_file(&a.path).unwrap();
+        std::fs::write(&b.path, "zwei, aber länger").unwrap();
+        std::fs::write(dir.join("e.nzb.hinzugefuegt"), "fünf").unwrap();
+        std::fs::write(dir.join("c.nzb.hinzugefuegt"), "älteres Archiv").unwrap();
+        let list = vec![a, b.clone(), c, e, l, foreign.clone(), odd.clone()];
+        let (keep, failed) = tidy_watch_imports(dir, list);
+        assert!(failed.is_empty(), "{failed:?}");
+        // der Eintrag der veränderten Markierung bleibt unverändert (alte Werte), fremde Einträge ebenso
+        assert_eq!(keep, [b, foreign, odd]);
+        assert_eq!(names(dir), [".neobinz-import", "b.nzb.wird-hinzugefuegt", "c.nzb.hinzugefuegt", "c.nzb.hinzugefuegt.1", "e.nzb.hinzugefuegt", "lang.nzb.hinzugefuegt"]);
+        assert_eq!(std::fs::read_to_string(dir.join("c.nzb.hinzugefuegt")).unwrap(), "älteres Archiv");
+        assert_eq!(std::fs::read_to_string(dir.join("c.nzb.hinzugefuegt.1")).unwrap(), "drei");
+        assert_eq!(std::fs::read_to_string(dir.join("b.nzb.wird-hinzugefuegt")).unwrap(), "zwei, aber länger");
+        assert!(names(&long).is_empty());
+        // zweiter Durchlauf (nächster Start): nichts ändert sich mehr
+        let (again, failed) = tidy_watch_imports(dir, keep.clone());
+        assert_eq!(again, keep);
+        assert!(failed.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aufraeumen_archivieren_scheitert_oder_nicht_abfragbar() {
+        let d = tempfile::tempdir().unwrap();
+        if !chmod_works(d.path()) {
+            return;
+        }
+        let dir = d.path().join("watch");
+        std::fs::create_dir(&dir).unwrap();
+        let a = marker(&dir, "a.nzb", "eins");
+        let gone = WatchImport { path: dir.join("weg.nzb.wird-hinzugefuegt").to_string_lossy().into_owned(), ..a.clone() };
+        let list = vec![a.clone(), gone];
+        // Ordner nur lesbar: Archivieren scheitert, der Eintrag bleibt; der Eintrag ohne Markierung fällt weg
+        chmod(&dir, 0o555);
+        let (keep, failed) = tidy_watch_imports(&dir, list.clone());
+        chmod(&dir, 0o755);
+        assert_eq!(keep, std::slice::from_ref(&a));
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].0.as_path(), failed[0].1.as_str()), (Path::new(&a.path), "a.nzb"));
+        assert!(!failed[0].2.is_empty());
+        assert_eq!(names(&dir), ["a.nzb.wird-hinzugefuegt"], "keine tmp-Reste");
+        // Ordner nicht betretbar: nichts ist abfragbar, alle Einträge bleiben (auch der ohne Markierung)
+        chmod(&dir, 0o444);
+        let (keep, failed) = tidy_watch_imports(&dir, list.clone());
+        chmod(&dir, 0o755);
+        assert_eq!(keep, list);
+        assert!(failed.is_empty());
+        // wieder schreibbar: archiviert, Liste leer
+        let (keep, failed) = tidy_watch_imports(&dir, list);
+        assert!(keep.is_empty() && failed.is_empty());
+        assert_eq!(names(&dir), ["a.nzb.hinzugefuegt"]);
     }
 }

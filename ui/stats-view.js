@@ -74,6 +74,32 @@ export function chartMonths(sel, now = new Date()) {
   return rolling;
 }
 
+/**
+ * Grenzen der Pfeilnavigation `{ first, last }` (Monate „JJJJ-MM“). `last` ist der laufende Monat. `first` ist der
+ * frühere von: ältester Monat mit Daten, erster Monat des Diagramms (ohne Daten: der erste Monat des Diagramms).
+ * Die Auswahlliste spielt keine Rolle – ein gewählter leerer Zeitraum verschiebt die Grenze nicht.
+ * Bei einer Jahresauswahl zeigt das Diagramm das gewählte Jahr selbst; dann zählt das Diagramm der letzten 12 Monate.
+ */
+export function navRange(months, sel, now = new Date()) {
+  const chartFirst = chartMonths(sel.kind === 'month' ? sel : { kind: 'all' }, now)[0];
+  const dataFirst = months.reduce((a, m) => (a === null || m.month < a ? m.month : a), null);
+  return { first: dataFirst !== null && dataFirst < chartFirst ? dataFirst : chartFirst, last: monthKeyOf(now) };
+}
+
+/** Liegt ein Monat oder Jahr innerhalb der Navigationsgrenzen? (`null` und „gesamt“: nein) */
+export function inNavRange(x, range) {
+  if (x?.kind === 'month') return x.key >= range.first && x.key <= range.last;
+  if (x?.kind === 'year') return x.key >= range.first.slice(0, 4) && x.key <= range.last.slice(0, 4);
+  return false;
+}
+
+/** Zeitraum einen Schritt vor (`+1`) oder zurück (`-1`); „gesamt“ hat keinen Nachbarn (`null`). */
+export function stepPeriod(sel, delta) {
+  if (sel.kind === 'month') return { kind: 'month', key: shiftMonth(sel.key, delta) };
+  if (sel.kind === 'year') return { kind: 'year', key: String(Number(sel.key) + delta) };
+  return null;
+}
+
 /** Ist ein Monat Teil des gewählten Zeitraums (zum Hervorheben)? */
 export function inPeriod(monthKey, sel) {
   if (sel.kind === 'month') return monthKey === sel.key;

@@ -424,6 +424,272 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(again.watchPending.length, 0);
   });
 
+  /** watch-imported.json lässt sich nicht speichern (die Sicherung `.bak` ist ein Ordner). */
+  const blockIndex = () => {
+    const index = join(process.env.NEOBINZ_HOME!, 'watch-imported.json');
+    writeFileSync(index, '[]');
+    mkdirSync(index + '.bak');
+    return () => rmSync(index + '.bak', { recursive: true, force: true });
+  };
+  const readIndex = () => JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), 'utf8'));
+  const archiveWarnings = (e: EngineT) => logLines(e, /^Überwachter Ordner: .+: übernommen, aber nicht umbenannt \(.+\) – bleibt als .+ liegen$/);
+
+  test('0.7.3 D1: Markierung nicht abfragbar (Ordner 0444) → Quittung bleibt; nach Freigabe kein Doppelimport', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {
+    const { engine, watch, make } = setup();
+    const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+    const unblock = blockIndex();
+    try {
+      await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+      assert.equal(engine.watchPending.length, 1);
+      await engine.saveNow();
+    } finally { unblock(); }
+    // Neustart: Ordner lesbar, aber nicht betretbar – lstat der Markierung scheitert mit EACCES
+    const again = make();
+    await again.loadState();
+    chmodSync(watch, 0o444);
+    readOnly.push(watch);
+    try {
+      await again.scanWatchDir();
+      assert.equal(again.jobs.length, 1, 'kein erneuter Import');
+      assert.equal(again.watchPending.length, 1, 'Quittung bleibt für den nächsten Versuch');
+      assert.equal(again.watchRetryMs, 5_000);
+      assert.deepEqual(readIndex(), [], 'kein Ersatznachweis für eine nicht abfragbare Markierung');
+      await again.saveNow();
+      assert.equal(readQueue().watchPending.length, 1);
+      assert.deepEqual(notInfo(again), []);
+    } finally { chmodSync(watch, 0o755); }
+    assert.ok(existsSync(marker));
+    // Freigabe, neuer Start: nur archivieren, nichts doppelt
+    const third = make();
+    await third.loadState();
+    await third.scanWatchDir();
+    assert.equal(third.jobs.length, 1, 'kein Doppelimport');
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.equal(third.watchPending.length, 0);
+    await third.saveNow();
+    const fourth = make();
+    await fourth.loadState();
+    await fourth.scanWatchDir();
+    assert.equal(fourth.jobs.length, 1);
+  });
+
+  test('0.7.3 D1: Markierung wirklich weg oder keine Datei → Quittung entfernt; .neobinz-import als Symlink → Quittung bleibt', { skip: process.platform === 'win32' && 'Symlinks brauchen unter Windows Adminrechte' }, async () => {
+    const { engine, watch } = setup();
+    const long = 'ä'.repeat(120) + '.nzb';
+    drop(watch, 'b.nzb', otherNzb(1));
+    drop(watch, long, otherNzb(2));
+    const unblock = blockIndex();
+    // lange Namen kommen über einen versteckten tmp-Namen und rename ans Ziel: auch das muss hier scheitern
+    const rename = fsp.rename;
+    (fsp as any).rename = async (x: any, y: any) => {
+      if (/\.hinzugefuegt$/.test(String(y)) && !String(y).endsWith('.wird-hinzugefuegt')) throw Object.assign(new Error('simulierter E/A-Fehler'), { code: 'EIO' });
+      return rename(x, y);
+    };
+    try {
+      await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+      assert.equal(engine.watchPending.length, 3);
+      // Markierung gelöscht bzw. durch einen Ordner ersetzt: beide Quittungen verschwinden ohne Meldung
+      rmSync(join(watch, 'test.nzb.wird-hinzugefuegt'));
+      rmSync(join(watch, 'b.nzb.wird-hinzugefuegt'));
+      mkdirSync(join(watch, 'b.nzb.wird-hinzugefuegt'));
+      // .neobinz-import ist inzwischen ein Symlink: nichts anfassen, Quittung behalten
+      renameSync(join(watch, '.neobinz-import'), join(watch, 'echt'));
+      symlinkSync(join(watch, 'echt'), join(watch, '.neobinz-import'));
+      engine.watchRetryAt = 0;
+      await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+      assert.deepEqual(engine.watchPending.map((x) => basename(x.path)), [long]);
+      assert.ok(existsSync(join(watch, 'echt', long)));
+      // Symlink weg, Ordner fehlt: die Markierung ist wirklich weg (ENOENT)
+      rmSync(join(watch, '.neobinz-import'));
+      engine.watchRetryAt = 0;
+      await engine.scanWatchDir();
+      assert.equal(engine.watchPending.length, 0);
+      assert.deepEqual(readIndex(), []);
+    } finally { unblock(); (fsp as any).rename = rename; }
+    assert.equal(engine.jobs.length, 3);
+    assert.equal(archiveWarnings(engine).length, 3);
+    assert.equal(notInfo(engine).length, 4, 'je Datei eine Warnung und eine zur Indexdatei');
+  });
+
+  test('0.7.3 D2: Dauerfehler → Abstand 5 s, 10 s, 20 s, 40 s, 60 s; queue.json wird nicht neu geschrieben; neue Datei und Fortschritt setzen zurück', async () => {
+    const { engine, watch } = setup();
+    const q = join(process.env.NEOBINZ_HOME!, 'queue.json');
+    let passes = 0;
+    const load = engine.loadWatchImported.bind(engine);
+    engine.loadWatchImported = async () => { passes++; return load(); };
+    const unblock = blockIndex();
+    try {
+      await blockArchive(/\.hinzugefuegt/, async () => {
+        await engine.scanWatchDir();
+        assert.equal(engine.watchPending.length, 1);
+        assert.equal(engine.watchRetryMs, 5_000);
+        const before = statSync(q, { bigint: true });
+        let saves = 0;
+        const real = engine.saveNow.bind(engine);
+        engine.saveNow = async () => { saves++; return real(); };
+        // vor Ablauf des Abstands: kein Archivier-Durchgang
+        passes = 0;
+        for (let i = 0; i < 3; i++) await engine.scanWatchDir();
+        assert.equal(passes, 0, 'gedrosselt');
+        assert.equal(engine.watchRetryMs, 5_000);
+        // jeweils fällig: der Abstand verdoppelt sich bis höchstens 60 s
+        for (const want of [10_000, 20_000, 40_000, 60_000, 60_000]) {
+          engine.watchRetryAt = Date.now();
+          const t0 = Date.now();
+          await engine.scanWatchDir();
+          assert.equal(engine.watchRetryMs, want);
+          assert.ok(engine.watchRetryAt >= t0 + want && engine.watchRetryAt <= Date.now() + want, 'nächster Durchgang nach dem Abstand');
+        }
+        assert.equal(passes, 5);
+        assert.equal(saves, 0, 'unveränderte Quittungen: kein Speichern');
+        const after = statSync(q, { bigint: true });
+        assert.equal(after.ino, before.ino, 'queue.json nicht ersetzt');
+        assert.equal(after.mtimeNs, before.mtimeNs, 'queue.json nicht neu geschrieben');
+        assert.equal(engine.watchPending.length, 1);
+        assert.equal(logLines(engine, /watch-imported\.json nicht gespeichert \(.+\) – Quittungen bleiben in queue\.json\.$/).length, 1, 'eine Warnung zur Indexdatei');
+        assert.equal(archiveWarnings(engine).length, 1, 'eine Warnung je Datei');
+        // neue Datei: wird sofort übernommen und gespeichert, der Abstand beginnt wieder bei 5 s
+        drop(watch, 'neu.nzb', otherNzb(1));
+        await engine.scanWatchDir();
+        assert.equal(engine.jobs.length, 2);
+        assert.equal(passes, 6);
+        assert.equal(saves, 1, 'neue Quittung gespeichert');
+        assert.equal(readQueue().watchPending.length, 2);
+        assert.equal(engine.watchRetryMs, 5_000);
+        // Fortschritt (eine Markierung ist weg): Abstand zurück, der Rest wird im normalen Takt erneut versucht
+        engine.watchRetryAt = Date.now();
+        await engine.scanWatchDir();
+        assert.equal(engine.watchRetryMs, 10_000);
+        rmSync(join(watch, 'neu.nzb.wird-hinzugefuegt'));
+        engine.watchRetryAt = Date.now();
+        await engine.scanWatchDir();
+        assert.equal(engine.watchPending.length, 1);
+        assert.equal(engine.watchRetryMs, 0);
+        assert.equal(engine.watchRetryAt, 0);
+      });
+    } finally { unblock(); }
+    // Indexdatei wieder schreibbar: Ersatznachweis gespeichert, Quittung erledigt; ein weiterer Durchgang schreibt nichts
+    await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+    assert.equal(engine.watchPending.length, 0);
+    assert.equal(readIndex().length, 1);
+    const index = join(process.env.NEOBINZ_HOME!, 'watch-imported.json');
+    const ino = statSync(index).ino;
+    await engine.saveNow();
+    const qino = statSync(q).ino;
+    await engine.scanWatchDir();
+    await engine.scanWatchDir();
+    assert.equal(statSync(index).ino, ino);
+    assert.equal(statSync(q).ino, qino);
+  });
+
+  test('0.7.3 D2: gleicher Ersatznachweis wird nicht erneut geschrieben', async () => {
+    const { engine, watch, make } = setup();
+    const real = crashAfterSave(engine);
+    await engine.scanWatchDir(); // Quittung und Auftrag gespeichert, nichts archiviert
+    engine.saveNow = real;
+    const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+    const st = statSync(marker, { bigint: true });
+    const index = join(process.env.NEOBINZ_HOME!, 'watch-imported.json');
+    // Absturz nach dem Schreiben des Nachweises, vor dem Entfernen der Quittung
+    writeFileSync(index, JSON.stringify([{ path: marker, size: Number(st.size), mtime: Number(st.mtimeNs / 1_000_000n) }]));
+    const ino = statSync(index).ino;
+    await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+    assert.equal(engine.watchPending.length, 0, 'Nachweis liegt schon vor: Quittung erledigt');
+    assert.equal(statSync(index).ino, ino, 'watch-imported.json unverändert, nicht neu geschrieben');
+    await engine.saveNow();
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 1);
+  });
+
+  test('0.7.3 D3: watch-imported.json beim Start – fehlende Markierung entfernt, unveränderte archiviert, veränderte bleibt', async () => {
+    const { engine, watch, make } = setup();
+    for (const [i, n] of ['a.nzb', 'b.nzb', 'c.nzb'].entries()) drop(watch, n, otherNzb(i + 1));
+    await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+    assert.equal(engine.jobs.length, 4);
+    assert.equal(engine.watchPending.length, 0);
+    await engine.saveNow();
+    const list = readIndex();
+    assert.equal(list.length, 4);
+    const entry = (n: string) => list.find((x: any) => x.path === join(watch, `${n}.wird-hinzugefuegt`));
+    // a: Markierung vom Nutzer gelöscht; b: verändert; c und test: unverändert; dazu ein Eintrag eines anderen Ordners
+    rmSync(join(watch, 'a.nzb.wird-hinzugefuegt'));
+    const t = new Date(Date.now() - 5_000);
+    utimesSync(join(watch, 'b.nzb.wird-hinzugefuegt'), t, t);
+    const foreign = { path: join(home, 'anderswo', 'x.nzb.wird-hinzugefuegt'), size: 1, mtime: 2 };
+    writeFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), JSON.stringify([...list, foreign]));
+    // Neustart, Archivieren scheitert weiter: nur der Eintrag der fehlenden Markierung verschwindet, eine Warnung je Datei
+    const blocked = make();
+    await blocked.loadState();
+    await blockArchive(/\.hinzugefuegt/, async () => { for (let i = 0; i < 3; i++) await blocked.scanWatchDir(); });
+    assert.equal(blocked.jobs.length, 4);
+    assert.deepEqual(readIndex(), [...list.filter((x: any) => x !== entry('a.nzb')), foreign], 'Reihenfolge bleibt');
+    assert.deepEqual(archiveWarnings(blocked).map((l) => l.msg.split(':')[1].trim()).sort(), ['c.nzb', 'test.nzb']);
+    assert.equal(notInfo(blocked).length, 2);
+    // Neustart mit schreibbarem Ordner: unveränderte Markierungen werden archiviert, ihre Einträge entfernt
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 4, 'nichts erneut übernommen');
+    assert.deepEqual(readdirSync(watch).sort(), ['b.nzb.wird-hinzugefuegt', 'c.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt']);
+    assert.deepEqual(readIndex(), [entry('b.nzb'), foreign], 'veränderte Markierung behält ihren Eintrag');
+    assert.deepEqual(notInfo(again), []);
+    // weiterer Neustart: die veränderte Markierung wird weder archiviert noch erneut übernommen
+    const third = make();
+    await third.loadState();
+    await third.scanWatchDir();
+    assert.equal(third.jobs.length, 4);
+    assert.ok(existsSync(join(watch, 'b.nzb.wird-hinzugefuegt')));
+    assert.deepEqual(readIndex(), [entry('b.nzb'), foreign]);
+    // letzte Markierung gelöscht: die Liste wird als [] bzw. ohne diesen Eintrag geschrieben
+    rmSync(join(watch, 'b.nzb.wird-hinzugefuegt'));
+    writeFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), JSON.stringify([entry('b.nzb')]));
+    const fourth = make();
+    await fourth.loadState();
+    await fourth.scanWatchDir();
+    assert.equal(fourth.jobs.length, 4);
+    assert.deepEqual(readIndex(), []);
+  });
+
+  test('0.7.3 D3: Absturz zwischen Ablegen und Löschen der Markierung → beim Start nur die Markierung entfernt, kein .1', async () => {
+    const { engine, watch, make } = setup();
+    await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+    await engine.saveNow();
+    assert.equal(readIndex().length, 1);
+    copyFileSync(join(watch, 'test.nzb.wird-hinzugefuegt'), join(watch, 'test.nzb.hinzugefuegt'));
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 1);
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.deepEqual(readIndex(), []);
+  });
+
+  test('0.7.3 D3: Markierung beim Start nicht abfragbar (Ordner 0444) → Eintrag bleibt, kein Import', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {
+    const { engine, watch, make } = setup();
+    await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+    await engine.saveNow();
+    const list = readIndex();
+    assert.equal(list.length, 1);
+    const again = make();
+    await again.loadState();
+    chmodSync(watch, 0o444);
+    readOnly.push(watch);
+    try {
+      await again.scanWatchDir();
+      assert.deepEqual(readIndex(), list);
+      assert.equal(again.jobs.length, 1);
+      assert.deepEqual(notInfo(again), []);
+    } finally { chmodSync(watch, 0o755); }
+    const third = make();
+    await third.loadState();
+    await third.scanWatchDir();
+    assert.equal(third.jobs.length, 1);
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.deepEqual(readIndex(), []);
+  });
+
   test('schreibgeschützter Ordner → nichts importiert, genau eine Warnung; Neustart importiert auch nichts', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {
     const { engine, watch, make } = setup();
     chmodSync(watch, 0o555);

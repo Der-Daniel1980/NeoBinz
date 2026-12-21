@@ -1,6 +1,6 @@
 // NeoBinz Oberfläche – reines ES-Modul, keine Abhängigkeiten.
 import { t, setLang, getLang, locale, applyStatic } from './i18n.js';
-import { aggregate, chartMonths, groupByYear, inPeriod, monthKeyOf, periodOptions, selToValue, shiftMonth, valueToSel } from './stats-view.js';
+import { aggregate, chartMonths, groupByYear, inNavRange, inPeriod, monthKeyOf, navRange, periodOptions, selToValue, stepPeriod, valueToSel } from './stats-view.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -1077,14 +1077,10 @@ function renderStats(body, refresh = false) {
     h('optgroup', { label: t('st.years') }, opts.years.map((o) => h('option', { value: selToValue(o) }, o.key))),
     h('optgroup', { label: t('st.monthsGroup') }, opts.months.map((o) => h('option', { value: selToValue(o) }, monthLabel(o.key)))));
   select.value = selToValue(sel);
-  const firstMonth = opts.months[opts.months.length - 1].key;
-  const step = (d) => {
-    if (sel.kind === 'month') return { kind: 'month', key: shiftMonth(sel.key, d) };
-    if (sel.kind === 'year') return { kind: 'year', key: String(Number(sel.key) + d) };
-    return null;
-  };
-  const inRange = (x) => x && (x.kind === 'month' ? x.key >= firstMonth && x.key <= curMonth : x.key >= firstMonth.slice(0, 4) && x.key <= curMonth.slice(0, 4));
-  const prev = step(-1), next = step(1);
+  // Grenzen der Pfeile aus Daten und Diagramm, nicht aus der Auswahlliste (dort steht auch ein gewählter leerer Monat)
+  const range = navRange(s.months, sel, now);
+  const inRange = (x) => inNavRange(x, range);
+  const prev = stepPeriod(sel, -1), next = stepPeriod(sel, 1);
   const bar = h('div', { class: 'stat-toolbar' },
     h('label', { for: 'statsPeriod', class: 'stat-label' }, t('st.period')),
     h('button', { class: 'btn btn-small', type: 'button', 'aria-label': t('st.prev'), title: t('st.prev'), disabled: !inRange(prev), onclick: () => selectPeriod(prev) }, '‹'),

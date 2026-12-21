@@ -85,3 +85,29 @@ Auftrags-ID in `queue.json` erhalten. Regressionstests in `robustheit.test.ts` u
 
 Die gemeinsame Statistik-Ansicht lässt auch Monate und Jahre ohne Daten als Auswahl mit Nullwerten zu.
 Beim automatischen Nachladen bleibt das fokussierte Auswahlfeld im DOM. Tests in `ui-stats.test.ts`.
+
+## 0.7.3 – Restbefunde zum überwachten Ordner und zur Statistik
+
+Eine Quittung oder ein Eintrag in `watch-imported.json` verschwindet nur, wenn die Markierung wirklich
+weg ist: Die Abfrage scheitert mit „nicht gefunden“ (ENOENT, ENOTDIR) oder der Pfad ist keine reguläre
+Datei. Jeder andere Fehler (EACCES, EIO, Netzlaufwerk) heißt „nicht abfragbar“, dann bleibt alles für den
+nächsten Versuch (`marker_state` in Rust, `markerState` in Node). `.neobinz-import` als Symlink gilt als
+nicht abfragbar.
+
+Bleiben nach einem Archivier-Durchgang Quittungen offen und wurde keine erledigt, wächst der Abstand bis
+zum nächsten Durchgang: 5 s, 10 s, 20 s, 40 s, höchstens 60 s. Fortschritt oder eine neu aufgetauchte NZB
+setzen ihn zurück; neue NZBs werden weiter im 5-s-Takt übernommen. `queue.json` wird in diesem Durchgang
+nur gespeichert, wenn sich die Quittungen seit dem letzten Speichern geändert haben, `watch-imported.json`
+nur bei neuem Inhalt. In der Meldung zur Indexdatei steht jetzt auch in Rust die Fehlerursache.
+
+Einmal je Start wird `watch-imported.json` aufgeräumt: Eintrag ohne Markierung entfernen, unveränderte
+Markierung als `.hinzugefuegt[.n]` archivieren und danach ihren Eintrag entfernen (erst Ordner-fsync, dann
+die Liste schreiben), veränderte oder nicht abfragbare Markierung samt Eintrag liegen lassen. Eine
+Markierung mit Eintrag wird beim Start nie erneut übernommen, auch wenn Größe oder mtime abweichen.
+Einträge anderer Ordner bleiben unverändert. Eine leere Liste wird als `[]` geschrieben.
+
+Die Pfeile der Statistik richten ihre untere Grenze nach dem ältesten Datenmonat und dem ersten Monat des
+Diagramms (`navRange` in `ui/stats-view.js`), nicht mehr nach der Auswahlliste.
+
+Tests: `robustheit.test.ts`, `ui-stats.test.ts` (Klick-Handler), `rust-binary.test.ts` (199, 200, 201 und
+500 Markierungen über vier Starts) und `watch_073_tests` in `rust/app/src/engine.rs`.

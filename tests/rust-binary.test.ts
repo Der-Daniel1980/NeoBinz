@@ -1519,3 +1519,171 @@ test('0.7.2: blockierte Archivierung und blockierte Ersatzquittung → ein Auftr
     assert.equal(savedNzbs(again), 1);
   } finally { await stopApp(again); }
 });
+
+// ---------------------------------------------------------------- 0.7.3: Restbefunde aus der Prüfung von 0.7.2
+
+/** Winzige NZB je Nummer (kein Server nötig: die Aufträge bleiben in der Warteschlange). */
+const tinyNzb = (i: number) => `<nzb><file poster="test" date="123" subject="&quot;part${i}.txt&quot; yEnc (1/1)"><groups><group>test</group></groups>`
+  + `<segments><segment bytes="123" number="1">${i}@example.invalid</segment></segments></file></nzb>`;
+const putMarkers = (watch: string, n: number) => { for (let i = 0; i < n; i++) writeFileSync(join(watch, `${i}.nzb.wird-hinzugefuegt`), tinyNzb(i)); };
+const readIndex = (app: App): any[] | null => { try { return JSON.parse(readFileSync(join(app.data, 'watch-imported.json'), 'utf8')); } catch { return null; } };
+const countNames = (watch: string, re: RegExp) => readdirSync(watch).filter((x) => re.test(x)).length;
+/** Neu starten und warten, bis die Startwiederherstellung des überwachten Ordners durch ist (Zeile „gestartet“ kommt danach). */
+async function restartApp(app: App): Promise<App> {
+  const next = { ...app, proc: launch(app) };
+  await waitPing(next.base);
+  await waitFor('gestartet', async () => (await logLines(next)).some((l) => l.includes(' gestartet – ')), 60_000, next);
+  return next;
+}
+/** watch-imported.json lässt sich nicht speichern (die Sicherung `.bak` ist ein Ordner). */
+function blockIndex(sub: string): () => void {
+  const data = join(home, sub, 'data');
+  mkdirSync(data, { recursive: true });
+  const index = join(data, 'watch-imported.json');
+  writeFileSync(index, '[]');
+  mkdirSync(index + '.bak');
+  return () => rmSync(index + '.bak', { recursive: true, force: true });
+}
+
+for (const n of [199, 200, 201, 500]) {
+  test(`0.7.3 D6: ${n} Markierungen, Archivieren blockiert → über vier Starts bleibt es bei ${n} Aufträgen`, { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
+    const sub = `count-${n}`;
+    const { watch, tweak } = watchSetup(sub);
+    putMarkers(watch, n);
+    chmodSync(watch, 0o555);
+    let app: App | null = null;
+    try {
+      // Start 1: alle übernommen, Ersatznachweise vollständig, Quittungen erledigt
+      app = await startApp(sub, [], tweak);
+      const first = app;
+      await waitFor('Ersatznachweise', async () => readIndex(first)?.length === n && readQueue(first).watchPending?.length === 0, 60_000, first);
+      await stopApp(app);
+      assert.equal(readQueue(app).jobs.length, n);
+      assert.equal(savedNzbs(app), n);
+      // Start 2: Ordner weiter nur lesbar – nichts wird erneut übernommen, die Nachweise bleiben
+      app = await restartApp(app);
+      await stopApp(app);
+      assert.equal(readQueue(app).jobs.length, n, 'Start 2');
+      assert.equal(savedNzbs(app), n, 'Start 2: kein Doppelimport');
+      assert.equal(readIndex(app)?.length, n);
+      assert.equal(countNames(watch, /\.wird-hinzugefuegt$/), n);
+      // Start 3: wieder schreibbar – das Archivieren wird nachgeholt, die Liste ist danach leer
+      chmodSync(watch, 0o755);
+      app = await restartApp(app);
+      await stopApp(app);
+      assert.equal(readQueue(app).jobs.length, n, 'Start 3');
+      assert.equal(savedNzbs(app), n, 'Start 3: kein Doppelimport');
+      assert.equal(countNames(watch, /\.nzb\.hinzugefuegt$/), n);
+      assert.equal(countNames(watch, /\.wird-hinzugefuegt$/), 0);
+      assert.deepEqual(readIndex(app), []);
+      // Start 4: nichts mehr zu tun
+      app = await restartApp(app);
+      await stopApp(app);
+      assert.equal(readQueue(app).jobs.length, n, 'Start 4');
+      assert.equal(savedNzbs(app), n, 'Start 4: kein Doppelimport');
+      assert.equal(readdirSync(watch).length, n);
+    } finally {
+      chmodSync(watch, 0o755);
+      if (app) await stopApp(app);
+    }
+  });
+}
+
+test('0.7.3 D1/D2/D4: Markierung nicht abfragbar (Ordner 0444) → Quittungen bleiben, kein Doppelimport; Dauerfehler schreibt queue.json nicht neu', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
+  const sub = 'lstat-fehler';
+  const n = 5;
+  const { watch, tweak } = watchSetup(sub);
+  putMarkers(watch, n);
+  const unblock = blockIndex(sub);
+  chmodSync(watch, 0o555);
+  let app: App | null = null;
+  try {
+    // Archivieren und Ersatznachweis scheitern: die Quittungen bleiben in queue.json
+    app = await startApp(sub, [], tweak);
+    const first = app;
+    const w = await waitFor('Warnung', async () => (await logLines(first)).find((l) => l.includes('watch-imported.json nicht gespeichert')), 20_000, first);
+    // D4: Fehlerursache in der Meldung, Text wie in Node
+    assert.match(w, /^warn Überwachter Ordner: watch-imported\.json nicht gespeichert \(.+\) – Quittungen bleiben in queue\.json\.$/);
+    await waitFor('Quittungen gespeichert', async () => existsSync(join(first.data, 'queue.json')) && readQueue(first).watchPending?.length === n, 10_000, first);
+    // D2: im Dauerfehler wird queue.json nicht bei jedem Durchgang (alle 5 s) neu geschrieben
+    const q = join(app.data, 'queue.json');
+    const before = statSync(q, { bigint: true });
+    await sleep(12_000);
+    const after = statSync(q, { bigint: true });
+    assert.equal(after.ino, before.ino, 'queue.json nicht ersetzt');
+    assert.equal(after.mtimeNs, before.mtimeNs, 'queue.json nicht neu geschrieben');
+    const log = await logLines(app);
+    assert.equal(log.filter((l) => l.includes('watch-imported.json nicht gespeichert')).length, 1, 'eine Warnung zur Indexdatei');
+    assert.equal(log.filter((l) => l.includes('übernommen, aber nicht umbenannt')).length, n, 'eine Warnung je Datei');
+    await stopApp(app);
+    assert.equal(readQueue(app).watchPending.length, n);
+    // Ordner lesbar, aber nicht betretbar: die Markierungen sind nicht abfragbar – das ist nicht „weg“
+    unblock();
+    chmodSync(watch, 0o444);
+    app = await restartApp(app);
+    await sleep(6_000); // ein weiterer Durchgang
+    await stopApp(app);
+    chmodSync(watch, 0o755);
+    const q2 = readQueue(app);
+    assert.equal(q2.jobs.length, n);
+    assert.equal(q2.watchPending.length, n, 'Quittungen bleiben erhalten');
+    assert.ok(q2.watchPending.every((r: any) => typeof r.jobId === 'string'));
+    assert.deepEqual(readIndex(app), []);
+    assert.equal(savedNzbs(app), n);
+    // normaler Ordner: nur archivieren, kein Doppelimport
+    app = await restartApp(app);
+    const third = app;
+    await waitFor('Quittungen erledigt', async () => readQueue(third).watchPending?.length === 0, 15_000, third);
+    await stopApp(app);
+    assert.equal(readQueue(app).jobs.length, n);
+    assert.equal(savedNzbs(app), n, 'kein Doppelimport');
+    assert.equal(countNames(watch, /\.nzb\.hinzugefuegt$/), n);
+    assert.equal(countNames(watch, /\.wird-hinzugefuegt$/), 0);
+  } finally {
+    chmodSync(watch, 0o755);
+    unblock();
+    if (app) await stopApp(app);
+  }
+});
+
+test('0.7.3 D3: watch-imported.json beim Start – fehlende Markierung entfernt, unveränderte archiviert, veränderte bleibt mit Eintrag', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
+  const sub = 'index-tidy';
+  const { watch, tweak } = watchSetup(sub);
+  putMarkers(watch, 3);
+  const marker = (i: number) => join(watch, `${i}.nzb.wird-hinzugefuegt`);
+  chmodSync(watch, 0o555);
+  let app: App | null = null;
+  try {
+    app = await startApp(sub, [], tweak);
+    const first = app;
+    await waitFor('Ersatznachweise', async () => readIndex(first)?.length === 3 && readQueue(first).watchPending?.length === 0, 20_000, first);
+    await stopApp(app);
+    chmodSync(watch, 0o755);
+    const list = readIndex(app)!;
+    const entry = (i: number) => list.find((x) => x.path === marker(i));
+    // 0: vom Nutzer gelöscht, 1: verändert (z. B. Sync-Programm), 2: unverändert
+    rmSync(marker(0));
+    const t = new Date(Date.now() - 60_000);
+    utimesSync(marker(1), t, t);
+    for (let run = 2; run <= 3; run++) {
+      app = await restartApp(app);
+      await sleep(run === 2 ? 6_000 : 0); // einmal auch einen normalen Durchgang abwarten
+      const log = await logLines(app);
+      await stopApp(app);
+      assert.deepEqual(readIndex(app), [entry(1)], `Start ${run}: nur der Eintrag der veränderten Markierung bleibt, unverändert`);
+      assert.deepEqual(readdirSync(watch).sort(), ['1.nzb.wird-hinzugefuegt', '2.nzb.hinzugefuegt'], `Start ${run}`);
+      assert.equal(readQueue(app).jobs.length, 3, `Start ${run}: nichts erneut übernommen`);
+      assert.equal(savedNzbs(app), 3, `Start ${run}: kein Doppelimport`);
+      assert.deepEqual(log.filter((l) => !l.startsWith('info ')), [], `Start ${run}: keine Warnungen`);
+    }
+    // auch die letzte Markierung ist weg: die Liste wird leer geschrieben
+    rmSync(marker(1));
+    app = await restartApp(app);
+    await stopApp(app);
+    assert.deepEqual(readIndex(app), []);
+    assert.equal(savedNzbs(app), 3);
+  } finally {
+    chmodSync(watch, 0o755);
+    if (app) await stopApp(app);
+  }
+});
