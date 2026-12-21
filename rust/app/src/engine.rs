@@ -2909,14 +2909,21 @@ impl Engine {
         if backoff || !self.save_now().await {
             return;
         }
+        let mut fallback = Vec::new();
+        let mut retry = HashSet::new();
         for r in &pending {
             let p = Path::new(&r.path);
             let Some(orig) = watch_orig_name(dir, p) else { continue };
             // Markierung inzwischen weg: Quittung still entfernen
-            if !p.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                continue;
+            match p.symlink_metadata() {
+                Ok(m) if !m.is_file() => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {}
             }
-            let Some(cur) = watch_import_id(p) else { continue };
+            let Some(cur) = watch_import_id(p) else {
+                retry.insert(r.path.clone());
+                continue;
+            };
             let marker = file_name_of(p);
             if !cur.same_file(r) {
                 // eine andere Quittung für genau diese Datei (Neustart nach Absturz) erledigt das Archivieren
@@ -2924,7 +2931,7 @@ impl Engine {
                     continue;
                 }
                 // verändert (z. B. Sync-Tool): nicht archivieren, aber auch nicht beim Neustart erneut übernehmen
-                remember_watch_import(p);
+                fallback.push(cur);
                 if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
                     self.log("warn", format!("Überwachter Ordner: {orig}: wurde während der Übernahme verändert – bleibt als {marker} liegen"));
                 }
@@ -2932,14 +2939,30 @@ impl Engine {
             }
             // aus einem früheren Lauf (queue.json): ein schon vorhandenes identisches Archiv zählt als erledigt
             if let Err(e) = archive_watch_async(p, &dir.join(&orig), "hinzugefuegt", r.restored).await {
-                remember_watch_import(p);
-                self.log("warn", format!("Überwachter Ordner: {orig}: übernommen, aber nicht umbenannt ({e}) – bleibt als {marker} liegen"));
+                fallback.push(cur);
+                if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
+                    self.log("warn", format!("Überwachter Ordner: {orig}: übernommen, aber nicht umbenannt ({e}) – bleibt als {marker} liegen"));
+                }
+            }
+        }
+        // Die Quittung in queue.json bleibt gültig, bis der Ersatz dauerhaft gespeichert ist.
+        if !fallback.is_empty() {
+            let paths: Vec<_> = fallback.iter().map(|r| r.path.clone()).collect();
+            let saved = tokio::task::spawn_blocking(move || remember_watch_imports(fallback)).await;
+            let index = watch_imports_path();
+            if matches!(saved, Ok(Ok(()))) {
+                self.with(|st| st.watch_warned.remove(&index));
+            } else {
+                retry.extend(paths);
+                if self.with(|st| st.watch_warned.insert(index)) {
+                    self.log("warn", "Überwachter Ordner: watch-imported.json nicht gespeichert – Quittungen bleiben in queue.json.");
+                }
             }
         }
         // erst Ordner sichern (Link/rename und Löschen der Markierung), dann die Quittungen entfernen
         sync_watch_dirs(dir).await;
         self.with(|st| {
-            st.watch_pending.retain(|r| !pending.iter().any(|p| p.same_file(r) && p.job_id == r.job_id));
+            st.watch_pending.retain(|r| retry.contains(&r.path) || !pending.iter().any(|p| p.same_file(r) && p.job_id == r.job_id));
             st.dirty = true;
         });
     }
@@ -4107,8 +4130,6 @@ impl WatchImport {
     }
 }
 
-const WATCH_IMPORTS_MAX: usize = 200;
-
 fn watch_imports_path() -> PathBuf {
     data_dir().join("watch-imported.json")
 }
@@ -4142,11 +4163,11 @@ fn parse_watch_imports(v: Option<Value>) -> Vec<WatchImport> {
         .collect()
 }
 
-/// Neuen Eintrag anhängen (höchstens 200, die ältesten fliegen zuerst raus), atomar geschrieben.
-fn remember_watch_import(p: &Path) {
-    let Some(id) = watch_import_id(p) else { return };
-    let list = push_watch_import(load_watch_imports(), id);
-    let _ = write_json_atomic(&watch_imports_path(), &list);
+// Alle offenen Markierungen behalten. Eine feste Obergrenze würde noch benötigte
+// Nachweise bei großen Importen verdrängen. Pro Durchgang nur einmal schreiben.
+fn remember_watch_imports(batch: Vec<WatchImport>) -> std::io::Result<()> {
+    let list = merge_watch_imports(load_watch_imports(), batch);
+    write_json_atomic(&watch_imports_path(), &list)
 }
 
 /// Eintrag entfernen, nachdem die Markierung doch noch archiviert wurde.
@@ -4159,13 +4180,10 @@ fn forget_watch_import(id: &WatchImport) {
     }
 }
 
-fn push_watch_import(mut list: Vec<WatchImport>, id: WatchImport) -> Vec<WatchImport> {
-    list.retain(|x| x.path != id.path);
-    list.push(id);
-    if list.len() > WATCH_IMPORTS_MAX {
-        let n = list.len() - WATCH_IMPORTS_MAX;
-        list.drain(..n);
-    }
+fn merge_watch_imports(mut list: Vec<WatchImport>, batch: Vec<WatchImport>) -> Vec<WatchImport> {
+    let paths: HashSet<_> = batch.iter().map(|r| r.path.as_str()).collect();
+    list.retain(|r| !paths.contains(r.path.as_str()));
+    list.extend(batch);
     list
 }
 
@@ -4173,19 +4191,14 @@ fn push_watch_import(mut list: Vec<WatchImport>, id: WatchImport) -> Vec<WatchIm
 mod watch_import_tests {
     use super::*;
     #[test]
-    fn hoechstens_200_aelteste_zuerst_raus() {
-        let mut l = vec![];
-        for i in 0..205u64 {
-            l = push_watch_import(l, WatchImport { path: format!("/w/{i}.nzb.wird-hinzugefuegt"), size: i, mtime: 1, job_id: None, job_done: false, restored: false });
-        }
-        assert_eq!(l.len(), 200);
-        assert_eq!(l[0].size, 5);
-        assert_eq!(l[199].size, 204);
-        // gleicher Pfad wird ersetzt, nicht doppelt geführt
-        l = push_watch_import(l, WatchImport { path: "/w/100.nzb.wird-hinzugefuegt".into(), size: 7, mtime: 2, job_id: None, job_done: false, restored: false });
-        assert_eq!(l.len(), 200);
-        assert_eq!(l.iter().filter(|x| x.path.ends_with("/100.nzb.wird-hinzugefuegt")).count(), 1);
-        assert_eq!(l[199].size, 7);
+    fn offene_markierungen_bleiben_auch_ueber_200_erhalten() {
+        let marker = |i| WatchImport { path: format!("/w/{i}.nzb.wird-hinzugefuegt"), size: i, mtime: 1, job_id: None, job_done: false, restored: false };
+        let list = merge_watch_imports((0..200).map(marker).collect(), (200..205).map(marker).collect());
+        assert_eq!(list.len(), 205);
+        assert_eq!(list[0].size, 0);
+        let list = merge_watch_imports(list, vec![WatchImport { size: 7, ..marker(100) }]);
+        assert_eq!(list.len(), 205);
+        assert_eq!(list[204].size, 7);
     }
 }
 

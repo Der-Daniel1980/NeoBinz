@@ -75,3 +75,13 @@ Werkzeuge für Tests:
    - öffentliche API, je Funktion eine Zeile Signatur und Zweck,
    - Abweichungen vom TS-Verhalten mit Grund,
    - Testergebnis Linux und Windows (Anzahl bestanden).
+
+## 0.7.2 – Wiederanlauf und Statistik
+
+Einträge in `watch-imported.json` schützen noch vorhandene Markierungen vor einem erneuten Import.
+Offene Einträge dürfen nicht nach Anzahl verdrängt werden. Beide Engines schreiben je Durchgang
+eine zusammengeführte Liste. Wenn das fehlschlägt, bleiben die betroffenen Quittungen einschließlich
+Auftrags-ID in `queue.json` erhalten. Regressionstests in `robustheit.test.ts` und `rust-binary.test.ts`.
+
+Die gemeinsame Statistik-Ansicht lässt auch Monate und Jahre ohne Daten als Auswahl mit Nullwerten zu.
+Beim automatischen Nachladen bleibt das fokussierte Auswahlfeld im DOM. Tests in `ui-stats.test.ts`.

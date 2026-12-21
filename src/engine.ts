@@ -193,8 +193,6 @@ async function archiveWatchIn(dir: string, source: string, orig: string, suffix:
   throw new Error('Alle Ausweichnamen belegt');
 }
 
-/** Höchstzahl der Einträge in watch-imported.json (die ältesten fallen heraus). */
-const WATCH_IMPORTED_MAX = 200;
 const SAVE_BACKOFF_MS = 3_000;          // Speichern: 3 s → 6 s → 12 s … höchstens 60 s
 const SAVE_BACKOFF_MAX_MS = 60_000;
 const SAVE_INTERVAL_MS = 3_000;         // der Takt speichert höchstens alle 3 s
@@ -1547,7 +1545,9 @@ export class Engine extends EventEmitter {
     // Speicher-Backoff aktiv: nicht selbst speichern; archiviert wird nach dem nächsten erfolgreichen Speichern
     if (this.saveFailures > 0 && Date.now() < this.saveRetryAt) return;
     if (!(await this.saveNow())) return;
-    const pending = this.watchPending;
+    const pending = [...this.watchPending];
+    const fallback = new Map<string, WatchReceipt>();
+    const retry = new Set<string>();
     for (const id of pending) {
       const claimed = id.path;
       const name = basename(claimed);
@@ -1562,17 +1562,41 @@ export class Engine extends EventEmitter {
         // eine neuere Quittung für genau diese Datei (Neustart nach Absturz) erledigt das Archivieren
         if (pending.some((o) => o !== id && o.path === claimed && o.size === st.size && o.mtime === st.mtime)) continue;
         // verändert (z. B. Sync-Programm): nicht archivieren, aber als übernommen merken → kein zweiter Import
-        await this.addWatchImported({ path: claimed, size: st.size, mtime: st.mtime });
+        fallback.set(claimed, { path: claimed, size: st.size, mtime: st.mtime });
         if (!this.watchWarned.has(claimed)) {
           this.watchWarned.add(claimed);
           this.log('warn', `Überwachter Ordner: ${base}: wurde während der Übernahme verändert – bleibt als ${name} liegen`);
         }
         continue;
       }
-      await this.finishWatch(claimed, join(dir, base), base, this.watchRestored.has(id));
+      try {
+        await archiveWatch(claimed, join(dir, base), 'hinzugefuegt', this.watchRestored.has(id));
+      } catch (err) {
+        fallback.set(claimed, { path: claimed, size: st.size, mtime: st.mtime });
+        if (!this.watchWarned.has(claimed)) {
+          this.watchWarned.add(claimed);
+          this.log('warn', `Überwachter Ordner: ${base}: übernommen, aber nicht umbenannt (${errMsg(err)}) – bleibt als ${name} liegen`);
+        }
+      }
     }
-    this.watchPending = this.watchPending.filter((x) => !pending.includes(x));
-    for (const x of pending) this.watchRestored.delete(x);
+    // Nur eine atomare Aktualisierung je Durchgang. Offene Nachweise nie nach Anzahl verdrängen.
+    if (fallback.size) {
+      const index = join(dataDir(), 'watch-imported.json');
+      try {
+        const list = (await this.loadWatchImported()).filter(x => !fallback.has(x.path));
+        await writeJsonAtomic(index, [...list, ...fallback.values()]);
+        this.watchWarned.delete(index);
+      } catch (err) {
+        for (const path of fallback.keys()) retry.add(path);
+        if (!this.watchWarned.has(index)) {
+          this.watchWarned.add(index);
+          this.log('warn', `Überwachter Ordner: watch-imported.json nicht gespeichert (${errMsg(err)}) – Quittungen bleiben in queue.json.`);
+        }
+      }
+    }
+    const completed = new Set(pending.filter(x => !retry.has(x.path)));
+    this.watchPending = this.watchPending.filter(x => !completed.has(x));
+    for (const x of completed) this.watchRestored.delete(x);
     this.dirty = true;
   }
 
@@ -1639,27 +1663,6 @@ export class Engine extends EventEmitter {
       }
       return null;
     }
-  }
-
-  private async finishWatch(claimed: string, base: string, name: string, recover = false): Promise<void> {
-    let firstErr;
-    try {
-      await archiveWatch(claimed, base, 'hinzugefuegt', recover);
-      return;
-    } catch (err) { firstErr = err; }
-    // Kein Name ging: merken, damit der Neustart die Datei nicht ein zweites Mal übernimmt
-    const st = await fileId(claimed);
-    if (st) await this.addWatchImported({ path: claimed, size: st.size, mtime: st.mtime });
-    this.log('warn', `Überwachter Ordner: ${name}: übernommen, aber nicht umbenannt (${errMsg(firstErr)}) – bleibt als ${basename(claimed)} liegen`);
-  }
-
-  /** Eintrag in watch-imported.json setzen (ein Eintrag je Pfad, höchstens 200). */
-  private async addWatchImported(entry: { path: string; size: number; mtime: number }): Promise<void> {
-    try {
-      const list = (await this.loadWatchImported()).filter((x) => x.path !== entry.path);
-      list.push(entry);
-      await writeJsonAtomic(join(dataDir(), 'watch-imported.json'), list.slice(-WATCH_IMPORTED_MAX));
-    } catch { /* Datenordner nicht schreibbar */ }
   }
 
   private async removeWatchImported(path: string): Promise<void> {

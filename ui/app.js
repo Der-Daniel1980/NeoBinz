@@ -1035,15 +1035,15 @@ async function loadStats() {
   statsLoadedAt = Date.now();
   try {
     S.statsData = await api('GET', '/api/stats');
-    renderStats(body);
+    renderStats(body, true);
   } catch (e) {
     body.replaceChildren(h('div', { class: 'empty' }, t('st.error', { msg: e.message || e })));
   }
 }
 // solange der Reiter offen ist, alle 10 s auffrischen
-// (nicht, während die Zeitraum-Liste offen bzw. ausgewählt ist – sonst schließt sie sich)
+// Die aktive Auswahlliste bleibt beim Aktualisieren im DOM.
 setInterval(() => {
-  if (S.tab === 'stats' && !document.hidden && document.activeElement?.id !== 'statsPeriod' && Date.now() - statsLoadedAt >= 10_000) loadStats();
+  if (S.tab === 'stats' && !document.hidden && Date.now() - statsLoadedAt >= 10_000) loadStats();
 }, 2_000);
 
 function monthLabel(key, style = 'long') {
@@ -1062,14 +1062,12 @@ function selectPeriod(sel) {
 /** Tastatur: Enter/Leertaste wie Klick */
 const onActivate = (fn) => ({ onclick: fn, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn(); } } });
 
-function renderStats(body) {
+function renderStats(body, refresh = false) {
   const s = S.statsData;
   const now = new Date();
   const curMonth = monthKeyOf(now);
-  const opts = periodOptions(s.months, now);
-  // gemerkte Auswahl, solange es den Zeitraum gibt; sonst der laufende Monat
-  const known = (x) => x && (x.kind === 'all' || [...opts.years, ...opts.months].some((o) => o.kind === x.kind && o.key === x.key));
-  const sel = known(S.statsSel) ? S.statsSel : { kind: 'month', key: curMonth };
+  const sel = S.statsSel ?? { kind: 'month', key: curMonth };
+  const opts = periodOptions(s.months, now, sel);
   S.statsSel = sel;
   const sum = aggregate(s.months, sel);
 
@@ -1095,6 +1093,17 @@ function renderStats(body) {
     sel.kind === 'month' && sel.key === curMonth ? null
       : h('button', { class: 'btn btn-small btn-ghost', type: 'button', onclick: () => selectPeriod({ kind: 'month', key: curMonth }) }, t('st.thisMonth')));
 
+  const update = (...content) => {
+    const focused = document.activeElement?.id === 'statsPeriod';
+    if (refresh && focused && body.firstElementChild?.contains(document.activeElement)) {
+      // Das Ersetzen der Leiste würde ein geöffnetes natives Menü schließen.
+      while (body.childElementCount > 1) body.lastElementChild.remove();
+      body.append(...content);
+      return;
+    }
+    body.replaceChildren(bar, ...content);
+    if (focused) $('#statsPeriod')?.focus();
+  };
   const tile = (label, value, sub) => h('div', { class: 'card stat-tile' },
     h('div', { class: 'stat-label' }, label), h('div', { class: 'stat-value' }, value), sub ? h('div', { class: 'muted stat-sub' }, sub) : null);
   const sinceDate = new Date(s.since).toLocaleDateString(locale(), { dateStyle: 'long' });
@@ -1105,7 +1114,7 @@ function renderStats(body) {
     tile(t('st.total'), fmtBytes(s.total.bytes), t('st.sinceShort', { date: sinceDate })));
   const since = h('p', { class: 'muted stat-since' }, t('st.since', { date: sinceDate }));
   if (!s.months.length) {
-    body.replaceChildren(bar, tiles, h('div', { class: 'empty' }, t('st.empty')), since);
+    update(tiles, h('div', { class: 'empty' }, t('st.empty')), since);
     return;
   }
 
@@ -1160,9 +1169,7 @@ function renderStats(body) {
     h('thead', {}, h('tr', {}, h('th', {}, t('st.period')), h('th', { class: 'num' }, t('st.bytes')), h('th', { class: 'num' }, t('st.done')), h('th', { class: 'num' }, t('st.failed')))),
     h('tbody', {}, rows));
   const tableCard = h('div', { class: 'card stat-card' }, h('h3', {}, t('st.months')), h('p', { class: 'muted stat-hint' }, t('st.clickHint')), table);
-  const focused = document.activeElement?.id === 'statsPeriod';
-  body.replaceChildren(bar, tiles, chartCard, tableCard, since);
-  if (focused) $('#statsPeriod')?.focus();
+  update(tiles, chartCard, tableCard, since);
 }
 
 // ---------------------------------------------------------------- Einstellungen exportieren / importieren

@@ -35,15 +35,18 @@ export function groupByYear(months) {
 }
 
 /** Auswahlmöglichkeiten: gesamt, Jahre, Monate (der laufende Monat immer dabei). */
-export function periodOptions(months, now = new Date()) {
+export function periodOptions(months, now = new Date(), selected = null) {
   const cur = monthKeyOf(now);
   const keys = new Set(months.map((m) => m.month));
   keys.add(cur);
+  // Auch eine leere Periode aus Diagramm oder Pfeilnavigation bleibt auswählbar.
+  if (selected?.kind === 'month') keys.add(selected.key);
   const monthKeys = [...keys].sort().reverse();
-  const years = [...new Set(monthKeys.map((k) => k.slice(0, 4)))];
+  const years = new Set(monthKeys.map((k) => k.slice(0, 4)));
+  if (selected?.kind === 'year') years.add(selected.key);
   return {
     all: { kind: 'all' },
-    years: years.map((key) => ({ kind: 'year', key })),
+    years: [...years].sort().reverse().map((key) => ({ kind: 'year', key })),
     months: monthKeys.map((key) => ({ kind: 'month', key })),
   };
 }

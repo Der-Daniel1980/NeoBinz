@@ -390,16 +390,38 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(third.jobs.length, 1, 'geänderte Datei wird übernommen');
   });
 
-  test('A3: watch-imported.json hält höchstens 200 Einträge, die ältesten fallen heraus', async () => {
-    const { engine, watch } = setup();
-    const { writeJsonAtomic } = await import('../src/config.ts');
-    const old = Array.from({ length: 200 }, (_, i) => ({ path: join(watch, `alt${i}.nzb.wird-hinzugefuegt`), size: i, mtime: i }));
-    await writeJsonAtomic(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), old);
+  test('0.7.2: 205 offene Markierungen überstehen Neustart ohne Doppelimport', async () => {
+    const { engine, watch, make } = setup();
+    for (let i = 1; i < 205; i++) {
+      const path = join(watch, i + '.nzb');
+      writeFileSync(path, nzb);
+      utimesSync(path, 1, 1);
+    }
     await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
-    const list = JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), 'utf8'));
-    assert.equal(list.length, 200);
-    assert.equal(list[0].path, join(watch, 'alt1.nzb.wird-hinzugefuegt'), 'ältester Eintrag entfernt');
-    assert.equal(list[199].path, join(watch, 'test.nzb.wird-hinzugefuegt'));
+    assert.equal((await engine.loadWatchImported()).length, 205);
+    await engine.saveNow();
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 205);
+  });
+
+  test('0.7.2: blockierte Ersatzquittung bleibt in der Warteschlange', async () => {
+    const { engine, watch, make } = setup();
+    const index = join(process.env.NEOBINZ_HOME!, 'watch-imported.json');
+    writeFileSync(index, '[]');
+    mkdirSync(index + '.bak');
+    try {
+      await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+      assert.equal(engine.watchPending.length, 1);
+      await engine.saveNow();
+    } finally { rmSync(index + '.bak', { recursive: true, force: true }); }
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 1);
+    assert.ok(existsSync(join(watch, 'test.nzb.hinzugefuegt')));
+    assert.equal(again.watchPending.length, 0);
   });
 
   test('schreibgeschützter Ordner → nichts importiert, genau eine Warnung; Neustart importiert auch nichts', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {

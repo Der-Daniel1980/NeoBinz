@@ -1493,3 +1493,29 @@ test('0.6.3 C1: Quittung überlebt den Start, neue gleichnamige NZB → übernom
     await waitFor('Quittungen entfernt', async () => readQueue(app2).watchPending?.length === 0, 10_000, app2);
   } finally { await stopApp(app2); }
 });
+
+test('0.7.2: blockierte Archivierung und blockierte Ersatzquittung → ein Auftrag nach Neustart', { skip: skip || (noChmod && 'chmod wirkt hier nicht') }, async () => {
+  const sub = 'blocked-receipt';
+  const { watch, tweak } = watchSetup(sub);
+  const data = join(home, sub, 'data');
+  mkdirSync(data, { recursive: true });
+  const index = join(data, 'watch-imported.json');
+  writeFileSync(index, '[]');
+  mkdirSync(index + '.bak');
+  writeFileSync(join(watch, 'test.nzb.wird-hinzugefuegt'), WATCH_NZB);
+  chmodSync(watch, 0o555);
+  try {
+    const app = await startApp(sub, [], tweak);
+    try {
+      await waitFor('Warnung', async () => (await logLines(app)).some(l => l.includes('watch-imported.json nicht gespeichert')), 10_000, app);
+    } finally { await stopApp(app); }
+    assert.equal(readQueue(app).watchPending.length, 1);
+  } finally { chmodSync(watch, 0o755); }
+  rmSync(index + '.bak', { recursive: true });
+  const again = await startApp(sub, [], tweak);
+  try {
+    await waitFor('Archiviert', async () => existsSync(join(watch, 'test.nzb.hinzugefuegt')), 10_000, again);
+    assert.equal((await api(again, 'GET', '/api/state')).queue.length, 1);
+    assert.equal(savedNzbs(again), 1);
+  } finally { await stopApp(again); }
+});

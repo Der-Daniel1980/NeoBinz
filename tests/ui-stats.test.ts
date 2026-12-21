@@ -50,3 +50,41 @@ test('Statistik-Ansicht: Monate des Diagramms und Hervorhebung', () => {
   assert.ok(!inPeriod('2026-11', { kind: 'month', key: '2026-12' }));
   assert.ok(!inPeriod('2026-11', { kind: 'all' }));
 });
+
+test('0.7.2: Lücken der Monats- und Jahresauswahl bleiben bei Aktualisierung wählbar', () => {
+  const sparse = [months[0], { ...months[2], month: '2024-01' }];
+  const missingMonth = { kind: 'month', key: '2026-11' };
+  const missingYear = { kind: 'year', key: '2025' };
+  assert.ok(periodOptions(sparse, now, missingMonth).months.some((x: any) => x.key === missingMonth.key));
+  assert.ok(periodOptions(sparse, now, missingYear).years.some((x: any) => x.key === missingYear.key));
+  for (const sel of [missingMonth, missingYear]) {
+    assert.deepEqual(aggregate(sparse, sel), { bytes: 0, done: 0, failed: 0 });
+  }
+});
+
+test('0.7.2: Aktualisieren bei fokussierter Zeitraumwahl lässt die aktive Leiste stehen', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { runInNewContext } = await import('node:vm');
+  const helpers = await import('../ui/stats-view.js');
+  const source = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  const selected = { id: 'statsPeriod' };
+  let refresh!: () => void;
+  let requests = 0, updates = 0;
+  const body = {
+    firstElementChild: { contains: (el: unknown) => el === selected },
+    childElementCount: 1,
+    append: () => { updates++; },
+    replaceChildren: () => assert.fail('Zeitraumauswahl ersetzt'),
+  };
+  const ctx = {
+    ...helpers, S: { tab: 'stats' }, document: { activeElement: selected },
+    setInterval: (cb: () => void) => { refresh = cb; },
+    api: async () => { requests++; return { since: 1, total: { bytes: 35 }, months }; },
+    $: () => body, h: () => ({ style: {} }), t: String, locale: () => 'de-DE', num: String, fmtBytes: String,
+  };
+  runInNewContext(source.slice(source.indexOf('let statsLoadedAt'), source.indexOf('// ----------------', source.indexOf('function renderStats'))), ctx);
+  refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  assert.equal(updates, 1);
+});
