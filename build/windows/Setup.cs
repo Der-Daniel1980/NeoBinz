@@ -375,6 +375,9 @@ static class Setup
                     catch (Exception) { if (i >= 40) throw; Thread.Sleep(250); }
                 }
             }
+            // README.md der Rust-Ausgabe; eine fremde Datei gleichen Namens bleibt liegen
+            string readme = Path.Combine(dir, "README.md");
+            if (File.Exists(readme) && File.ReadAllText(readme).TrimStart().StartsWith("# NeoBinz", StringComparison.Ordinal)) File.Delete(readme);
             foreach (string old in Directory.GetFiles(dir, "*.alt-*")) { try { File.Delete(old); } catch { } }
             if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir);
         });
