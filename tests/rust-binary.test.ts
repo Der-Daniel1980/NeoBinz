@@ -192,7 +192,15 @@ test('Backup-Server liefert fehlende Artikel', { skip }, async () => {
     assert.equal(h.status, 'done', await detail(app, h));
     assert.ok(readFileSync(join(h.path, 'film.mkv')).equals(files[0].data));
     assert.equal(backup.stats.bodyRequests, 3, 'Backup nur für die fehlenden Artikel');
+    const st = await api(app, 'GET', '/api/stats');
+    assert.equal(st.total.done, 1, 'Statistik zählt den fertigen Download');
+    assert.equal(st.months.length, 1);
   } finally { await stopApp(app); }
+  // nach dem Beenden steht alles in stats.json – auch die Bytes des letzten Takts
+  const saved = JSON.parse(readFileSync(join(app.data, 'stats.json'), 'utf8'));
+  const m: any = Object.values(saved.months)[0];
+  assert.equal(m.done, 1);
+  assert.ok(m.bytes >= 1_200_000, 'geladene Bytes gezählt (' + m.bytes + ')');
 });
 
 test('fehlende Artikel überall: Recovery nachladen und par2-Reparatur', { skip: skip || (!hasPar2 && 'par2 fehlt') }, async () => {

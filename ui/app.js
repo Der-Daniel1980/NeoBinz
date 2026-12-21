@@ -153,6 +153,7 @@ function setTab(name) {
   if (name === 'log') scrollLog(true);
   if (name === 'settings') renderSettings();
   if (name === 'search') openSearch();
+  if (name === 'stats') loadStats();
 }
 for (const b of document.querySelectorAll('.tab')) b.addEventListener('click', () => setTab(b.dataset.tab));
 
@@ -970,7 +971,7 @@ function renderSettings(force) {
       h('details', { class: 'howto' }, h('summary', {}, t('tools.howWin')),
         h('pre', {}, 'winget install 7zip.7zip\nwinget install Parchive.par2cmdline-turbo   # oder: Download von github.com/animetosho/par2cmdline-turbo')),
       h('details', { class: 'howto' }, h('summary', {}, t('tools.howLinux')),
-        h('pre', {}, '# Debian/Ubuntu\nsudo apt install p7zip-full par2\n# Fedora\nsudo dnf install p7zip p7zip-plugins par2cmdline\n# Arch\nsudo pacman -S p7zip par2cmdline')),
+        h('pre', {}, '# Debian/Ubuntu\nsudo apt install 7zip par2\n# Fedora\nsudo dnf install 7zip par2cmdline\n# Bazzite, Silverblue, Kinoite (danach neu starten)\nrpm-ostree install 7zip par2cmdline\n# oder mit Homebrew (ohne Neustart)\nbrew install sevenzip par2\n# Arch\nsudo pacman -S 7zip par2cmdline')),
       rescan),
     section('integration', t('set.integration'), t('set.integrationHint'),
       h('div', {}, h('button', { class: 'btn', type: 'button', onclick: async () => {
@@ -1026,8 +1027,83 @@ function renderSettings(force) {
   window.scrollTo(0, scrollY);
 }
 
+// ---------------------------------------------------------------- Statistik
+let statsLoadedAt = 0;
+async function loadStats() {
+  const body = $('#statsBody');
+  statsLoadedAt = Date.now();
+  try {
+    renderStats(body, await api('GET', '/api/stats'));
+  } catch (e) {
+    body.replaceChildren(h('div', { class: 'empty' }, t('st.error', { msg: e.message || e })));
+  }
+}
+// solange der Reiter offen ist, alle 10 s auffrischen
+setInterval(() => { if (S.tab === 'stats' && !document.hidden && Date.now() - statsLoadedAt >= 10_000) loadStats(); }, 2_000);
+
+const monthKeyOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+function monthLabel(key, style = 'long') {
+  const [y, m] = key.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString(locale(), style === 'long' ? { month: 'long', year: 'numeric' } : { month: 'short' });
+}
+
+function renderStats(body, s) {
+  const byMonth = new Map((s.months || []).map((m) => [m.month, m]));
+  const now = new Date();
+  const cur = byMonth.get(monthKeyOf(now)) || { bytes: 0, done: 0, failed: 0 };
+  const tile = (label, value, sub) => h('div', { class: 'card stat-tile' },
+    h('div', { class: 'stat-label' }, label), h('div', { class: 'stat-value' }, value), sub ? h('div', { class: 'muted stat-sub' }, sub) : null);
+  const tiles = h('div', { class: 'stat-tiles' },
+    tile(t('st.total'), fmtBytes(s.total.bytes)),
+    tile(t('st.thisMonth'), fmtBytes(cur.bytes), monthLabel(monthKeyOf(now))),
+    tile(t('st.done'), num(s.total.done, 0)),
+    tile(t('st.failed'), num(s.total.failed, 0)));
+  const since = h('p', { class: 'muted stat-since' }, t('st.since', { date: new Date(s.since).toLocaleDateString(locale(), { dateStyle: 'long' }) }));
+  if (!s.months.length) {
+    body.replaceChildren(tiles, h('div', { class: 'empty' }, t('st.empty')), since);
+    return;
+  }
+
+  // Balken: die letzten 12 Monate einschließlich des laufenden, auch leere
+  const last = [];
+  for (let i = 11; i >= 0; i--) {
+    const k = monthKeyOf(new Date(now.getFullYear(), now.getMonth() - i, 1));
+    last.push({ month: k, bytes: 0, done: 0, failed: 0, ...byMonth.get(k) });
+  }
+  const max = Math.max(...last.map((m) => m.bytes), 1);
+  const tip = h('div', { class: 'stat-tip', role: 'tooltip', hidden: true });
+  const show = (bar, m) => {
+    tip.textContent = t('st.barTip', { month: monthLabel(m.month), bytes: fmtBytes(m.bytes), done: num(m.done, 0) });
+    tip.hidden = false;
+    const r = bar.getBoundingClientRect(), pr = chart.getBoundingClientRect();
+    tip.style.left = `${r.left - pr.left + r.width / 2}px`;
+    tip.style.top = `${Math.max(0, r.top - pr.top)}px`;
+  };
+  const hide = () => { tip.hidden = true; };
+  const cols = last.map((m) => {
+    const bar = h('div', { class: 'stat-bar' });
+    bar.style.height = m.bytes ? `max(4px, ${(m.bytes / max) * 100}%)` : '0';
+    const col = h('div', {
+      class: 'stat-col', tabindex: 0, 'aria-label': `${monthLabel(m.month)}: ${fmtBytes(m.bytes)}`,
+      onmouseenter: () => show(bar, m), onfocus: () => show(bar, m), onmouseleave: hide, onblur: hide,
+    }, h('div', { class: 'stat-plot' }, bar), h('div', { class: 'stat-x' }, monthLabel(m.month, 'short')));
+    return col;
+  });
+  const chart = h('div', { class: 'stat-chart' },
+    h('div', { class: 'stat-grid' }, h('span', { class: 'stat-max' }, fmtBytes(max))),
+    h('div', { class: 'stat-cols' }, cols), tip);
+  const chartCard = h('div', { class: 'card stat-card' }, h('h3', {}, t('st.chart')), chart);
+
+  const table = h('table', { class: 'stat-table' },
+    h('thead', {}, h('tr', {}, h('th', {}, t('st.month')), h('th', { class: 'num' }, t('st.bytes')), h('th', { class: 'num' }, t('st.done')), h('th', { class: 'num' }, t('st.failed')))),
+    h('tbody', {}, s.months.map((m) => h('tr', {},
+      h('td', {}, monthLabel(m.month)), h('td', { class: 'num' }, fmtBytes(m.bytes)), h('td', { class: 'num' }, num(m.done, 0)), h('td', { class: 'num' }, num(m.failed, 0))))));
+  const tableCard = h('div', { class: 'card stat-card' }, h('h3', {}, t('st.months')), table);
+  body.replaceChildren(tiles, chartCard, tableCard, since);
+}
+
 // ---------------------------------------------------------------- Einstellungen exportieren / importieren
-const TR_SECTIONS = ['servers', 'indexers', 'folders', 'post', 'tools', 'ui'];
+const TR_SECTIONS = ['servers', 'indexers', 'folders', 'post', 'tools', 'ui', 'stats'];
 const trLabel = (s) => t(`set.${s}`);
 
 async function exportSettingsDialog() {

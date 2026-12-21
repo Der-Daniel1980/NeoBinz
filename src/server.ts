@@ -129,6 +129,7 @@ export function startHttpServer(ctx: AppContext): Promise<Server> {
       case 'GET /ping': return sendJson(res, 200, { app: 'neobinz', version: VERSION, windows: appWindows.size });
       case 'POST /focus': broadcast('focus', {}); return sendJson(res, 200, { ok: true, windows: appWindows.size });
       case 'GET /state': return sendJson(res, 200, engine.state());
+      case 'GET /stats': return sendJson(res, 200, engine.getStats());
       case 'GET /events': {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
         res.write(`retry: 2000\nevent: state\ndata: ${JSON.stringify(engine.state())}\n\n`);
@@ -201,7 +202,7 @@ export function startHttpServer(ctx: AppContext): Promise<Server> {
       }
       case 'POST /settings/export': {
         const b = (await readJson(req)) ?? {};
-        return sendJson(res, 200, await exportSettings(ctx.getConfig(), { sections: b.sections, secrets: !!b.secrets, password: typeof b.password === 'string' ? b.password : '', app: VERSION }));
+        return sendJson(res, 200, await exportSettings(ctx.getConfig(), { sections: b.sections, secrets: !!b.secrets, password: typeof b.password === 'string' ? b.password : '', app: VERSION, stats: engine.stats }));
       }
       case 'POST /settings/import-preview': {
         const b = (await readJson(req)) ?? {};
@@ -211,6 +212,7 @@ export function startHttpServer(ctx: AppContext): Promise<Server> {
         const b = (await readJson(req)) ?? {};
         const r = await applyImport(ctx.getConfig(), b.file, typeof b.password === 'string' ? b.password : '', b.sections);
         await ctx.setConfig(r.config);
+        if (r.stats) engine.importStats(r.stats);
         engine.log('info', `Einstellungen importiert: ${r.applied.join(', ')}`);
         return sendJson(res, 200, { ok: true, applied: r.applied, notes: r.notes, config: maskConfig(r.config) });
       }

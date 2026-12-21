@@ -147,6 +147,18 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   let m: RegExpMatchArray | null;
 
   if (method === 'GET' && p === '/api/state') return send(res, 200, view());
+  if (method === 'GET' && p === '/api/stats') {
+    // Beispieldaten: 14 Monate, der laufende zuerst
+    const now = new Date();
+    const gb = 1024 ** 3;
+    const amounts = [38, 121, 96, 64, 0, 142, 88, 57, 73, 110, 45, 20, 66, 31];
+    const months = amounts.map((a, i) => {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      return { month: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`, bytes: Math.round(a * gb), done: Math.round(a / 4), failed: i % 5 === 1 ? 1 : 0 };
+    }).filter((m) => m.bytes > 0);
+    const total = months.reduce((t, m) => ({ bytes: t.bytes + m.bytes, done: t.done + m.done, failed: t.failed + m.failed }), { bytes: 0, done: 0, failed: 0 });
+    return send(res, 200, { since: new Date(now.getFullYear() - 1, now.getMonth() - 1, 14).getTime(), total, months });
+  }
   if (method === 'GET' && p === '/api/log') return send(res, 200, logs);
   if (method === 'GET' && p === '/api/config') return send(res, 200, config);
   if (method === 'PUT' && p === '/api/config') { config = json(); log('info', 'Konfiguration gespeichert'); return send(res, 200, config); }

@@ -6,6 +6,7 @@
 //! `content` = { sections, secrets, settings }; verschlüsselt steckt es als JSON in `data`
 //! (Base64 von Chiffrat + 16-Byte-Tag, zusätzlich authentifiziert mit "neobinz-settings/1").
 use crate::engine::{AResult, AppError};
+use crate::stats::Stats;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use nb_core::config::normalize_config;
@@ -17,7 +18,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 
 pub const SETTINGS_FORMAT: &str = "neobinz-settings";
-pub const SECTIONS: [&str; 6] = ["servers", "indexers", "folders", "post", "tools", "ui"];
+pub const SECTIONS: [&str; 7] = ["servers", "indexers", "folders", "post", "tools", "ui", "stats"];
 pub const KDF_ITERATIONS: u32 = 600_000;
 pub const MIN_PASSWORD: usize = 8;
 const AAD: &[u8] = b"neobinz-settings/1";
@@ -40,7 +41,8 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 /// Die gewählten Bereiche aus der Konfiguration (ohne Geheimnisse, wenn `secrets` aus ist).
-pub fn pick_settings(cfg: &Config, sections: &[&str], secrets: bool) -> Value {
+/// `stats`: Download-Statistik für den Bereich „stats“ (siehe `crate::stats`).
+pub fn pick_settings(cfg: &Config, stats: Option<&Value>, sections: &[&str], secrets: bool) -> Value {
     let c = serde_json::to_value(cfg).unwrap_or(Value::Null);
     let mut out = Map::new();
     let has = |n: &str| sections.contains(&n);
@@ -72,6 +74,11 @@ pub fn pick_settings(cfg: &Config, sections: &[&str], secrets: bool) -> Value {
     if has("tools") {
         out.insert("tools".into(), c["tools"].clone());
     }
+    if has("stats")
+        && let Some(s) = stats
+    {
+        out.insert("stats".into(), s.clone());
+    }
     if has("ui") {
         let u = &c["ui"];
         out.insert(
@@ -95,9 +102,9 @@ fn aead_key(key: &[u8; 32]) -> AResult<LessSafeKey> {
 }
 
 /// Exportdatei bauen. Rechenintensiv (Schlüsselableitung) – außerhalb des async-Laufzeitsystems aufrufen.
-pub fn export_settings(cfg: &Config, sections: &Value, secrets: bool, password: &str, app: &str, now: &str) -> AResult<Value> {
+pub fn export_settings(cfg: &Config, stats: Option<&Value>, sections: &Value, secrets: bool, password: &str, app: &str, now: &str) -> AResult<Value> {
     let sections = check_sections(sections)?;
-    let content = json!({ "sections": sections, "secrets": secrets, "settings": pick_settings(cfg, &sections, secrets) });
+    let content = json!({ "sections": sections, "secrets": secrets, "settings": pick_settings(cfg, stats, &sections, secrets) });
     let mut head = json!({ "format": SETTINGS_FORMAT, "version": 1, "app": app, "exportedAt": now });
     if password.is_empty() {
         head["encrypted"] = json!(false);
@@ -253,6 +260,8 @@ pub struct Applied {
     pub config: Config,
     pub notes: Vec<String>,
     pub applied: Vec<&'static str>,
+    /// importierte Download-Statistik (Bereich „stats“)
+    pub stats: Option<Stats>,
 }
 
 /// Gewählte Bereiche in die aktuelle Konfiguration übernehmen.
@@ -353,7 +362,15 @@ pub fn apply_import(cur: &Config, file: &Value, password: &str, wanted: &Value, 
         let port_changed = st["ui"]["port"].as_u64().is_some_and(|p| p != u64::from(cur.ui.port));
         notes.push("Oberfläche übernommen".to_string() + if port_changed { " – neuer Port gilt nach einem Neustart" } else { "" });
     }
-    Ok(Applied { config: normalize_config(&base, cur), notes, applied: chosen })
+    let mut stats = None;
+    if has("stats")
+        && let Some(s) = Stats::from_value(&st["stats"])
+    {
+        let n = s.months.len();
+        notes.push(format!("Statistik übernommen ({n} {})", if n == 1 { "Monat" } else { "Monate" }));
+        stats = Some(s);
+    }
+    Ok(Applied { config: normalize_config(&base, cur), notes, applied: chosen, stats })
 }
 
 #[cfg(test)]
@@ -381,7 +398,7 @@ mod tests {
 
     #[test]
     fn export_without_secrets() {
-        let f = export_settings(&cfg(), &json!(["servers", "indexers", "post"]), false, "", "0.6.0", "2026-12-19T00:00:00Z").unwrap();
+        let f = export_settings(&cfg(), None, &json!(["servers", "indexers", "post"]), false, "", "0.6.0", "2026-12-19T00:00:00Z").unwrap();
         assert_eq!(f["encrypted"], json!(false));
         assert_eq!(f["content"]["sections"], json!(["servers", "indexers", "post"]));
         assert_eq!(f["content"]["settings"]["servers"][0]["password"], json!(""));
@@ -393,7 +410,7 @@ mod tests {
 
     #[test]
     fn encrypted_roundtrip_and_wrong_password() {
-        let f = export_settings(&cfg(), &all(), true, "richtig-gut", "0.6.0", "t").unwrap();
+        let f = export_settings(&cfg(), None, &all(), true, "richtig-gut", "0.6.0", "t").unwrap();
         let raw = f.to_string();
         for x in ["geheim-1", "key-123", "news.example.org", "sabkey0123"] {
             assert!(!raw.contains(x), "{x}");
@@ -411,16 +428,29 @@ mod tests {
     }
 
     #[test]
+    fn stats_are_exported_and_returned_on_import() {
+        let stats = json!({ "version": 1, "since": 1000, "months": { "2026-11": { "bytes": 5000, "done": 3, "failed": 1 } } });
+        let f = export_settings(&cfg(), Some(&stats), &json!(["stats", "post"]), false, "", "0.7.0", "t").unwrap();
+        assert_eq!(f["content"]["sections"], json!(["post", "stats"]));
+        assert_eq!(f["content"]["settings"]["stats"], stats);
+        let r = apply_import(&cfg(), &f, "", &json!(["stats"]), &FsCheck::default()).unwrap();
+        assert_eq!(r.applied, vec!["stats"]);
+        assert_eq!(r.stats.map(|s| s.to_value()), Some(stats));
+        assert!(r.notes.join(" ").contains("Statistik übernommen (1 Monat)"));
+        assert!(apply_import(&cfg(), &f, "", &json!(["post"]), &FsCheck::default()).unwrap().stats.is_none());
+    }
+
+    #[test]
     fn rejects_bad_input() {
-        assert_eq!(export_settings(&cfg(), &all(), true, "kurz", "x", "t").unwrap_err().status, 400);
-        assert!(export_settings(&cfg(), &json!([]), true, "", "x", "t").unwrap_err().msg.contains("mindestens einen Bereich"));
+        assert_eq!(export_settings(&cfg(), None, &all(), true, "kurz", "x", "t").unwrap_err().status, 400);
+        assert!(export_settings(&cfg(), None, &json!([]), true, "", "x", "t").unwrap_err().msg.contains("mindestens einen Bereich"));
         assert!(preview_import(&json!({ "format": "etwas-anderes" }), "").unwrap_err().msg.contains("keine NeoBinz-Einstellungsdatei"));
         assert!(preview_import(&json!({ "format": SETTINGS_FORMAT, "version": 2 }), "").unwrap_err().msg.contains("Unbekannte Version"));
     }
 
     #[test]
     fn import_selected_sections_keeps_local_passwords() {
-        let f = export_settings(&cfg(), &all(), false, "", "0.6.0", "t").unwrap();
+        let f = export_settings(&cfg(), None, &all(), false, "", "0.6.0", "t").unwrap();
         let mut target = default_config();
         target.servers = vec![normalize_server(&json!({ "id": "anders", "host": "news.example.org", "username": "u1", "password": "lokal-pw" }))];
         target.download_dir = "/home/daniel/dl".into();
@@ -440,7 +470,7 @@ mod tests {
         src.post.script = "nachher.sh \"{dir}\"".into();
         src.tools.par2 = "/opt/par2".into();
         src.ui.host = "0.0.0.0".into();
-        let f = export_settings(&src, &all(), true, "langes-passwort", "0.6.0", "t").unwrap();
+        let f = export_settings(&src, None, &all(), true, "langes-passwort", "0.6.0", "t").unwrap();
         assert_eq!(preview_import(&f, "langes-passwort").unwrap()["warnings"].as_array().unwrap().len(), 3);
         assert!(apply_import(&default_config(), &f, "", &all(), &fake()).err().unwrap().msg.contains("verschlüsselt"));
         let r = apply_import(&default_config(), &f, "langes-passwort", &all(), &fake()).unwrap();
@@ -467,7 +497,7 @@ mod tests {
     fn write_rust_fixture() {
         let mut c = default_config();
         c.servers = vec![normalize_server(&json!({ "id": "r1", "name": "Rust-Test", "host": "news.example.net", "username": "rust", "password": "rust-geheim" }))];
-        let f = export_settings(&c, &all(), true, "test-passwort-123", "rust", "2026-12-19T00:00:00Z").unwrap();
+        let f = export_settings(&c, None, &all(), true, "test-passwort-123", "rust", "2026-12-19T00:00:00Z").unwrap();
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/settings-rust.json");
         std::fs::write(p, serde_json::to_string_pretty(&f).unwrap() + "\n").unwrap();
     }

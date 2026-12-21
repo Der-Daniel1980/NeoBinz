@@ -173,8 +173,39 @@ command -v update-desktop-database >/dev/null && update-desktop-database -q "$DA
 command -v xdg-mime >/dev/null && xdg-mime default neobinz.desktop application/x-nzb || true
 echo "NeoBinz wurde nach $DEST installiert."
 echo "Start: Anwendungsmenü → NeoBinz, oder im Terminal: neobinz"
-command -v par2 >/dev/null || echo "Hinweis: par2 fehlt (Reparatur). Debian/Ubuntu: sudo apt install par2"
-command -v 7z >/dev/null || command -v 7zz >/dev/null || echo "Hinweis: 7-Zip fehlt (Entpacken). Debian/Ubuntu: sudo apt install 7zip"
+# >>> neobinz-hinweise (fehlende Werkzeuge und Browser; Paketbefehle je nach System)
+has7z=0; for t in 7z 7zz /home/linuxbrew/.linuxbrew/bin/7zz "$HOME/.linuxbrew/bin/7zz"; do command -v "$t" >/dev/null 2>&1 && has7z=1; done
+haspar2=0; for t in par2 /home/linuxbrew/.linuxbrew/bin/par2 "$HOME/.linuxbrew/bin/par2"; do command -v "$t" >/dev/null 2>&1 && haspar2=1; done
+if [ "$has7z" = 0 ] || [ "$haspar2" = 0 ]; then
+  echo ""
+  echo "Hinweis: Für Reparatur und Entpacken fehlen par2 und/oder 7-Zip. Installieren mit:"
+  if [ -e /run/ostree-booted ]; then
+    echo "  rpm-ostree install par2cmdline 7zip     (Bazzite/Silverblue, danach neu starten)"
+    command -v brew >/dev/null 2>&1 && echo "  oder ohne Neustart: brew install par2 sevenzip"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "  sudo dnf install par2cmdline 7zip"
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "  sudo apt install par2 7zip"
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "  sudo pacman -S par2cmdline 7zip"
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "  sudo zypper install par2cmdline 7zip"
+  else
+    echo "  par2 (par2cmdline) und 7-Zip über die Paketverwaltung des Systems"
+  fi
+fi
+browser=0
+for b in chromium chromium-browser google-chrome google-chrome-stable microsoft-edge brave-browser; do command -v "$b" >/dev/null 2>&1 && browser=1; done
+for id in com.google.Chrome org.chromium.Chromium com.microsoft.Edge com.brave.Browser io.github.ungoogled_software.ungoogled_chromium; do
+  [ -e "${XDG_DATA_HOME:-$HOME/.local/share}/flatpak/exports/bin/$id" ] || [ -e "/var/lib/flatpak/exports/bin/$id" ] && browser=1
+done
+if [ "$browser" = 0 ]; then
+  echo ""
+  echo "Hinweis: Für ein eigenes NeoBinz-Fenster wird Chrome, Chromium, Edge oder Brave gebraucht (auch als Flatpak)."
+  echo "  Ohne öffnet sich NeoBinz als Tab im Standardbrowser. Zum Beispiel:"
+  echo "  flatpak install flathub org.chromium.Chromium"
+fi
+# <<< neobinz-hinweise
 EOF
 cat > "$TGZ/uninstall.sh" <<'EOF'
 #!/bin/sh

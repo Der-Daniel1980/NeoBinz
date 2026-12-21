@@ -22,6 +22,7 @@
     <nav class="tabs" role="tablist" aria-label="Hauptbereiche">
       <button class="tab" role="tab" data-tab="downloads" aria-selected="true" data-i18n="tab.downloads"></button>
       <button class="tab" role="tab" data-tab="search" aria-selected="false" data-i18n="tab.search"></button>
+      <button class="tab" role="tab" data-tab="stats" aria-selected="false" data-i18n="tab.stats"></button>
       <button class="tab" role="tab" data-tab="settings" aria-selected="false" data-i18n="tab.settings"></button>
       <button class="tab" role="tab" data-tab="log" aria-selected="false" data-i18n="tab.log"></button>
     </nav>
@@ -103,6 +104,10 @@
       <div id="searchInfo" class="muted search-info" role="status"></div>
       <div id="searchResults" class="list"></div>
       <div class="search-more"><button id="searchMore" class="btn" type="button" hidden data-i18n="search.more"></button></div>
+    </section>
+
+    <section id="panel-stats" class="panel" role="tabpanel" hidden>
+      <div id="statsBody"></div>
     </section>
 
     <section id="panel-settings" class="panel" role="tabpanel" hidden>

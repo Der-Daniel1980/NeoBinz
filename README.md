@@ -25,11 +25,14 @@ Quelltext der Rust-Ausgabe: [`rust/`](rust/) (Cargo-Workspace).
 
 **Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; par2 (mehrkernfähig), 7-Zip und NZB-Monkey sind enthalten. Eine vorhandene Installation (auch die Node-Ausgabe) wird ersetzt, Einstellungen und Warteschlange bleiben. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
 Beim ersten Start übernimmt NeoBinz vorhandene **Alt.Binz-Einstellungen** (Ordner, Nachbearbeitung, Server – ohne Passwörter). Die Passwörter trägst du unter *Einstellungen → Server* selbst ein.
+Der Reiter *Statistik* zeigt die geladene Datenmenge insgesamt und je Monat (gespeichert in `stats.json` im Datenordner; bleibt bei Updates erhalten).
+
 Unter *Einstellungen → Sichern & Übertragen* lassen sich die Einstellungen als Datei exportieren und auf einem anderen Rechner (auch Linux ↔ Windows) importieren – wahlweise mit Passwörtern und mit Passwort verschlüsselt.
 
 **Linux (x86_64):**
+- 📖 **Bebilderte Schritt-für-Schritt-Anleitung:** [docs/INSTALLATION-LINUX.md](docs/INSTALLATION-LINUX.md) (auch für Bazzite, Silverblue und andere unveränderliche Systeme)
 - Debian/Ubuntu/Mint: `sudo apt install ./neobinz_<Version>_amd64.deb` (installiert nach `/opt/neobinz`, zieht par2 und 7-Zip als Empfehlung mit)
-- andere Distributionen: `tar xzf neobinz-<Version>-linux-x64.tar.gz && ./neobinz-<Version>-linux-x64/install.sh` (ohne root nach `~/.local`; par2/7-Zip über die Paketverwaltung installieren)
+- andere Distributionen: `tar xzf neobinz-<Version>-linux-x64.tar.gz && ./neobinz-<Version>-linux-x64/install.sh` (ohne root nach `~/.local`; par2/7-Zip über die Paketverwaltung, `rpm-ostree` oder Homebrew installieren – das Skript nennt den passenden Befehl). Chrome, Chromium, Edge und Brave werden auch als Flatpak für das App-Fenster erkannt.
 
 **Pakete selbst bauen (Rust):** Windows: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1` → `dist\NeoBinz-Setup-<Version>.exe`. Linux (auch in WSL): `sh build/linux/build-linux-rust.sh` → `.deb` und `.tar.gz` in `dist/`. Beide bauen über die Rust-Werkzeugkette in WSL (`rust/tools/cargo.sh`, `cargo-win.sh`; Linker zig, glibc ≥ 2.28).
 **Node-Ausgabe:** `build\build-windows.ps1` → `dist\NeoBinz-Node-Setup-<Version>.exe` bzw. `build/linux/build-linux.sh --download` → `neobinz-node_<Version>_amd64.deb` und `neobinz-node-<Version>-linux-x64.tar.gz` (mit mitgelieferter Node-Laufzeit). Die Node-Pakete erscheinen als eigenes Release (Tag `v<Version>-node`) und ersetzen bei der Installation ebenfalls eine vorhandene NeoBinz-Installation.

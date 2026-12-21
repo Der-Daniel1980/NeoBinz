@@ -424,6 +424,7 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
             send(&json!({ "ok": true, "windows": ctx.app_windows.load(Ordering::SeqCst) }))
         }
         ("GET", ("state", "", "")) => send(&engine.state()),
+        ("GET", ("stats", "", "")) => send(&engine.stats_view()),
         ("GET", ("events", "", "")) => {
             let s = sse_stream(ctx.clone(), qp("app") == Some("1"));
             let mut r = Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping")).into_response();
@@ -545,7 +546,8 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
             let (sections, secrets) = (b["sections"].clone(), b["secrets"].as_bool().unwrap_or(false));
             let pw = b["password"].as_str().unwrap_or("").to_string();
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let f = tokio::task::spawn_blocking(move || transfer::export_settings(&cfg, &sections, secrets, &pw, VERSION, &now))
+            let stats = engine.stats_value();
+            let f = tokio::task::spawn_blocking(move || transfer::export_settings(&cfg, Some(&stats), &sections, secrets, &pw, VERSION, &now))
                 .await
                 .map_err(|e| AppError::internal(e.to_string()))??;
             send(&f)
@@ -565,14 +567,17 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
             let plain = tokio::task::spawn_blocking(move || transfer::to_plain(&file, &pw))
                 .await
                 .map_err(|e| AppError::internal(e.to_string()))??;
-            let mut out = (vec![], vec![]);
+            let mut out = (vec![], vec![], None);
             let next = ctx
                 .update_config(|cur| {
                     let a = transfer::apply_import(cur, &plain, "", &b["sections"], &transfer::FsCheck::default())?;
-                    out = (a.notes, a.applied);
+                    out = (a.notes, a.applied, a.stats);
                     Ok(a.config)
                 })
                 .await?;
+            if let Some(s) = &out.2 {
+                engine.import_stats(s);
+            }
             engine.log("info", format!("Einstellungen importiert: {}", out.1.join(", ")));
             send(&json!({ "ok": true, "applied": out.1, "notes": out.0, "config": mask_config(&next) }))
         }

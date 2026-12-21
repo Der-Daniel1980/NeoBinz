@@ -4,7 +4,7 @@
 //   node src/main.ts --no-window     ohne Fenster (Server/Headless, z.B. Linux-Server)
 //   node src/main.ts --register      .nzb-Dateien mit NeoBinz verknüpfen
 //   node src/main.ts --mcp           MCP-Server (stdio) für KI-Assistenten wie Claude
-import { promises as fs, existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { promises as fs, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ import { importAltBinz } from './altbinz-import.ts';
 import { ensureBundledNzbMonkey } from './integration.ts';
 import { Engine, VERSION } from './engine.ts';
 import { startHttpServer } from './server.ts';
-import { tidyWindowProfile, windowArgs } from './window.ts';
+import { findUnixBrowser, tidyWindowProfile, windowArgs, type WindowBrowser } from './window.ts';
 import { registerNzbHandler } from './integration.ts';
 import { runMcpServer, spawnDetached } from './mcp.ts';
 import type { Config } from './types.ts';
@@ -173,7 +173,7 @@ async function sendFiles(cfg: Config, files: string[]): Promise<void> {
   }
 }
 
-/** Öffnet die Oberfläche als App-Fenster (Edge/Chrome/Chromium), sonst im Standardbrowser. */
+/** Öffnet die Oberfläche als App-Fenster (Edge/Chrome/Chromium/Brave, unter Linux auch als Flatpak), sonst im Standardbrowser. */
 export function openWindow(url: string): void {
   const candidates: string[] = [];
   if (process.platform === 'win32') {
@@ -184,19 +184,19 @@ export function openWindow(url: string): void {
       candidates.push(join(p, 'Chromium', 'Application', 'chrome.exe'));
       candidates.push(join(p, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'));
     }
-  } else {
-    for (const d of (process.env.PATH ?? '').split(':')) {
-      for (const n of ['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable', 'microsoft-edge', 'brave-browser']) {
-        candidates.push(join(d, n));
-      }
-    }
   }
-  const browser = candidates.find((c) => existsSync(c));
-  const profile = join(dataDir(), 'fenster');
+  const defaultProfile = join(dataDir(), 'fenster');
+  const found: WindowBrowser | null = process.platform === 'win32'
+    ? (() => { const exe = candidates.find((c) => existsSync(c)); return exe ? { exe, profile: defaultProfile } : null; })()
+    : findUnixBrowser({
+      pathDirs: (process.env.PATH ?? '').split(':'), home: process.env.HOME || undefined, dataHome: process.env.XDG_DATA_HOME || undefined,
+      defaultProfile, isFile: (p) => { try { return statSync(p).isFile(); } catch { return false; } },
+    });
   try {
-    if (browser) {
-      tidyWindowProfile(profile);
-      spawn(browser, windowArgs(`${url.replace(/\/?$/, '/')}?app=1`, profile), { detached: true, stdio: 'ignore' }).unref();
+    if (found) {
+      mkdirSync(found.profile, { recursive: true });
+      tidyWindowProfile(found.profile);
+      spawn(found.exe, windowArgs(`${url.replace(/\/?$/, '/')}?app=1`, found.profile), { detached: true, stdio: 'ignore' }).unref();
     } else if (process.platform === 'win32') {
       spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
     } else {

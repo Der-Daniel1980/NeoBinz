@@ -111,6 +111,9 @@ test('Backup-Server liefert fehlende Artikel; Recovery-par2 wird übersprungen',
     assert.equal(h.status, 'done', h.message + '\n' + h.log.join('\n'));
     assert.ok(readFileSync(join(h.path, 'film.mkv')).equals(files[0].data));
     assert.equal(backup.stats.bodyRequests, 3, 'Backup nur für die fehlenden Artikel');
+    const st = engine.getStats();
+    assert.equal(st.total.done, 1, 'Statistik zählt den fertigen Download');
+    assert.equal(st.months.length, 1);
     if (hasPar2) {
       const recoveryIds = new Set<string>();
       // Recovery-Dateien (vol) dürfen nicht geladen worden sein
@@ -121,6 +124,11 @@ test('Backup-Server liefert fehlende Artikel; Recovery-par2 wird übersprungen',
   } finally {
     await engine.stop();
   }
+  // nach dem Beenden steht alles in stats.json – auch die Bytes des letzten Takts
+  const saved = JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'stats.json'), 'utf8'));
+  const m: any = Object.values(saved.months)[0];
+  assert.equal(m.done, 1);
+  assert.ok(m.bytes >= 1_200_000, `geladene Bytes gezählt (${m.bytes})`);
 });
 
 test('fehlende Artikel überall: Recovery nachladen und par2-Reparatur', { skip: !hasPar2 && 'par2 fehlt' }, async () => {

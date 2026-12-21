@@ -6,6 +6,7 @@
 //! Entsperren aus (Workers wecken, Datei abschließen, Prüfung vorhandener Dateien, …). Ein- und
 //! Ausgabe passiert nie unter der Sperre.
 use crate::compat::{self, Par2FileEntry, YencPart};
+use crate::stats::Stats;
 use crate::views::*;
 use base64::Engine as _;
 use nb_core::config::{data_dir, write_json_atomic};
@@ -247,6 +248,8 @@ fn reject_down_ms() -> i64 {
 }
 /// Ausfall nach erneutem Fehler in der Probezeit: Dauer verdoppelt, höchstens so lange.
 const MAX_DOWN_MS: i64 = 4 * 60 * 60_000;
+/// Statistik: geladene Bytes höchstens minütlich speichern
+const STATS_SAVE_MS: i64 = 60_000;
 /// Limit-Meldungen ohne eine einzige offene Verbindung: so lange still abwarten, danach als Serverfehler.
 fn limit_grace_ms() -> i64 {
     if test_fast() { 3000 } else { 5 * 60_000 }
@@ -274,6 +277,10 @@ struct State {
     epoch: u64,
     tools: FoundTools,
     speed_bps: u64,
+    /// Download-Statistik (stats.json); geladene Bytes werden höchstens minütlich gespeichert
+    stats: Stats,
+    stats_dirty: bool,
+    stats_saved_at: i64,
     disk_free: Option<u64>,
     post_queue: VecDeque<String>,
     post_running: bool,
@@ -1338,6 +1345,9 @@ impl Engine {
                 epoch: 0,
                 tools: FoundTools::default(),
                 speed_bps: 0,
+                stats: Stats::empty(now_ms().max(0) as u64),
+                stats_dirty: false,
+                stats_saved_at: 0,
                 disk_free: None,
                 post_queue: VecDeque::new(),
                 post_running: false,
@@ -1494,6 +1504,12 @@ impl Engine {
             st.running = false;
             st.epoch += 1;
             st.wake();
+            // noch nicht gezählte Bytes des laufenden Takts in die Statistik
+            let n = self.0.bytes_window.swap(0, Ordering::Relaxed);
+            if n > 0 {
+                st.stats.add_bytes(n, now_ms().max(0) as u64);
+                st.stats_dirty = true;
+            }
         });
         self.save_now().await;
         self.with(|st| {
@@ -2295,6 +2311,8 @@ impl Engine {
             );
             st.history.insert(0, entry);
             st.history.truncate(500);
+            st.stats.add_job(ok, now_ms().max(0) as u64);
+            st.stats_dirty = true;
             st.jobs.retain(|x| x.id != jid);
             st.mark_receipt_done(jid);
             st.dirty = true;
@@ -2578,6 +2596,14 @@ impl Engine {
     async fn tick(&self) {
         let save = self.with(|st| {
             st.speed_bps = self.0.bytes_window.swap(0, Ordering::Relaxed);
+            if st.speed_bps > 0 {
+                let (n, now) = (st.speed_bps, now_ms());
+                st.stats.add_bytes(n, now.max(0) as u64);
+                st.stats_dirty = true;
+                if now - st.stats_saved_at >= STATS_SAVE_MS {
+                    st.dirty = true;
+                }
+            }
             for j in st.jobs.iter_mut() {
                 j.speed_bps = j.bytes_window;
                 j.bytes_window = 0;
@@ -3460,15 +3486,21 @@ impl Engine {
     // ------------------------------------------------------------ Persistenz
     pub async fn save_now(&self) -> bool {
         let _g = self.0.save_lock.lock().await;
-        let (queue, history) = self.with(|st| {
+        let (queue, history, stats) = self.with(|st| {
             st.dirty = false;
             st.last_save = now_ms();
-            (st.snapshot_queue(), serde_json::to_value(&st.history).unwrap_or(Value::Array(vec![])))
+            let stats = std::mem::take(&mut st.stats_dirty).then(|| st.stats.to_value());
+            (st.snapshot_queue(), serde_json::to_value(&st.history).unwrap_or(Value::Array(vec![])), stats)
         });
+        let had_stats = stats.is_some();
         let dir = data_dir();
         let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             write_json_atomic(&dir.join("queue.json"), &queue)?;
-            write_json_atomic(&dir.join("history.json"), &history)
+            write_json_atomic(&dir.join("history.json"), &history)?;
+            if let Some(s) = stats {
+                write_json_atomic(&dir.join("stats.json"), &s)?;
+            }
+            Ok(())
         })
         .await;
         let err = match res {
@@ -3479,6 +3511,9 @@ impl Engine {
         let saved = err.is_none();
         self.with(|st| match err {
             None => {
+                if had_stats {
+                    st.stats_saved_at = now_ms();
+                }
                 if st.save_failures > 0 {
                     let n = st.save_failures;
                     st.log("info", format!("Speichern wieder möglich (nach {n} Fehlversuchen)"), None);
@@ -3490,6 +3525,7 @@ impl Engine {
             Some(e) => {
                 // nichts verlieren: erneut versuchen (3 s, 6 s, 12 s … höchstens 60 s), nur den ersten Fehler melden
                 st.dirty = true;
+                st.stats_dirty |= had_stats;
                 st.save_backoff = if st.save_backoff == 0 { 3000 } else { (st.save_backoff * 2).min(60_000) };
                 st.save_retry_at = now_ms() + st.save_backoff;
                 if st.save_failures == 0 {
@@ -3501,11 +3537,46 @@ impl Engine {
         saved
     }
 
+    /// Download-Statistik für die API (Summe und Monate, neuester zuerst).
+    pub fn stats_view(&self) -> Value {
+        self.with(|st| st.stats.view())
+    }
+
+    /// Statistik als Datei-Inhalt (für den Export).
+    pub fn stats_value(&self) -> Value {
+        self.with(|st| st.stats.to_value())
+    }
+
+    /// Importierte Statistik übernehmen (je Monat der größere Wert).
+    pub fn import_stats(&self, s: &Stats) {
+        self.with(|st| {
+            st.stats.merge(s);
+            st.stats_dirty = true;
+            st.dirty = true;
+        });
+    }
+
     async fn load_state(&self) {
         let dir = data_dir();
         if let Some(Value::Array(h)) = nb_core::config::read_json(&dir.join("history.json")) {
             let hist: Vec<HistoryView> = h.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
             self.with(|st| st.history = hist);
+        }
+        match nb_core::config::read_json(&dir.join("stats.json")).as_ref().and_then(Stats::from_value) {
+            Some(s) => self.with(|st| st.stats = s),
+            None => {
+                // erste Statistik (Update von einer älteren Version): aus dem bisherigen Verlauf füllen
+                let hist = self.with(|st| serde_json::to_value(&st.history).ok());
+                let list = hist.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
+                let s = Stats::seed_from_history(&list, now_ms().max(0) as u64);
+                // Beginn der Aufzeichnung gleich festhalten (sonst beim nächsten Speichern)
+                let ok = write_json_atomic(&dir.join("stats.json"), &s.to_value()).is_ok();
+                self.with(|st| {
+                    st.stats = s;
+                    st.stats_dirty = !ok;
+                    st.stats_saved_at = if ok { now_ms() } else { 0 };
+                });
+            }
         }
         let Some(q) = nb_core::config::read_json(&dir.join("queue.json")) else { return };
         let Some(jobs) = q.get("jobs").and_then(Value::as_array) else { return };

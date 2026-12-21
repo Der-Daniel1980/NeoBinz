@@ -95,3 +95,16 @@ test('Datei der Rust-Ausgabe (Beispiel) lässt sich öffnen', async () => {
   const r = await applyImport(defaultConfig(), f, 'test-passwort-123', ['servers'], fakeFs);
   assert.equal(r.config.servers[0].password, 'rust-geheim');
 });
+
+test('Statistik wird mit exportiert und beim Import zurückgegeben', async () => {
+  const stats = { version: 1 as const, since: 1000, months: { '2026-11': { bytes: 5000, done: 3, failed: 1 } } };
+  const f: any = await exportSettings(cfg(), { sections: ['stats', 'post'], secrets: false, app: '0.7.0', stats });
+  assert.deepEqual(f.content.sections, ['post', 'stats']);
+  assert.deepEqual(f.content.settings.stats, stats);
+  const r = await applyImport(cfg(), f, undefined, ['stats']);
+  assert.deepEqual(r.applied, ['stats']);
+  assert.deepEqual(r.stats, stats);
+  assert.match(r.notes.join(' '), /Statistik übernommen \(1 Monat\)/);
+  const ohne = await applyImport(cfg(), f, undefined, ['post']);
+  assert.equal(ohne.stats, null);
+});

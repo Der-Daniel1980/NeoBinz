@@ -77,7 +77,12 @@ pub fn find_tools(paths: &ToolPaths, app_dir: &Path) -> FoundTools {
     let unix_extra: Vec<PathBuf> = if cfg!(windows) {
         Vec::new()
     } else {
-        ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/snap/bin"].iter().map(PathBuf::from).collect()
+        // Homebrew unter Linux (z. B. Bazzite) liegt nicht im PATH, wenn NeoBinz aus dem Menü startet
+        let mut v: Vec<PathBuf> = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/snap/bin"].iter().map(PathBuf::from).collect();
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            v.push(PathBuf::from(h).join(".linuxbrew").join("bin"));
+        }
+        v
     };
     let path = path_dirs();
 

@@ -159,7 +159,8 @@ export async function findTools(paths: ToolPaths): Promise<FoundTools> {
   const bundled = join(projectRoot(), 'tools');
   const bundledDirs = [bundled, join(bundled, 'par2'), join(bundled, '7zip'), join(bundled, '7z'), join(bundled, 'unrar')];
   const pf = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramW6432].filter((s): s is string => !!s);
-  const unixExtra = IS_WIN ? [] : ['/usr/local/bin', '/usr/bin', '/opt/homebrew/bin', '/snap/bin'];
+  // Homebrew unter Linux (z. B. Bazzite) liegt nicht im PATH, wenn NeoBinz aus dem Menü startet
+  const unixExtra = IS_WIN ? [] : ['/usr/local/bin', '/usr/bin', '/opt/homebrew/bin', '/home/linuxbrew/.linuxbrew/bin', '/snap/bin', ...(process.env.HOME ? [join(process.env.HOME, '.linuxbrew', 'bin')] : [])];
 
   async function one(configured: string, names: string[], extra: string[]): Promise<string | null> {
     const c = (configured ?? '').trim();

@@ -378,3 +378,32 @@ dialog p.path { font-family: ui-monospace, Consolas, monospace; font-size: .85re
 /* Einstellungen übertragen: Dialog */
 #dlgBody hr { border: 0; border-top: 1px solid var(--border, rgba(127,127,127,.25)); margin: .7rem 0; }
 #dlgBody .testres.err ul { margin: .3rem 0 0 1.1rem; padding: 0; }
+
+/* ---------- Statistik ---------- */
+.stat-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: .75rem; }
+.stat-tile { padding: 1rem 1.1rem; }
+.stat-label { font-size: .8rem; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+.stat-value { font-size: 1.6rem; font-weight: 700; margin-top: .2rem; font-variant-numeric: tabular-nums; }
+.stat-sub { font-size: .85rem; }
+.stat-card { padding: 1rem 1.1rem; margin-top: .9rem; }
+.stat-card h3 { margin: 0 0 .8rem; font-size: 1rem; }
+.stat-chart { position: relative; height: 220px; padding-top: 1.3rem; }
+.stat-grid { position: absolute; left: 0; right: 0; top: 1.3rem; border-top: 1px dashed var(--border); }
+.stat-max { position: absolute; top: -1.25rem; left: 0; font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.stat-cols { display: flex; height: 100%; gap: 2px; }
+.stat-col { flex: 1; display: flex; flex-direction: column; min-width: 0; cursor: default; border-radius: 6px; }
+.stat-col:hover .stat-bar, .stat-col:focus-visible .stat-bar { filter: brightness(1.12); }
+.stat-plot { flex: 1; display: flex; align-items: flex-end; justify-content: center; border-bottom: 1px solid var(--border); }
+.stat-bar { width: min(70%, 44px); background: var(--accent); border-radius: 4px 4px 0 0; }
+.stat-x { text-align: center; font-size: .75rem; color: var(--muted); padding-top: .3rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat-tip {
+  position: absolute; transform: translate(-50%, calc(-100% - 6px)); pointer-events: none; white-space: nowrap;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); box-shadow: var(--shadow);
+  border-radius: 8px; padding: .3rem .55rem; font-size: .85rem; font-variant-numeric: tabular-nums; z-index: 2;
+}
+.stat-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.stat-table th { text-align: left; font-size: .8rem; color: var(--muted); font-weight: 600; padding: .35rem .5rem; border-bottom: 1px solid var(--border); }
+.stat-table td { padding: .4rem .5rem; border-bottom: 1px solid var(--border); }
+.stat-table tr:last-child td { border-bottom: none; }
+.stat-table .num { text-align: right; }
+.stat-since { font-size: .85rem; margin-top: .9rem; }

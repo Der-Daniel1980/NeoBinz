@@ -13,9 +13,10 @@ import { promisify } from 'node:util';
 import { existsSync, statSync } from 'node:fs';
 import { normalizeConfig } from './config.ts';
 import type { Config } from './types.ts';
+import { normalizeStats, type Stats } from './stats.ts';
 
 export const SETTINGS_FORMAT = 'neobinz-settings';
-export const SECTIONS = ['servers', 'indexers', 'folders', 'post', 'tools', 'ui'] as const;
+export const SECTIONS = ['servers', 'indexers', 'folders', 'post', 'tools', 'ui', 'stats'] as const;
 export type Section = (typeof SECTIONS)[number];
 export const KDF_ITERATIONS = 600_000;
 const AAD = Buffer.from('neobinz-settings/1');
@@ -27,7 +28,7 @@ export class TransferError extends Error {
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
 
-export interface ExportOptions { sections: string[]; secrets: boolean; password?: string; app: string; now?: Date }
+export interface ExportOptions { sections: string[]; secrets: boolean; password?: string; app: string; now?: Date; /** Download-Statistik für den Bereich „stats“ */ stats?: Stats }
 
 export interface ImportPreview {
   encrypted: boolean;
@@ -48,20 +49,21 @@ function checkSections(list: unknown): Section[] {
 }
 
 /** Die gewählten Bereiche aus der Konfiguration (ohne Geheimnisse, wenn `secrets` aus ist). */
-export function pickSettings(cfg: Config, sections: Section[], secrets: boolean): Record<string, unknown> {
+export function pickSettings(cfg: Config, sections: Section[], secrets: boolean, stats?: Stats): Record<string, unknown> {
   const s: Record<string, unknown> = {};
   if (sections.includes('servers')) s.servers = cfg.servers.map((x) => ({ ...x, password: secrets ? x.password : '' }));
   if (sections.includes('indexers')) s.indexers = cfg.indexers.map((x) => ({ ...x, apiKey: secrets ? x.apiKey : '' }));
   if (sections.includes('folders')) Object.assign(s, { downloadDir: cfg.downloadDir, completeDir: cfg.completeDir, watchDir: cfg.watchDir, minFreeSpaceMB: cfg.minFreeSpaceMB });
   if (sections.includes('post')) Object.assign(s, { post: { ...cfg.post }, speedLimitBps: cfg.speedLimitBps });
   if (sections.includes('tools')) s.tools = { ...cfg.tools };
+  if (sections.includes('stats') && stats) s.stats = stats;
   if (sections.includes('ui')) s.ui = { language: cfg.ui.language, host: cfg.ui.host, port: cfg.ui.port, openWindow: cfg.ui.openWindow, apiKey: secrets ? cfg.ui.apiKey : '' };
   return s;
 }
 
 export async function exportSettings(cfg: Config, o: ExportOptions): Promise<Record<string, unknown>> {
   const sections = checkSections(o.sections);
-  const content = { sections, secrets: !!o.secrets, settings: pickSettings(cfg, sections, !!o.secrets) };
+  const content = { sections, secrets: !!o.secrets, settings: pickSettings(cfg, sections, !!o.secrets, o.stats) };
   const head = { format: SETTINGS_FORMAT, version: 1, app: o.app, exportedAt: (o.now ?? new Date()).toISOString() };
   const pw = o.password ?? '';
   if (!pw) return { ...head, encrypted: false, content };
@@ -160,7 +162,7 @@ const FOLDER_LABEL: Record<string, string> = { downloadDir: 'Download-Ordner', c
 /** Gewählte Bereiche in die aktuelle Konfiguration übernehmen. Gibt die neue Konfiguration und Hinweise zurück. */
 export async function applyImport(cur: Config, file: any, password: string | undefined, wanted: string[],
   fs: { isDir(p: string): boolean; isFile(p: string): boolean } = { isDir, isFile: (p) => existsSync(p) && !isDir(p) },
-): Promise<{ config: Config; notes: string[]; applied: Section[] }> {
+): Promise<{ config: Config; notes: string[]; applied: Section[]; stats: Stats | null }> {
   const o = await openSettingsFile(file, password);
   if (o.needPassword || !o.content) throw new TransferError(400, 'Die Datei ist verschlüsselt – bitte Passwort eingeben');
   const chosen = checkSections(wanted).filter((s) => o.content!.sections.includes(s));
@@ -223,5 +225,10 @@ export async function applyImport(cur: Config, file: any, password: string | und
     if (str(st.ui.apiKey)) base.ui.apiKey = st.ui.apiKey;
     notes.push('Oberfläche übernommen' + (st.ui.port !== undefined && st.ui.port !== cur.ui.port ? ' – neuer Port gilt nach einem Neustart' : ''));
   }
-  return { config: normalizeConfig(base, cur), notes, applied: chosen };
+  let stats: Stats | null = null;
+  if (chosen.includes('stats')) {
+    stats = normalizeStats(st.stats);
+    if (stats) { const n = Object.keys(stats.months).length; notes.push(`Statistik übernommen (${n} ${n === 1 ? "Monat" : "Monate"})`); }
+  }
+  return { config: normalizeConfig(base, cur), notes, applied: chosen, stats };
 }

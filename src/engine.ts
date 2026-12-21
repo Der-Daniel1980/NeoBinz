@@ -16,6 +16,7 @@ import { DecodePool } from './decode-pool.ts';
 import { runPostProcess, findTools } from './postprocess.ts';
 import { parsePar2File, md5First16k, isPar2File, type Par2FileEntry } from './par2.ts';
 import { sanitizeFilename, id as newId, TokenBucket, sleep, formatBytes, isWithin, isStrictlyInside, truncateUtf8, redactSecrets } from './util.ts';
+import { addBytes, addJob, emptyStats, mergeStats, normalizeStats, seedFromHistory, statsView, type Stats, type StatsView } from './stats.ts';
 import { dataDir, writeJsonAtomic, writeFileDurable, syncDir, removeStaleTmpFiles } from './config.ts';
 
 /** Einzige Quelle der Versionsnummer ist package.json (wird mit installiert). */
@@ -197,6 +198,7 @@ const WATCH_IMPORTED_MAX = 200;
 const SAVE_BACKOFF_MS = 3_000;          // Speichern: 3 s → 6 s → 12 s … höchstens 60 s
 const SAVE_BACKOFF_MAX_MS = 60_000;
 const SAVE_INTERVAL_MS = 3_000;         // der Takt speichert höchstens alle 3 s
+const STATS_SAVE_MS = 60_000;         // Statistik: geladene Bytes höchstens minütlich speichern
 /** Namensteil eines Job-Ordners vor `.<12 Hex>` in Byte (UTF-8). */
 const JOB_DIR_STEM_BYTES = 200;
 
@@ -312,6 +314,10 @@ export class Engine extends EventEmitter {
   tools: FoundTools = { par2: null, sevenZip: null, unrar: null };
   bytesWindow = 0;
   speedBps = 0;
+  /** Download-Statistik (stats.json); geladene Bytes werden höchstens minütlich gespeichert */
+  stats: Stats = emptyStats();
+  statsDirty = false;
+  statsSavedAt = 0;
   diskFree: number | null = null;
   wakers: Array<() => void> = [];
   postQueue: Job[] = [];
@@ -384,6 +390,8 @@ export class Engine extends EventEmitter {
     for (const t of this.timers) clearInterval(t);
     if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
     this.wake();
+    // noch nicht gezählte Bytes des laufenden Takts in die Statistik
+    if (this.bytesWindow > 0) { addBytes(this.stats, this.bytesWindow); this.bytesWindow = 0; this.statsDirty = true; }
     await this.saveNow();
     for (const j of this.jobs) for (const f of j.files) await this.closeFile(f);
     await this.pool.stop();
@@ -1120,6 +1128,8 @@ export class Engine extends EventEmitter {
     this.log(success ? 'info' : 'error', success ? `Fertig: ${result.message}` : `Fehlgeschlagen: ${message}`, job);
     this.history.unshift(entry);
     if (this.history.length > 500) this.history.length = 500;
+    addJob(this.stats, success);
+    this.statsDirty = true;
     this.jobs = this.jobs.filter((j) => j !== job);
     this.markWatchJobDone(job.id);
     if (success) {
@@ -1319,6 +1329,18 @@ export class Engine extends EventEmitter {
     return nid;
   }
 
+  getStats(): StatsView {
+    return statsView(this.stats);
+  }
+
+  /** Importierte Statistik übernehmen (je Monat der größere Wert). */
+  importStats(s: Stats): void {
+    this.stats = mergeStats(this.stats, s);
+    this.statsDirty = true;
+    this.dirty = true;
+    this.scheduleSave();
+  }
+
   deleteHistory(hid: string | null): void {
     const removed = hid ? this.history.filter((x) => x.id === hid) : this.history;
     for (const h of removed) fs.rm(join(dataDir(), 'nzb', `${h.id}.nzb`), { force: true }).catch(() => {});
@@ -1330,6 +1352,11 @@ export class Engine extends EventEmitter {
   tick(): void {
     this.expireDown();
     this.speedBps = this.bytesWindow;
+    if (this.bytesWindow > 0) {
+      addBytes(this.stats, this.bytesWindow);
+      this.statsDirty = true;
+      if (Date.now() - this.statsSavedAt >= STATS_SAVE_MS) this.dirty = true;
+    }
     this.bytesWindow = 0;
     for (const j of this.jobs) {
       j.speedBps = j.bytesWindow;
@@ -2039,6 +2066,11 @@ export class Engine extends EventEmitter {
     try {
       await writeJsonAtomic(join(dir, 'queue.json'), { version: 1, paused: this.paused, serverIds: this.serverIds(), jobs: queue, watchPending: this.watchPending });
       await writeJsonAtomic(join(dir, 'history.json'), this.history);
+      if (this.statsDirty) {
+        this.statsDirty = false;
+        try { await writeJsonAtomic(join(dir, 'stats.json'), this.stats); } catch (e) { this.statsDirty = true; throw e; }
+        this.statsSavedAt = Date.now();
+      }
     } catch (e: any) {
       this.dirty = true;
       this.saveBackoff = this.saveBackoff ? Math.min(this.saveBackoff * 2, SAVE_BACKOFF_MAX_MS) : SAVE_BACKOFF_MS;
@@ -2065,6 +2097,14 @@ export class Engine extends EventEmitter {
     };
     const hist = await readJson(join(dir, 'history.json'));
     if (Array.isArray(hist)) this.history = hist;
+    const st = normalizeStats(await readJson(join(dir, 'stats.json')));
+    if (st) this.stats = st;
+    else {
+      // erste Statistik (Update von einer älteren Version): aus dem bisherigen Verlauf füllen
+      this.stats = seedFromHistory(this.history);
+      // Beginn der Aufzeichnung gleich festhalten (sonst beim nächsten Speichern)
+      try { await writeJsonAtomic(join(dir, 'stats.json'), this.stats); this.statsSavedAt = Date.now(); } catch { this.statsDirty = true; }
+    }
     const q = await readJson(join(dir, 'queue.json'));
     if (!q || !Array.isArray(q.jobs)) return;
     // `tried`-Bits gehören zu Server-Positionen: andere Serverliste → Bits gelten nicht mehr

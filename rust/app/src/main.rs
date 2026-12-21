@@ -14,6 +14,7 @@ mod lock;
 mod mcp;
 mod platform;
 mod server;
+mod stats;
 mod transfer;
 mod views;
 

@@ -81,11 +81,68 @@ pub fn tidy_window_profile(profile: &Path) -> usize {
     n
 }
 
-/// Öffnet die Oberfläche als App-Fenster (Edge/Chrome/Chromium/Brave), sonst im Standardbrowser.
+/// Browser für das App-Fenster: Programm und das Browserprofil, das es benutzen soll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowBrowser {
+    pub exe: PathBuf,
+    pub profile: PathBuf,
+}
+
+/// Browser im PATH (Linux/macOS), in dieser Reihenfolge.
+#[cfg_attr(windows, allow(dead_code))]
+pub const UNIX_BROWSERS: [&str; 6] = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge", "brave-browser"];
+
+/// Browser als Flatpak (z. B. Bazzite, Fedora Silverblue, Steam Deck): App-IDs in dieser Reihenfolge.
+#[cfg_attr(windows, allow(dead_code))]
+pub const FLATPAK_BROWSERS: [&str; 5] = [
+    "com.google.Chrome",
+    "org.chromium.Chromium",
+    "com.microsoft.Edge",
+    "com.brave.Browser",
+    "io.github.ungoogled_software.ungoogled_chromium",
+];
+
+/// Sucht unter Linux/macOS einen Chromium-Browser: zuerst im PATH, dann als Flatpak
+/// (Startskript unter `flatpak/exports/bin` des Benutzers bzw. des Systems).
+/// Ein Flatpak-Browser darf in der Sandbox nicht in `~/.config/neobinz` schreiben; sein Fensterprofil
+/// liegt deshalb im eigenen Datenordner der App: `~/.var/app/<ID>/data/neobinz-fenster`.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn find_unix_browser(
+    path_dirs: &[PathBuf],
+    home: Option<&Path>,
+    data_home: Option<&Path>,
+    default_profile: &Path,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<WindowBrowser> {
+    for d in path_dirs {
+        for n in UNIX_BROWSERS {
+            let exe = d.join(n);
+            if is_file(&exe) {
+                return Some(WindowBrowser { exe, profile: default_profile.to_path_buf() });
+            }
+        }
+    }
+    let home = home?;
+    let user_data = data_home.map(Path::to_path_buf).unwrap_or_else(|| home.join(".local").join("share"));
+    let export_dirs = [user_data.join("flatpak").join("exports").join("bin"), PathBuf::from("/var/lib/flatpak/exports/bin")];
+    for id in FLATPAK_BROWSERS {
+        for d in &export_dirs {
+            let exe = d.join(id);
+            if is_file(&exe) {
+                let profile = home.join(".var").join("app").join(id).join("data").join("neobinz-fenster");
+                return Some(WindowBrowser { exe, profile });
+            }
+        }
+    }
+    None
+}
+
+/// Öffnet die Oberfläche als App-Fenster (Edge/Chrome/Chromium/Brave, unter Linux auch als Flatpak),
+/// sonst im Standardbrowser.
 pub fn open_window(url: &str, profile: &Path) {
-    let mut candidates: Vec<PathBuf> = vec![];
     #[cfg(windows)]
-    {
+    let found = {
+        let mut candidates: Vec<PathBuf> = vec![];
         for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
             if let Some(p) = std::env::var_os(var) {
                 let p = PathBuf::from(p);
@@ -95,21 +152,21 @@ pub fn open_window(url: &str, profile: &Path) {
                 candidates.push(p.join("BraveSoftware").join("Brave-Browser").join("Application").join("brave.exe"));
             }
         }
-    }
+        candidates.into_iter().find(|c| c.is_file()).map(|exe| WindowBrowser { exe, profile: profile.to_path_buf() })
+    };
     #[cfg(not(windows))]
-    {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        for d in std::env::split_paths(&path) {
-            for n in ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge", "brave-browser"] {
-                candidates.push(d.join(n));
-            }
-        }
-    }
+    let found = {
+        let path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let data_home = std::env::var_os("XDG_DATA_HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        find_unix_browser(&path, home.as_deref(), data_home.as_deref(), profile, |p| p.is_file())
+    };
     let app_url = format!("{}/?app=1", url.trim_end_matches('/'));
-    let res = match candidates.iter().find(|c| c.is_file()) {
+    let res = match found {
         Some(b) => {
-            tidy_window_profile(profile);
-            spawn_detached(b, &window_args(&app_url, profile))
+            let _ = std::fs::create_dir_all(&b.profile);
+            tidy_window_profile(&b.profile);
+            spawn_detached(&b.exe, &window_args(&app_url, &b.profile))
         }
         None if cfg!(windows) => spawn_detached("cmd.exe", &["/c".into(), "start".into(), String::new(), url.to_string()]),
         None => spawn_detached(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, &[url.to_string()]),
@@ -224,6 +281,49 @@ pub fn bring_window_to_front() -> bool {
     }
     #[cfg(not(windows))]
     false
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn exists(files: &[PathBuf]) -> impl Fn(&Path) -> bool {
+        let set: HashSet<PathBuf> = files.iter().cloned().collect();
+        move |p: &Path| set.contains(p)
+    }
+
+    #[test]
+    fn path_browser_wins_and_uses_default_profile() {
+        let (home, prof) = (PathBuf::from("/home/u"), PathBuf::from("/home/u/.config/neobinz/fenster"));
+        let files = [PathBuf::from("/usr/bin/google-chrome"), PathBuf::from("/var/lib/flatpak/exports/bin/org.chromium.Chromium")];
+        let b = find_unix_browser(&[PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")], Some(&home), None, &prof, exists(&files)).unwrap();
+        assert_eq!(b, WindowBrowser { exe: PathBuf::from("/usr/bin/google-chrome"), profile: prof });
+    }
+
+    #[test]
+    fn flatpak_system_and_user_with_profile_in_app_data() {
+        let (home, prof) = (PathBuf::from("/home/u"), PathBuf::from("/home/u/.config/neobinz/fenster"));
+        let sys = [PathBuf::from("/var/lib/flatpak/exports/bin/org.chromium.Chromium")];
+        let b = find_unix_browser(&[PathBuf::from("/usr/bin")], Some(&home), None, &prof, exists(&sys)).unwrap();
+        assert_eq!(b.exe, sys[0]);
+        assert_eq!(b.profile, home.join(".var/app/org.chromium.Chromium/data/neobinz-fenster"));
+        // Chrome des Benutzers (eigenes XDG_DATA_HOME) geht vor Chromium des Systems
+        let user = PathBuf::from("/daten/flatpak/exports/bin/com.google.Chrome");
+        let b = find_unix_browser(&[], Some(&home), Some(Path::new("/daten")), &prof, exists(&[user.clone(), sys[0].clone()])).unwrap();
+        assert_eq!(b.exe, user);
+        assert_eq!(b.profile, home.join(".var/app/com.google.Chrome/data/neobinz-fenster"));
+        let u2 = home.join(".local/share/flatpak/exports/bin/com.brave.Browser");
+        assert_eq!(find_unix_browser(&[], Some(&home), None, &prof, exists(std::slice::from_ref(&u2))).unwrap().exe, u2);
+    }
+
+    #[test]
+    fn nothing_found_or_no_home() {
+        let prof = PathBuf::from("/p");
+        assert_eq!(find_unix_browser(&[PathBuf::from("/usr/bin")], Some(Path::new("/home/u")), None, &prof, |_| false), None);
+        let sys = [PathBuf::from("/var/lib/flatpak/exports/bin/com.google.Chrome")];
+        assert_eq!(find_unix_browser(&[], None, None, &prof, exists(&sys)), None);
+    }
 }
 
 #[cfg(test)]
