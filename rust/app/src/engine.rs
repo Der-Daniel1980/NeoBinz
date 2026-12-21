@@ -262,6 +262,8 @@ struct State {
     /// überwachter Ordner: schon gemeldete Pfade, die sich nicht umbenennen ließen
     watch_warned: HashSet<PathBuf>,
     watch_pending: Vec<WatchImport>,
+    /// Quittungen aus queue.json, deren Auftrag beim Start fehlte (Markierung wird erneut übernommen)
+    watch_lost: Vec<WatchImport>,
     fx: Vec<Fx>,
 }
 
@@ -510,6 +512,19 @@ impl State {
             self.logs.pop_front();
         }
         self.emit(Event::Log(e));
+    }
+
+    /// Auftrag verlässt die Warteschlange (fertig, fehlgeschlagen, gelöscht): offene Quittungen merken sich das,
+    /// damit ein Neustart die Markierung nur archiviert und nicht erneut übernimmt.
+    fn mark_receipt_done(&mut self, jid: &str) {
+        let mut changed = false;
+        for r in self.watch_pending.iter_mut().filter(|r| r.job_id.as_deref() == Some(jid) && !r.job_done) {
+            r.job_done = true;
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+        }
     }
 
     fn job_mut(&mut self, id: &str) -> Option<&mut Job> {
@@ -1142,7 +1157,7 @@ impl State {
         }
     }
 
-    fn snapshot_queue(&self) -> Value {
+    fn snapshot_queue(&self) -> QueueFile {
         let b64 = base64::engine::general_purpose::STANDARD;
         let jobs: Vec<Value> = self
             .jobs
@@ -1176,8 +1191,20 @@ impl State {
                 })
             })
             .collect();
-        json!({ "version": 1, "paused": self.paused, "serverIds": self.tried_ids, "jobs": jobs, "watchPending": self.watch_pending })
+        QueueFile { version: 1, paused: self.paused, server_ids: self.tried_ids.clone(), jobs, watch_pending: self.watch_pending.clone() }
     }
+}
+
+/// Inhalt von queue.json. Als Struktur (nicht als `Value`) geschrieben, damit die Feldreihenfolge wie in Node
+/// bleibt, z. B. Quittungen `path, size, mtime, jobId[, jobDone]`.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueFile {
+    version: u32,
+    paused: bool,
+    server_ids: Vec<String>,
+    jobs: Vec<Value>,
+    watch_pending: Vec<WatchImport>,
 }
 
 // ======================================================================= Engine (asynchron)
@@ -1210,6 +1237,7 @@ impl Engine {
                 space_pending: false,
                 watch_warned: HashSet::new(),
                 watch_pending: Vec::new(),
+                watch_lost: Vec::new(),
                 fx: vec![],
             }),
             notify: Notify::new(),
@@ -1305,6 +1333,7 @@ impl Engine {
         std::fs::create_dir_all(data_dir().join("nzb"))?;
         // Reste abgebrochener Speichervorgänge (queue.json.<pid>.<seq>.tmp …)
         nb_core::config::cleanup_tmp_files(&data_dir());
+        nb_core::config::cleanup_tmp_files(&data_dir().join("nzb"));
         let tools = compat::find_tools(&cfg.tools, &self.0.app_dir).await;
         self.with(|st| st.tools = tools.clone());
         self.load_state().await;
@@ -2094,6 +2123,7 @@ impl Engine {
             st.history.insert(0, entry);
             st.history.truncate(500);
             st.jobs.retain(|x| x.id != jid);
+            st.mark_receipt_done(jid);
             st.dirty = true;
             Next::Done { ok, adopt, dir, delete_par2, cleanup_all, final_dir }
         });
@@ -2139,18 +2169,19 @@ impl Engine {
         let category = category.or_else(|| doc.meta_first("category").map(str::to_string));
         let jid = new_id();
         let xml_out = compat::serialize_nzb(&doc);
+        // NZB-Kopie sicher schreiben (tmp + fsync + rename + Ordner-fsync), bevor eine Quittung gespeichert wird
         let nzb_path = data_dir().join("nzb").join(format!("{jid}.nzb"));
-        if let Some(p) = nzb_path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        std::fs::write(&nzb_path, xml_out)?;
+        tokio::task::spawn_blocking(move || nb_core::config::write_file_durable(&nzb_path, xml_out.as_bytes()))
+            .await
+            .map_err(std::io::Error::other)??;
         let job = self.with(|st| st.build_job(jid.clone(), job_name, doc, password.clone(), category, now_ms(), paused));
         let job = self.start_adopt_check(job, &[]).await;
         let (count, total) = (job.files.len(), job.files.iter().map(|f| f.total_bytes).sum::<u64>());
         let batch = receipt.is_some();
         self.with(|st| {
             st.jobs.push(job);
-            if let Some(id) = receipt {
+            if let Some(mut id) = receipt {
+                id.job_id = Some(jid.clone());
                 st.watch_pending.push(id);
             }
         });
@@ -2295,6 +2326,7 @@ impl Engine {
             let pos = st.jobs.iter().position(|x| x.id == jid)?;
             let mut j = st.jobs.remove(pos);
             st.post_queue.retain(|x| x != jid);
+            st.mark_receipt_done(jid);
             for f in j.files.iter_mut() {
                 f.handle = None;
             }
@@ -2538,7 +2570,9 @@ impl Engine {
         if dir.is_empty() {
             return;
         }
+        let dir = PathBuf::from(dir);
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let mut added = 0usize;
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !e.file_type().map(|t| t.is_file()).unwrap_or(false) || !name.to_lowercase().ends_with(".nzb") {
@@ -2552,80 +2586,161 @@ impl Engine {
             // Zuerst umbenennen, dann importieren: so wird jede NZB genau einmal übernommen,
             // auch wenn sich die Datei hinterher nicht als „hinzugefügt“ markieren lässt.
             let claimed = if name.len() > 237 {
-                let folder = Path::new(&dir).join(".neobinz-import");
-                if std::fs::create_dir_all(&folder).is_err() || folder.is_symlink() {
-                    self.log("warn", "Importordner nicht verfügbar");
+                let folder = dir.join(WATCH_LONG_DIR);
+                if let Err(err) = ensure_import_dir(&folder) {
+                    self.warn_rename_once(&p, &name, &err);
                     continue;
                 }
                 folder.join(&name)
             } else {
                 PathBuf::from(format!("{}.wird-hinzugefuegt", p.display()))
             };
-            if claimed.try_exists().unwrap_or(true) {
+            if claimed.symlink_metadata().is_ok() && !self.clear_stale_marker(&p, &claimed, &name).await {
                 continue;
             }
             if let Err(err) = std::fs::rename(&p, &claimed) {
-                let first = self.with(|st| st.watch_warned.insert(p.clone()));
-                if first {
-                    self.log("warn", format!("Überwachter Ordner: {name}: kann nicht umbenannt werden ({err}) – NZB wird nicht übernommen"));
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    self.warn_rename_once(&p, &name, &err);
                 }
                 continue;
             }
-            self.with(|st| st.watch_warned.remove(&p));
-            self.import_claimed(&p, &claimed, &name).await;
+            self.with(|st| {
+                st.watch_warned.remove(&p);
+                st.watch_warned.remove(&claimed);
+            });
+            if self.import_claimed(&p, &claimed, &name, false).await {
+                added += 1;
+            }
         }
-        self.commit_imports(Path::new(&dir)).await;
+        self.commit_imports(&dir, added).await;
+        remove_import_dir_if_empty(&dir);
     }
 
-    /// Importiert eine schon in `….nzb.wird-hinzugefuegt` umbenannte NZB und markiert sie danach als
-    /// `….nzb.hinzugefuegt` bzw. bei einem Fehler `….nzb.fehler`.
-    async fn import_claimed(&self, orig: &Path, claimed: &Path, name: &str) {
-        let Some(id) = watch_import_id(claimed) else { return };
-        if self.with(|st| st.watch_pending.contains(&id)) {
-            return;
+    fn warn_rename_once(&self, p: &Path, name: &str, err: &dyn std::fmt::Display) {
+        if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
+            self.log("warn", format!("Überwachter Ordner: {name}: kann nicht umbenannt werden ({err}) – NZB wird nicht übernommen"));
+        }
+    }
+
+    /// Eine neue `x.nzb` trifft auf eine vorhandene Markierung. `true`: Markierung ist weg, die neue Datei
+    /// kann übernommen werden.
+    async fn clear_stale_marker(&self, p: &Path, claimed: &Path, name: &str) -> bool {
+        // a) gehört zur laufenden Übernahme: in diesem Durchgang still überspringen
+        let key = claimed.to_string_lossy();
+        if self.with(|st| st.watch_pending.iter().any(|r| r.path == key)) {
+            return false;
+        }
+        // b) schon übernommen (watch-imported.json): erst die Markierung archivieren
+        if claimed.symlink_metadata().is_ok_and(|m| m.is_file())
+            && let Some(id) = watch_import_id(claimed)
+            && load_watch_imports().iter().any(|x| x.same_file(&id))
+            && archive_watch_async(claimed, p, "hinzugefuegt", true).await.is_ok()
+        {
+            sync_watch_dirs(p.parent().unwrap_or(Path::new("."))).await;
+            forget_watch_import(&id);
+            return true;
+        }
+        // c) sonst einmal je Pfad warnen; der nächste Start stellt die Markierung ohnehin wieder her
+        if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
+            let cn = file_name_of(claimed);
+            self.log("warn", format!("Überwachter Ordner: {name}: frühere Übernahme liegt noch als {cn} – neue Datei wird übersprungen"));
+        }
+        false
+    }
+
+    /// Importiert eine schon in `….nzb.wird-hinzugefuegt` (bzw. `.neobinz-import/…`) umbenannte NZB.
+    /// Archiviert wird erst in [`Self::commit_imports`] nach dem Speichern; bei einem Fehler gleich als `….nzb.fehler`.
+    /// `true`, wenn ein neuer Auftrag angelegt wurde.
+    /// `startup`: nur aus [`Self::recover_watch_dir`] für Markierungen, die schon vor diesem Start da waren.
+    async fn import_claimed(&self, orig: &Path, claimed: &Path, name: &str, startup: bool) -> bool {
+        if !claimed.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let Some(id) = watch_import_id(claimed) else { return false };
+        // gleiche Datei schon unterwegs. Beim Start gilt eine Quittung mit bekanntem Auftrag aus queue.json schon bei
+        // gleichem Pfad (weicht die Markierung ab, behandelt commit_imports sie wie B3: nicht archivieren, nicht erneut
+        // übernehmen). In normalen Durchgängen zählen immer Pfad, Größe und mtime – eine neue gleichnamige NZB wird übernommen.
+        if self.with(|st| {
+            st.watch_pending.iter().any(|r| r.same_file(&id) || (startup && r.restored && r.job_id.is_some() && r.path == id.path))
+        }) {
+            return false;
+        }
+        let key = claimed.to_string_lossy();
+        let lost = self.with(|st| {
+            let n = st.watch_lost.len();
+            st.watch_lost.retain(|r| r.path != key);
+            n != st.watch_lost.len()
+        });
+        if lost {
+            self.log("info", format!("Überwachter Ordner: {name}: Auftrag fehlte nach Neustart – wird erneut übernommen"));
         }
         let res = match std::fs::read(claimed) {
             Ok(b) => self.enqueue(&String::from_utf8_lossy(&b), name, None, None, None, false, Some(id)).await,
             Err(e) => Err(AppError::from(e)),
         };
-        if let Err(err) = res {
-            self.log("error", format!("Überwachter Ordner: {name}: {err}"));
-            let _ = archive_watch(claimed, orig, "fehler");
+        match res {
+            Ok(_) => true,
+            Err(err) => {
+                self.log("error", format!("Überwachter Ordner: {name}: {err}"));
+                if let Err(e) = archive_watch_async(claimed, orig, "fehler", false).await
+                    && self.with(|st| st.watch_warned.insert(claimed.to_path_buf()))
+                {
+                    self.log("warn", format!("Überwachter Ordner: {name}: konnte nicht als .fehler abgelegt werden ({e})"));
+                }
+                false
+            }
         }
     }
 
     // Auftrag und Quittung stehen im selben Snapshot. Erst danach die Quelle archivieren.
-    async fn commit_imports(&self, dir: &Path) {
+    async fn commit_imports(&self, dir: &Path, added: usize) {
+        if added > 0 {
+            // eine Platzprüfung für alle neuen Aufträge des Durchgangs
+            self.evaluate_space(None).await;
+            if test_fast() {
+                self.log("info", format!("Testmodus: gebündelte Platzprüfung für {added} Aufträge aus dem überwachten Ordner"));
+            }
+        }
         let pending = self.with(|st| st.watch_pending.clone());
         if pending.is_empty() {
             return;
         }
-        self.evaluate_space(None).await;
-        if !self.save_now().await {
+        // Speicher-Backoff aktiv: nicht selbst speichern; archiviert wird nach dem nächsten erfolgreichen Speichern
+        let backoff = self.with(|st| st.save_failures > 0 && now_ms() < st.save_retry_at);
+        if backoff || !self.save_now().await {
             return;
         }
-        let long = dir.join(".neobinz-import");
-        for id in &pending {
-            let p = Path::new(&id.path);
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-            let orig = if p.parent() == Some(long.as_path()) && !long.is_symlink() {
-                name
-            } else if p.parent() == Some(dir) {
-                let Some(n) = name.strip_suffix(".wird-hinzugefuegt") else { continue };
-                n
-            } else {
-                continue;
-            };
-            if !orig.to_lowercase().ends_with(".nzb") || p.is_symlink() || watch_import_id(p).as_ref() != Some(id) {
+        for r in &pending {
+            let p = Path::new(&r.path);
+            let Some(orig) = watch_orig_name(dir, p) else { continue };
+            // Markierung inzwischen weg: Quittung still entfernen
+            if !p.symlink_metadata().is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            if let Err(e) = archive_watch(p, &dir.join(orig), "hinzugefuegt") {
+            let Some(cur) = watch_import_id(p) else { continue };
+            let marker = file_name_of(p);
+            if !cur.same_file(r) {
+                // eine andere Quittung für genau diese Datei (Neustart nach Absturz) erledigt das Archivieren
+                if pending.iter().any(|o| !std::ptr::eq(o, r) && o.same_file(&cur)) {
+                    continue;
+                }
+                // verändert (z. B. Sync-Tool): nicht archivieren, aber auch nicht beim Neustart erneut übernehmen
                 remember_watch_import(p);
-                self.log("warn", format!("Überwachter Ordner: {orig}: übernommen, aber nicht umbenannt ({e}) – bleibt als {name} liegen"));
+                if self.with(|st| st.watch_warned.insert(p.to_path_buf())) {
+                    self.log("warn", format!("Überwachter Ordner: {orig}: wurde während der Übernahme verändert – bleibt als {marker} liegen"));
+                }
+                continue;
+            }
+            // aus einem früheren Lauf (queue.json): ein schon vorhandenes identisches Archiv zählt als erledigt
+            if let Err(e) = archive_watch_async(p, &dir.join(&orig), "hinzugefuegt", r.restored).await {
+                remember_watch_import(p);
+                self.log("warn", format!("Überwachter Ordner: {orig}: übernommen, aber nicht umbenannt ({e}) – bleibt als {marker} liegen"));
             }
         }
+        // erst Ordner sichern (Link/rename und Löschen der Markierung), dann die Quittungen entfernen
+        sync_watch_dirs(dir).await;
         self.with(|st| {
-            st.watch_pending.clear();
+            st.watch_pending.retain(|r| !pending.iter().any(|p| p.same_file(r) && p.job_id == r.job_id));
             st.dirty = true;
         });
     }
@@ -2635,9 +2750,16 @@ impl Engine {
         const SUFFIX: &str = ".wird-hinzugefuegt";
         let dir = self.config().watch_dir;
         if dir.is_empty() {
+            self.with(|st| st.watch_lost.clear());
             return;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let dir = PathBuf::from(dir);
+        // Reste eines abgebrochenen Kopier-Fallbacks (`<ziel>.neobinz-tmp`, `.<12 Hex>.neobinz-tmp`)
+        remove_archive_tmp_files(&dir);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            self.with(|st| st.watch_lost.clear());
+            return;
+        };
         let imported = load_watch_imports();
         let mut found: Vec<(PathBuf, String)> = vec![];
         for e in rd.flatten() {
@@ -2649,28 +2771,37 @@ impl Engine {
             // schon importiert, nur das Umbenennen hatte nicht geklappt
             let p = e.path();
             if let Some(id) = watch_import_id(&p)
-                && imported.contains(&id)
+                && imported.iter().any(|x| x.same_file(&id))
             {
                 continue;
             }
             found.push((p, orig.to_string()));
         }
-        let long = Path::new(&dir).join(".neobinz-import");
-        if !long.is_symlink() && let Ok(entries) = std::fs::read_dir(&long) {
+        let long = dir.join(WATCH_LONG_DIR);
+        if long.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && let Ok(entries) = std::fs::read_dir(&long)
+        {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if e.file_type().is_ok_and(|t| t.is_file()) && name.to_lowercase().ends_with(".nzb")
-                    && !watch_import_id(&e.path()).is_some_and(|id| imported.contains(&id)) {
+                if e.file_type().is_ok_and(|t| t.is_file())
+                    && name.to_lowercase().ends_with(".nzb")
+                    && !watch_import_id(&e.path()).is_some_and(|id| imported.iter().any(|x| x.same_file(&id)))
+                {
                     found.push((e.path(), name));
                 }
             }
         }
         found.sort();
+        let mut added = 0usize;
         for (claimed, orig_name) in found {
-            let orig = Path::new(&dir).join(&orig_name);
-            self.import_claimed(&orig, &claimed, &orig_name).await;
+            let orig = dir.join(&orig_name);
+            if self.import_claimed(&orig, &claimed, &orig_name, true).await {
+                added += 1;
+            }
         }
-        self.commit_imports(Path::new(&dir)).await;
+        self.with(|st| st.watch_lost.clear());
+        self.commit_imports(&dir, added).await;
+        remove_import_dir_if_empty(&dir);
     }
 
     // ------------------------------------------------------------ Vorhandene Dateien übernehmen
@@ -3205,7 +3336,6 @@ impl Engine {
         }
         let Some(q) = nb_core::config::read_json(&dir.join("queue.json")) else { return };
         let Some(jobs) = q.get("jobs").and_then(Value::as_array) else { return };
-        self.with(|st| st.watch_pending = serde_json::from_value(q["watchPending"].clone()).unwrap_or_default());
         let all_dirs: Vec<PathBuf> = jobs.iter().filter_map(|j| j.get("dir").and_then(Value::as_str)).map(PathBuf::from).collect();
         let b64 = base64::engine::general_purpose::STANDARD;
         // tried-Bits gehören zur gespeicherten Serverliste; passt sie nicht (mehr), werden sie verworfen
@@ -3222,6 +3352,24 @@ impl Engine {
         if q.get("paused").and_then(Value::as_bool) == Some(true) {
             self.with(|st| st.paused = true);
         }
+        // Quittungen gelten nur, wenn ihr Auftrag geladen wurde; ohne `jobId` (0.6.2) wie bisher immer
+        let receipts: Vec<WatchImport> = q
+            .get("watchPending")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(WatchImport::from_receipt).collect())
+            .unwrap_or_default();
+        self.with(|st| {
+            for mut r in receipts {
+                let known = r.job_done
+                    || r.job_id.as_ref().is_none_or(|id| st.jobs.iter().any(|j| &j.id == id) || st.history.iter().any(|h| &h.id == id));
+                if known {
+                    r.restored = true;
+                    st.watch_pending.push(r);
+                } else {
+                    st.watch_lost.push(r);
+                }
+            }
+        });
     }
 
     async fn restore_job(&self, sj: &Value, dir: &Path, all_dirs: &[PathBuf], b64: &base64::engine::GeneralPurpose, reset_tried: bool) -> AResult<()> {
@@ -3390,33 +3538,247 @@ mod tests {
     }
 }
 
-// Exklusiv anlegen, auch auf Dateisystemen ohne Hardlinks.
-fn archive_watch(source: &Path, orig: &Path, suffix: &str) -> std::io::Result<()> {
-    use std::fs::{File, OpenOptions};
-    let name = orig.file_name().unwrap_or_default().to_string_lossy();
-    let base = truncate_utf8(&name, 238);
-    for i in 0..10 {
-        let number = if i == 0 { String::new() } else { format!(".{i}") };
-        let target = orig.with_file_name(format!("{base}.{suffix}{number}"));
-        if std::fs::hard_link(source, &target).is_err() {
-            if target.try_exists()? { continue; }
-            let mut input = File::open(source)?;
-            let mut out = OpenOptions::new().create_new(true).write(true).open(&target)?;
+/// Unterordner des überwachten Ordners für Markierungen zu langer Namen.
+const WATCH_LONG_DIR: &str = ".neobinz-import";
+/// Archivnamen: höchstens so viele Versuche und höchstens diese Nummer, danach ein Fehler.
+const ARCHIVE_TRIES: u64 = 10_000;
+const ARCHIVE_MAX_NUM: u64 = 99_999;
+/// Größer gilt ein vorhandenes Archiv nie als „identisch“.
+const ARCHIVE_SAME_MAX: u64 = 64 * 1024 * 1024;
+/// Höchstlänge eines Dateinamens in Byte.
+const NAME_MAX: usize = 255;
+
+fn file_name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// `.neobinz-import` anlegen bzw. prüfen: muss ein echter Ordner sein (kein Symlink, keine Datei).
+fn ensure_import_dir(folder: &Path) -> std::io::Result<()> {
+    let unavailable = || std::io::Error::other("Importordner nicht verfügbar");
+    match folder.symlink_metadata() {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(unavailable()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(folder) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if folder.symlink_metadata().is_ok_and(|m| m.is_dir()) { Ok(()) } else { Err(unavailable()) }
+            }
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// fsync des überwachten Ordners und ggf. `.neobinz-import` (nicht unter Windows, Fehler ignoriert).
+async fn sync_watch_dirs(dir: &Path) {
+    let dir = dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        nb_core::config::sync_dir(&dir);
+        let long = dir.join(WATCH_LONG_DIR);
+        if long.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            nb_core::config::sync_dir(&long);
+        }
+    })
+    .await;
+}
+
+/// Beim Start: gewöhnliche Dateien `*.neobinz-tmp` im überwachten Ordner löschen (keine Ordner, keine Symlinks,
+/// nicht rekursiv). Gibt die Anzahl zurück.
+fn remove_archive_tmp_files(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.file_name().to_string_lossy().ends_with(".neobinz-tmp"))
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
+/// Leeren `.neobinz-import` am Ende eines Durchgangs entfernen (nur rmdir, nie rekursiv).
+fn remove_import_dir_if_empty(dir: &Path) {
+    let long = dir.join(WATCH_LONG_DIR);
+    if long.symlink_metadata().is_ok_and(|m| m.is_dir()) && std::fs::read_dir(&long).is_ok_and(|mut r| r.next().is_none()) {
+        let _ = std::fs::remove_dir(&long);
+    }
+}
+
+/// Ursprünglicher Name `x.nzb` zu einer Markierung im überwachten Ordner `dir`
+/// (`x.nzb.wird-hinzugefuegt` bzw. `.neobinz-import/x.nzb`).
+fn watch_orig_name(dir: &Path, p: &Path) -> Option<String> {
+    let name = p.file_name()?.to_str()?;
+    let parent = p.parent()?;
+    let long = dir.join(WATCH_LONG_DIR);
+    let orig = if parent == long {
+        if !long.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+        name
+    } else if parent == dir {
+        name.strip_suffix(".wird-hinzugefuegt")?
+    } else {
+        return None;
+    };
+    orig.to_lowercase().ends_with(".nzb").then(|| orig.to_string())
+}
+
+/// Grundname der Archive zu `name` (`x.nzb`): Ist `<name>.<suffix>.99999` länger als 255 Byte, wird nur der
+/// Teil vor `.nzb` gekürzt (an Zeichengrenzen), die Endung bleibt.
+fn archive_base(name: &str, suffix: &str) -> String {
+    let reserve = 1 + suffix.len() + 6; // ".hinzugefuegt.99999"
+    if name.len() + reserve <= NAME_MAX {
+        return name.to_string();
+    }
+    let b = name.as_bytes();
+    // die letzten 4 Byte sind ASCII („.nzb“), also eine Zeichengrenze
+    let (stem, ext) = if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".nzb") { name.split_at(name.len() - 4) } else { (name, "") };
+    format!("{}{ext}", truncate_utf8(stem, NAME_MAX.saturating_sub(reserve + ext.len())))
+}
+
+/// Ist `b` schon eine Kopie von `a`: dieselbe Datei (Unix: dev + ino) oder gleiche Größe und gleiche Bytes (höchstens 64 MB)?
+fn same_content(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (a.metadata(), b.symlink_metadata()) else { return false };
+    if !ma.is_file() || !mb.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() && ma.ino() != 0 {
+            return true;
+        }
+    }
+    if ma.len() != mb.len() || ma.len() > ARCHIVE_SAME_MAX {
+        return false;
+    }
+    matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Archiviert die Markierung `source` als `<orig>.<suffix>`, sonst `.1`, `.2` … ohne je ein vorhandenes Archiv
+/// zu überschreiben. Liest den Ordner einmal und beginnt bei der kleinsten freien Nummer; höchstens 10 000
+/// Versuche und Nummer ≤ 99 999. `recover` (Markierung aus einem früheren Lauf): ein schon vorhandenes,
+/// identisches Archiv (Absturz zwischen Link und Löschen) zählt als erledigt, dann wird nur die Quelle gelöscht.
+/// Ohne `recover` bekommt jede Übernahme ihr eigenes Archiv, auch bei gleichem Inhalt.
+fn archive_watch(source: &Path, orig: &Path, suffix: &str, recover: bool) -> std::io::Result<PathBuf> {
+    archive_watch_with(source, orig, suffix, recover, &|a, b| std::fs::hard_link(a, b))
+}
+
+type LinkFn = dyn Fn(&Path, &Path) -> std::io::Result<()>;
+
+fn archive_watch_with(source: &Path, orig: &Path, suffix: &str, recover: bool, link: &LinkFn) -> std::io::Result<PathBuf> {
+    let dir = orig.parent().unwrap_or(Path::new("."));
+    let prefix = format!("{}.{suffix}", archive_base(&file_name_of(orig), suffix));
+    let name_for = |n: u64| if n == 0 { prefix.clone() } else { format!("{prefix}.{n}") };
+    let names: HashSet<String> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    let done = |t: &Path| -> std::io::Result<Option<PathBuf>> {
+        if recover && same_content(source, t) {
+            std::fs::remove_file(source)?;
+            return Ok(Some(t.to_path_buf()));
+        }
+        Ok(None)
+    };
+    let mut n = 0u64;
+    while n <= ARCHIVE_MAX_NUM && names.contains(&name_for(n)) {
+        if let Some(t) = done(&dir.join(name_for(n)))? {
+            return Ok(t);
+        }
+        n += 1;
+    }
+    let mut tries = 0u64;
+    while tries < ARCHIVE_TRIES && n <= ARCHIVE_MAX_NUM {
+        let nm = name_for(n);
+        let target = dir.join(&nm);
+        if !names.contains(&nm) && place_exclusive(source, &target, link)? {
+            std::fs::remove_file(source)?;
+            return Ok(target);
+        }
+        if let Some(t) = done(&target)? {
+            return Ok(t);
+        }
+        tries += 1;
+        n += 1;
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Alle Ausweichnamen belegt"))
+}
+
+/// Legt `target` als Kopie von `source` an, ohne zu überschreiben. `false`: Name schon belegt.
+/// Erst Hardlink; geht das nicht, über `<ziel>.neobinz-tmp` (mit fsync) und von dort per Hardlink bzw.
+/// „existiert nicht“ + rename an den Zielnamen. Die tmp-Datei bleibt nie liegen.
+fn place_exclusive(source: &Path, target: &Path, link: &LinkFn) -> std::io::Result<bool> {
+    let exists = |p: &Path| match p.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    if link(source, target).is_ok() {
+        return Ok(true);
+    }
+    if exists(target)? {
+        return Ok(false);
+    }
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let tn = format!("{}.neobinz-tmp", file_name_of(target));
+    // passt `<ziel>.neobinz-tmp` nicht in 255 Byte: versteckter Zufallsname im selben Ordner
+    let tmp = dir.join(if tn.len() <= NAME_MAX { tn } else { format!(".{}.neobinz-tmp", new_id()) });
+    let res = (|| -> std::io::Result<bool> {
+        {
+            let mut input = std::fs::File::open(source)?;
+            let mut out = std::fs::File::create(&tmp)?;
             std::io::copy(&mut input, &mut out)?;
             out.sync_all()?;
         }
-        return std::fs::remove_file(source);
-    }
-    Err(std::io::ErrorKind::AlreadyExists.into())
+        if link(&tmp, target).is_ok() {
+            return Ok(true);
+        }
+        if exists(target)? {
+            return Ok(false);
+        }
+        std::fs::rename(&tmp, target)?;
+        Ok(true)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
-/// Eintrag in `watch-imported.json`: Pfad, Größe und mtime (ms) einer `.wird-hinzugefuegt`-Datei,
-/// die schon importiert ist, sich aber nicht umbenennen ließ.
+/// [`archive_watch`] ohne den Async-Thread zu blockieren.
+async fn archive_watch_async(source: &Path, orig: &Path, suffix: &'static str, recover: bool) -> std::io::Result<PathBuf> {
+    let (s, o) = (source.to_path_buf(), orig.to_path_buf());
+    tokio::task::spawn_blocking(move || archive_watch(&s, &o, suffix, recover)).await.map_err(std::io::Error::other)?
+}
+
+/// Quittung in queue.json (`watchPending`: Pfad, Größe, mtime, jobId) bzw. Eintrag in `watch-imported.json`
+/// (ohne jobId): Pfad, Größe und mtime (ms, abgerundet) einer Markierung.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct WatchImport {
     path: String,
     size: u64,
     mtime: i64,
+    #[serde(rename = "jobId", default, skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+    /// Auftrag hat die Warteschlange schon verlassen (fertig, fehlgeschlagen, gelöscht); nur geschrieben, wenn wahr
+    #[serde(rename = "jobDone", default, skip_serializing_if = "std::ops::Not::not")]
+    job_done: bool,
+    /// beim Start aus queue.json geladen (Archivieren mit Identitätsprüfung)
+    #[serde(skip)]
+    restored: bool,
+}
+
+impl WatchImport {
+    /// Quittung aus queue.json: `path` Text, `size`/`mtime` Zahlen, `jobId` wahlweise.
+    fn from_receipt(v: &Value) -> Option<WatchImport> {
+        Some(WatchImport {
+            path: v.get("path")?.as_str()?.to_string(),
+            size: v.get("size")?.as_u64()?,
+            mtime: v.get("mtime")?.as_i64()?,
+            job_id: v.get("jobId").and_then(Value::as_str).map(str::to_string),
+            job_done: v.get("jobDone").and_then(Value::as_bool).unwrap_or(false),
+            restored: false,
+        })
+    }
+
+    /// gleiche Datei: gleicher Pfad, gleiche Größe, gleiche mtime
+    fn same_file(&self, o: &WatchImport) -> bool {
+        self.path == o.path && self.size == o.size && self.mtime == o.mtime
+    }
 }
 
 const WATCH_IMPORTS_MAX: usize = 200;
@@ -3425,14 +3787,33 @@ fn watch_imports_path() -> PathBuf {
     data_dir().join("watch-imported.json")
 }
 
-fn watch_import_id(p: &Path) -> Option<WatchImport> {
-    let m = std::fs::metadata(p).ok()?;
-    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-    Some(WatchImport { path: p.to_string_lossy().into_owned(), size: m.len(), mtime })
+/// mtime in ganzen Millisekunden, abgerundet aus Nanosekunden (wie Node: `Number(mtimeNs / 1_000_000n)`).
+fn mtime_ms(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Pfad, Größe und mtime einer Markierung, ohne Symlinks zu folgen.
+fn watch_import_id(p: &Path) -> Option<WatchImport> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    let mtime = mtime_ms(m.modified().ok()?);
+    Some(WatchImport { path: p.to_string_lossy().into_owned(), size: m.len(), mtime, job_id: None, job_done: false, restored: false })
+}
+
+/// Einträge aus watch-imported.json; ungültige Einträge fallen einzeln heraus (wie in Node).
 fn load_watch_imports() -> Vec<WatchImport> {
-    nb_core::config::read_json(&watch_imports_path()).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    parse_watch_imports(nb_core::config::read_json(&watch_imports_path()))
+}
+
+fn parse_watch_imports(v: Option<Value>) -> Vec<WatchImport> {
+    let Some(Value::Array(a)) = v else { return vec![] };
+    a.iter()
+        .filter_map(WatchImport::from_receipt)
+        .map(|mut x| {
+            x.job_id = None;
+            x.job_done = false;
+            x
+        })
+        .collect()
 }
 
 /// Neuen Eintrag anhängen (höchstens 200, die ältesten fliegen zuerst raus), atomar geschrieben.
@@ -3440,6 +3821,16 @@ fn remember_watch_import(p: &Path) {
     let Some(id) = watch_import_id(p) else { return };
     let list = push_watch_import(load_watch_imports(), id);
     let _ = write_json_atomic(&watch_imports_path(), &list);
+}
+
+/// Eintrag entfernen, nachdem die Markierung doch noch archiviert wurde.
+fn forget_watch_import(id: &WatchImport) {
+    let mut list = load_watch_imports();
+    let n = list.len();
+    list.retain(|x| !x.same_file(id));
+    if list.len() != n {
+        let _ = write_json_atomic(&watch_imports_path(), &list);
+    }
 }
 
 fn push_watch_import(mut list: Vec<WatchImport>, id: WatchImport) -> Vec<WatchImport> {
@@ -3459,13 +3850,13 @@ mod watch_import_tests {
     fn hoechstens_200_aelteste_zuerst_raus() {
         let mut l = vec![];
         for i in 0..205u64 {
-            l = push_watch_import(l, WatchImport { path: format!("/w/{i}.nzb.wird-hinzugefuegt"), size: i, mtime: 1 });
+            l = push_watch_import(l, WatchImport { path: format!("/w/{i}.nzb.wird-hinzugefuegt"), size: i, mtime: 1, job_id: None, job_done: false, restored: false });
         }
         assert_eq!(l.len(), 200);
         assert_eq!(l[0].size, 5);
         assert_eq!(l[199].size, 204);
         // gleicher Pfad wird ersetzt, nicht doppelt geführt
-        l = push_watch_import(l, WatchImport { path: "/w/100.nzb.wird-hinzugefuegt".into(), size: 7, mtime: 2 });
+        l = push_watch_import(l, WatchImport { path: "/w/100.nzb.wird-hinzugefuegt".into(), size: 7, mtime: 2, job_id: None, job_done: false, restored: false });
         assert_eq!(l.len(), 200);
         assert_eq!(l.iter().filter(|x| x.path.ends_with("/100.nzb.wird-hinzugefuegt")).count(), 1);
         assert_eq!(l[199].size, 7);
@@ -3561,5 +3952,247 @@ mod job_suffix_tests {
         assert_eq!(super::strip_job_suffix("Train Sim.0e6bbc614b66"), "Train Sim");
         assert_eq!(super::strip_job_suffix("Movie.2020.Remastered"), "Movie.2020.Remastered");
         assert_eq!(super::strip_job_suffix("Größe.0e6bbc614b6z"), "Größe.0e6bbc614b6z");
+    }
+}
+
+#[cfg(test)]
+mod archive_watch_tests {
+    use super::*;
+
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn ohne_grenze_von_zehn_und_nie_ueberschreiben() {
+        let d = tempfile::tempdir().unwrap();
+        let orig = d.path().join("latest.nzb");
+        std::fs::write(d.path().join("latest.nzb.hinzugefuegt"), "alt").unwrap();
+        for i in 1..=11 {
+            std::fs::create_dir(d.path().join(format!("latest.nzb.hinzugefuegt.{i}"))).unwrap();
+        }
+        let m = d.path().join("latest.nzb.wird-hinzugefuegt");
+        std::fs::write(&m, "neu").unwrap();
+        let t = archive_watch(&m, &orig, "hinzugefuegt", false).unwrap();
+        assert_eq!(file_name_of(&t), "latest.nzb.hinzugefuegt.12");
+        assert_eq!(std::fs::read_to_string(&t).unwrap(), "neu");
+        assert_eq!(std::fs::read_to_string(d.path().join("latest.nzb.hinzugefuegt")).unwrap(), "alt");
+        assert!(!m.exists());
+        // Lücke: kleinste freie Nummer
+        std::fs::remove_dir(d.path().join("latest.nzb.hinzugefuegt.3")).unwrap();
+        std::fs::write(&m, "neu2").unwrap();
+        assert_eq!(file_name_of(&archive_watch(&m, &orig, "hinzugefuegt", false).unwrap()), "latest.nzb.hinzugefuegt.3");
+        // .fehler genauso
+        std::fs::write(&m, "x").unwrap();
+        assert_eq!(file_name_of(&archive_watch(&m, &orig, "fehler", false).unwrap()), "latest.nzb.fehler");
+        std::fs::write(&m, "y").unwrap();
+        assert_eq!(file_name_of(&archive_watch(&m, &orig, "fehler", false).unwrap()), "latest.nzb.fehler.1");
+    }
+
+    #[test]
+    fn dreizehn_mal_gleicher_inhalt_dreizehn_archive() {
+        let d = tempfile::tempdir().unwrap();
+        let orig = d.path().join("latest.nzb");
+        let m = d.path().join("latest.nzb.wird-hinzugefuegt");
+        for _ in 0..13 {
+            std::fs::write(&m, "gleich").unwrap();
+            archive_watch(&m, &orig, "hinzugefuegt", false).unwrap();
+        }
+        let n = names(d.path());
+        assert_eq!(n.len(), 13, "{n:?}");
+        assert!(n.contains(&"latest.nzb.hinzugefuegt.12".to_string()));
+    }
+
+    #[test]
+    fn identisches_archiv_nach_absturz_kein_punkt_eins() {
+        let d = tempfile::tempdir().unwrap();
+        let orig = d.path().join("x.nzb");
+        let m = d.path().join("x.nzb.wird-hinzugefuegt");
+        std::fs::write(d.path().join("x.nzb.hinzugefuegt"), "inhalt").unwrap();
+        std::fs::write(&m, "inhalt").unwrap();
+        assert_eq!(file_name_of(&archive_watch(&m, &orig, "hinzugefuegt", true).unwrap()), "x.nzb.hinzugefuegt");
+        assert_eq!(names(d.path()), ["x.nzb.hinzugefuegt"]);
+        // anderer Inhalt: neues Archiv
+        std::fs::write(&m, "anders").unwrap();
+        assert_eq!(file_name_of(&archive_watch(&m, &orig, "hinzugefuegt", true).unwrap()), "x.nzb.hinzugefuegt.1");
+        // dieselbe Datei (Hardlink) zählt auch
+        std::fs::hard_link(d.path().join("x.nzb.hinzugefuegt.1"), &m).unwrap();
+        assert_eq!(file_name_of(&archive_watch(&m, &orig, "hinzugefuegt", true).unwrap()), "x.nzb.hinzugefuegt.1");
+        assert_eq!(names(d.path()), ["x.nzb.hinzugefuegt", "x.nzb.hinzugefuegt.1"]);
+        // neue Übernahme (ohne recover) mit gleichem Inhalt: eigenes Archiv
+        std::fs::write(&m, "inhalt").unwrap();
+        assert_eq!(file_name_of(&archive_watch(&m, &orig, "hinzugefuegt", false).unwrap()), "x.nzb.hinzugefuegt.2");
+    }
+
+    #[test]
+    fn lange_namen_behalten_die_endung() {
+        let d = tempfile::tempdir().unwrap();
+        // 250 Byte, Mehrbyte: 82 × „€“ (246 Byte) + „.nzb“
+        let name = format!("{}.nzb", "€".repeat(82));
+        assert_eq!(name.len(), 250);
+        let base = archive_base(&name, "hinzugefuegt");
+        assert!(base.ends_with(".nzb") && base.len() + ".hinzugefuegt.99999".len() <= 255, "{}", base.len());
+        let m1 = d.path().join("a");
+        let m2 = d.path().join("b");
+        std::fs::write(&m1, "1").unwrap();
+        std::fs::write(&m2, "2").unwrap();
+        let t1 = archive_watch(&m1, &d.path().join(&name), "hinzugefuegt", false).unwrap();
+        // gleicher Anfang, anderes Ende
+        let name2 = format!("{}x.nzb", "€".repeat(82));
+        let t2 = archive_watch(&m2, &d.path().join(&name2), "hinzugefuegt", false).unwrap();
+        for t in [&t1, &t2] {
+            let n = file_name_of(t);
+            assert!(n.len() <= 255, "{}", n.len());
+            assert!(n.contains(".nzb.hinzugefuegt"), "{n}");
+        }
+        assert!(file_name_of(&t1).ends_with(".nzb.hinzugefuegt"));
+        assert_ne!(t1, t2);
+        // 4-Byte-Zeichen an der Schnittstelle: nie mitten im Zeichen
+        let emoji = format!("{}ab.nzb", "😀".repeat(59));
+        let b = archive_base(&emoji, "hinzugefuegt");
+        assert!(b.ends_with(".nzb") && b.len() <= 255 - 19);
+        // kurze Namen bleiben
+        assert_eq!(archive_base("x.NZB", "fehler"), "x.NZB");
+    }
+
+    #[test]
+    fn kopie_ohne_hardlinks_ohne_reste() {
+        let d = tempfile::tempdir().unwrap();
+        let orig = d.path().join("k.nzb");
+        let m = d.path().join("k.nzb.wird-hinzugefuegt");
+        let no_link: &LinkFn = &|_, _| Err(std::io::Error::other("keine Hardlinks"));
+        std::fs::write(d.path().join("k.nzb.hinzugefuegt"), "alt").unwrap();
+        std::fs::write(&m, "neu").unwrap();
+        let t = archive_watch_with(&m, &orig, "hinzugefuegt", false, no_link).unwrap();
+        assert_eq!(file_name_of(&t), "k.nzb.hinzugefuegt.1");
+        assert_eq!(std::fs::read_to_string(&t).unwrap(), "neu");
+        assert_eq!(std::fs::read_to_string(d.path().join("k.nzb.hinzugefuegt")).unwrap(), "alt");
+        assert_eq!(names(d.path()), ["k.nzb.hinzugefuegt", "k.nzb.hinzugefuegt.1"]);
+        // Fehler beim Kopieren (Quelle fehlt): keine tmp-Datei
+        let gone = d.path().join("fehlt.nzb.wird-hinzugefuegt");
+        assert!(archive_watch_with(&gone, &orig, "hinzugefuegt", false, no_link).is_err());
+        assert_eq!(names(d.path()), ["k.nzb.hinzugefuegt", "k.nzb.hinzugefuegt.1"]);
+    }
+
+    #[test]
+    fn mtime_ms_abgerundet_aus_ns() {
+        // fester ns-Wert mit ungeraden Nanosekunden; Node: Number(1700000000123999999n / 1000000n) = 1700000000123
+        let t = std::time::UNIX_EPOCH + Duration::new(1_700_000_000, 123_999_999);
+        assert_eq!(mtime_ms(t), 1_700_000_000_123);
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("m.nzb");
+        std::fs::write(&p, "x").unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        assert_eq!(watch_import_id(&p).unwrap().mtime, 1_700_000_000_123);
+    }
+
+    #[test]
+    fn quittung_mit_job_id() {
+        let r = WatchImport { path: "/w/a.nzb.wird-hinzugefuegt".into(), size: 3, mtime: 4, job_id: Some("0123456789ab".into()), job_done: false, restored: true };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v, json!({ "path": "/w/a.nzb.wird-hinzugefuegt", "size": 3, "mtime": 4, "jobId": "0123456789ab" }));
+        // alte Quittung (0.6.2) ohne jobId
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"path":"/w/a.nzb.wird-hinzugefuegt","size":3,"mtime":4,"jobId":"0123456789ab"}"#);
+        let old = WatchImport::from_receipt(&json!({ "path": "/w/a", "size": 3, "mtime": 4 })).unwrap();
+        assert_eq!(old.job_id, None);
+        assert!(old.same_file(&WatchImport { path: "/w/a".into(), size: 3, mtime: 4, job_id: Some("x".into()), job_done: false, restored: false }));
+        // ungültige Einträge fallen einzeln heraus
+        assert!(WatchImport::from_receipt(&json!({ "path": "/w/a", "size": "3", "mtime": 4 })).is_none());
+        assert!(WatchImport::from_receipt(&json!({ "size": 3, "mtime": 4 })).is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("jobId"));
+    }
+
+    #[test]
+    fn importordner_datei_oder_symlink_abgelehnt_leer_entfernt() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(WATCH_LONG_DIR);
+        std::fs::write(&f, "x").unwrap();
+        assert_eq!(ensure_import_dir(&f).unwrap_err().to_string(), "Importordner nicht verfügbar");
+        remove_import_dir_if_empty(d.path());
+        assert!(f.exists(), "Datei bleibt");
+        std::fs::remove_file(&f).unwrap();
+        ensure_import_dir(&f).unwrap();
+        assert!(f.is_dir());
+        std::fs::write(f.join("a.nzb"), "x").unwrap();
+        remove_import_dir_if_empty(d.path());
+        assert!(f.exists(), "nicht leer");
+        std::fs::remove_file(f.join("a.nzb")).unwrap();
+        remove_import_dir_if_empty(d.path());
+        assert!(!f.exists());
+        #[cfg(unix)]
+        {
+            let target = d.path().join("ziel");
+            std::fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &f).unwrap();
+            assert!(ensure_import_dir(&f).is_err());
+            remove_import_dir_if_empty(d.path());
+            assert!(f.symlink_metadata().is_ok() && target.exists());
+        }
+    }
+
+    #[test]
+    fn quittung_job_done_nur_wenn_wahr() {
+        let mut r = WatchImport { path: "/w/a".into(), size: 3, mtime: 4, job_id: Some("0123456789ab".into()), job_done: false, restored: false };
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"path":"/w/a","size":3,"mtime":4,"jobId":"0123456789ab"}"#);
+        r.job_done = true;
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"path":"/w/a","size":3,"mtime":4,"jobId":"0123456789ab","jobDone":true}"#);
+        let back = WatchImport::from_receipt(&serde_json::to_value(&r).unwrap()).unwrap();
+        assert!(back.job_done);
+    }
+
+    #[test]
+    fn queue_json_feldreihenfolge_wie_node() {
+        let r = WatchImport { path: "/w/a".into(), size: 3, mtime: 4, job_id: Some("0123456789ab".into()), job_done: true, restored: true };
+        let q = QueueFile { version: 1, paused: false, server_ids: vec![], jobs: vec![], watch_pending: vec![r] };
+        let text = serde_json::to_string(&q).unwrap();
+        assert_eq!(
+            text,
+            r#"{"version":1,"paused":false,"serverIds":[],"jobs":[],"watchPending":[{"path":"/w/a","size":3,"mtime":4,"jobId":"0123456789ab","jobDone":true}]}"#
+        );
+    }
+
+    #[test]
+    fn watch_imported_je_eintrag_gefiltert() {
+        let v = json!([
+            { "path": "/w/a.nzb.wird-hinzugefuegt", "size": 1, "mtime": 2 },
+            { "path": "/w/b", "size": "kaputt", "mtime": 2 },
+            null,
+            { "path": "/w/c.nzb.wird-hinzugefuegt", "size": 3, "mtime": 4, "jobId": "x", "jobDone": true },
+        ]);
+        let l = parse_watch_imports(Some(v));
+        assert_eq!(l.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["/w/a.nzb.wird-hinzugefuegt", "/w/c.nzb.wird-hinzugefuegt"]);
+        assert!(l.iter().all(|x| x.job_id.is_none() && !x.job_done));
+        assert!(parse_watch_imports(Some(json!({ "a": 1 }))).is_empty());
+        assert!(parse_watch_imports(None).is_empty());
+    }
+
+    #[test]
+    fn tmp_reste_im_ueberwachten_ordner() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["x.nzb.hinzugefuegt.neobinz-tmp", ".0123456789ab.neobinz-tmp", "y.nzb", "z.nzb.hinzugefuegt"] {
+            std::fs::write(d.path().join(n), "x").unwrap();
+        }
+        std::fs::create_dir(d.path().join("ordner.neobinz-tmp")).unwrap();
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("sub").join("tief.neobinz-tmp"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.path().join("y.nzb"), d.path().join("link.neobinz-tmp")).unwrap();
+        assert_eq!(remove_archive_tmp_files(d.path()), 2);
+        let mut want = vec!["ordner.neobinz-tmp", "sub", "y.nzb", "z.nzb.hinzugefuegt"];
+        if cfg!(unix) {
+            want.insert(0, "link.neobinz-tmp");
+        }
+        assert_eq!(names(d.path()), want);
+        assert!(d.path().join("sub").join("tief.neobinz-tmp").exists());
+    }
+
+    #[test]
+    fn urspruenglicher_name_zur_markierung() {
+        let dir = Path::new("/w");
+        assert_eq!(watch_orig_name(dir, Path::new("/w/a.nzb.wird-hinzugefuegt")).as_deref(), Some("a.nzb"));
+        assert_eq!(watch_orig_name(dir, Path::new("/w/a.txt.wird-hinzugefuegt")), None);
+        assert_eq!(watch_orig_name(dir, Path::new("/anders/a.nzb.wird-hinzugefuegt")), None);
     }
 }

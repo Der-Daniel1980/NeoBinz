@@ -7,9 +7,10 @@ import { test, describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, chmodSync, utimesSync, readlinkSync, statSync, renameSync, rmSync,
+  linkSync, copyFileSync, symlinkSync, promises as fsp,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, basename } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 
@@ -65,6 +66,15 @@ function makeCfg(sub: string, nntpPort: number | null) {
   return cfg;
 }
 const logLines = (e: EngineT, re: RegExp) => e.logs.filter((l) => re.test(l.msg));
+
+/** Ablegen unter Zielnamen, die auf `match` passen, scheitert (Hardlink und Kopie), solange `fn` läuft. */
+async function blockArchive<T>(match: RegExp, fn: () => Promise<T>): Promise<T> {
+  const { link, copyFile } = fsp;
+  const fail = () => Object.assign(new Error('simulierter E/A-Fehler'), { code: 'EIO' });
+  (fsp as any).link = async (a: any, b: any) => { if (match.test(String(b))) throw fail(); return link(a, b); };
+  (fsp as any).copyFile = async (a: any, b: any, m?: any) => { if (match.test(String(b))) throw fail(); return copyFile(a, b, m); };
+  try { return await fn(); } finally { (fsp as any).link = link; (fsp as any).copyFile = copyFile; }
+}
 
 function tree(d: string): string[] {
   const out: string[] = [];
@@ -342,6 +352,7 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     await again.scanWatchDir();
     assert.equal(again.jobs.length, 1);
     assert.ok(existsSync(join(watch, 'test.nzb.hinzugefuegt')));
+    assert.equal(existsSync(join(watch, 'test.nzb.wird-hinzugefuegt')), false);
   });
 
   test('Verzeichnis test.nzb.hinzugefuegt blockiert das Umbenennen → Ausweichname .hinzugefuegt.1, genau ein Import (auch nach Neustart)', async () => {
@@ -356,17 +367,15 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(again.jobs.length, 0, 'Neustart importiert nichts erneut');
   });
 
-  test('A3: alle Namen .hinzugefuegt … .hinzugefuegt.9 blockiert → watch-imported.json, Neustart importiert nicht erneut', async () => {
+  test('A3: Archivieren scheitert → watch-imported.json, Neustart importiert nicht erneut', async () => {
     const { engine, watch, make } = setup();
-    mkdirSync(join(watch, 'test.nzb.hinzugefuegt'));
-    for (let i = 1; i <= 9; i++) mkdirSync(join(watch, `test.nzb.hinzugefuegt.${i}`));
-    for (let i = 0; i < 3; i++) await engine.scanWatchDir();
+    await blockArchive(/\.hinzugefuegt/, async () => { for (let i = 0; i < 3; i++) await engine.scanWatchDir(); });
     assert.equal(engine.jobs.length, 1, 'genau ein Import');
     assert.ok(existsSync(join(watch, 'test.nzb.wird-hinzugefuegt')));
     assert.equal(logLines(engine, /^Überwachter Ordner: test\.nzb: übernommen, aber nicht umbenannt \(.+\) – bleibt als test\.nzb\.wird-hinzugefuegt liegen$/).length, 1);
     const list = JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), 'utf8'));
-    const st = statSync(join(watch, 'test.nzb.wird-hinzugefuegt'));
-    assert.deepEqual(list, [{ path: join(watch, 'test.nzb.wird-hinzugefuegt'), size: st.size, mtime: Math.floor(st.mtimeMs) }]);
+    const st = statSync(join(watch, 'test.nzb.wird-hinzugefuegt'), { bigint: true });
+    assert.deepEqual(list, [{ path: join(watch, 'test.nzb.wird-hinzugefuegt'), size: Number(st.size), mtime: Number(st.mtimeNs / 1_000_000n) }]);
     // Neustart: die übrig gebliebene .wird-hinzugefuegt-Datei steht in der Liste → kein zweiter Import
     const again = make();
     await again.scanWatchDir();
@@ -384,9 +393,7 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     const { writeJsonAtomic } = await import('../src/config.ts');
     const old = Array.from({ length: 200 }, (_, i) => ({ path: join(watch, `alt${i}.nzb.wird-hinzugefuegt`), size: i, mtime: i }));
     await writeJsonAtomic(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), old);
-    mkdirSync(join(watch, 'test.nzb.hinzugefuegt'));
-    for (let i = 1; i <= 9; i++) mkdirSync(join(watch, `test.nzb.hinzugefuegt.${i}`));
-    await engine.scanWatchDir();
+    await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
     const list = JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), 'utf8'));
     assert.equal(list.length, 200);
     assert.equal(list[0].path, join(watch, 'alt1.nzb.wird-hinzugefuegt'), 'ältester Eintrag entfernt');
@@ -444,6 +451,441 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(engine.jobs.length, 0);
     assert.deepEqual(readdirSync(watch), ['test.nzb.fehler']);
     assert.equal(logLines(engine, /^Überwachter Ordner: test\.nzb: /).filter((l) => l.level === 'error').length, 1);
+  });
+
+  // ---------------------------------------------------------------- 0.6.3 (Prüfbericht 0.6.2)
+  const old = () => new Date(Date.now() - 10_000);
+  /** NZB in den überwachten Ordner legen (mtime alt genug für die 2-s-Sperre). */
+  const drop = (watch: string, name: string, content = nzb, t: Date = old()) => {
+    const p = join(watch, name);
+    writeFileSync(p, content);
+    utimesSync(p, t, t);
+    return p;
+  };
+  const otherNzb = (n: number) => makeTestRelease([{ name: `f${n}.bin`, data: randomBytes(500 + n) }]).nzbXml;
+  const notInfo = (e: EngineT) => e.logs.filter((l) => l.level !== 'info');
+  /** Speichern gelingt, meldet aber „fehlgeschlagen“: Quittung und Job liegen in queue.json, nichts wird archiviert (Absturz danach). */
+  const crashAfterSave = (e: EngineT) => { const real = e.saveNow.bind(e); e.saveNow = async () => { await real(); return false; }; return real; };
+  const readQueue = () => JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'queue.json'), 'utf8'));
+
+  test('B1/H1: 13× dieselbe latest.nzb → 13 Aufträge und 13 Archive, ohne Meldung', async () => {
+    const { engine, watch } = setup();
+    rmSync(join(watch, 'test.nzb'));
+    for (let i = 1; i <= 13; i++) {
+      drop(watch, 'latest.nzb', otherNzb(i), new Date(Date.now() - 10_000 - i * 1000));
+      await engine.scanWatchDir();
+    }
+    assert.equal(engine.jobs.length, 13);
+    const expected = ['latest.nzb.hinzugefuegt', ...Array.from({ length: 12 }, (_, i) => `latest.nzb.hinzugefuegt.${i + 1}`)].sort();
+    assert.deepEqual(readdirSync(watch).sort(), expected);
+    assert.deepEqual(notInfo(engine), []);
+  });
+
+  test('B1: belegte Archivnamen .hinzugefuegt … .10 → kleinste freie Nummer .11', async () => {
+    const { engine, watch } = setup();
+    for (let i = 0; i <= 10; i++) writeFileSync(join(watch, `test.nzb.hinzugefuegt${i ? '.' + i : ''}`), `alt ${i}`);
+    await engine.scanWatchDir();
+    assert.equal(engine.jobs.length, 1);
+    assert.ok(existsSync(join(watch, 'test.nzb.hinzugefuegt.11')));
+    assert.equal(readFileSync(join(watch, 'test.nzb.hinzugefuegt.10'), 'utf8'), 'alt 10', 'nichts überschrieben');
+    assert.deepEqual(notInfo(engine), []);
+  });
+
+  test('B1a: neue x.nzb neben der Markierung der laufenden Übernahme → ohne Meldung erst später übernommen', async () => {
+    const { engine, watch } = setup();
+    const real = engine.saveNow.bind(engine);
+    engine.saveNow = async () => false; // Übernahme bleibt offen (Quittung in watchPending)
+    await engine.scanWatchDir();
+    drop(watch, 'test.nzb', otherNzb(1));
+    await engine.scanWatchDir();
+    assert.equal(engine.jobs.length, 1, 'neue Datei in diesem Durchgang übersprungen');
+    assert.ok(existsSync(join(watch, 'test.nzb')));
+    engine.saveNow = real;
+    await engine.scanWatchDir(); // archiviert die erste Markierung
+    await engine.scanWatchDir(); // übernimmt die neue Datei
+    assert.equal(engine.jobs.length, 2);
+    assert.deepEqual(readdirSync(watch).sort(), ['test.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt.1']);
+    assert.deepEqual(notInfo(engine), []);
+  });
+
+  test('B1c/B8: .fehler-Ablage scheitert → eine Warnung; neue gleichnamige NZB → eine Warnung und übersprungen', async () => {
+    const { engine, watch } = setup();
+    drop(watch, 'test.nzb', '<nzb></nzb>');
+    await blockArchive(/\.fehler/, async () => {
+      await engine.scanWatchDir();
+      await engine.scanWatchDir();
+      assert.equal(logLines(engine, /^Überwachter Ordner: test\.nzb: konnte nicht als \.fehler abgelegt werden \(simulierter E\/A-Fehler\)$/).filter((l) => l.level === 'warn').length, 1);
+      assert.ok(existsSync(join(watch, 'test.nzb.wird-hinzugefuegt')));
+      drop(watch, 'test.nzb');
+      for (let i = 0; i < 3; i++) await engine.scanWatchDir();
+    });
+    assert.equal(engine.jobs.length, 0);
+    assert.ok(existsSync(join(watch, 'test.nzb')), 'neue Datei bleibt liegen');
+    const w = logLines(engine, /^Überwachter Ordner: test\.nzb: frühere Übernahme liegt noch als test\.nzb\.wird-hinzugefuegt – neue Datei wird übersprungen$/);
+    assert.equal(w.length, 1, JSON.stringify(engine.logs));
+    assert.equal(w[0].level, 'warn');
+  });
+
+  test('B1.3/N2: lange Mehrbyte-Namen → Archiv endet auf .nzb.hinzugefuegt, ≤ 255 Byte; gleicher Anfang → zwei Archive; .neobinz-import entfernt', async () => {
+    const { engine, watch } = setup();
+    rmSync(join(watch, 'test.nzb'));
+    const n250 = 'ä'.repeat(123) + '.nzb';
+    const a = 'ä'.repeat(120) + 'xyz1.nzb', b = 'ä'.repeat(120) + 'xyz2.nzb';
+    assert.equal(Buffer.byteLength(n250), 250);
+    for (const n of [n250, a, b]) drop(watch, n);
+    await engine.scanWatchDir();
+    assert.equal(engine.jobs.length, 3);
+    const names = readdirSync(watch);
+    assert.equal(names.length, 3, JSON.stringify(names));
+    for (const n of names) {
+      assert.ok(Buffer.byteLength(n) <= 255, `${Buffer.byteLength(n)} Byte`);
+      assert.match(n, /\.nzb\.hinzugefuegt(\.\d+)?$/);
+    }
+    assert.ok(names.some((n) => n.endsWith('.nzb.hinzugefuegt')));
+    assert.equal(new Set(names).size, 3);
+    assert.equal(existsSync(join(watch, '.neobinz-import')), false, 'leerer Importordner wird entfernt');
+    assert.deepEqual(notInfo(engine), []);
+  });
+
+  test('B2: Quittung trägt jobId; fehlt die NZB-Kopie nach Neustart, wird die Markierung erneut übernommen', async () => {
+    const { engine, watch, make } = setup();
+    crashAfterSave(engine);
+    await engine.scanWatchDir();
+    const q = readQueue();
+    assert.equal(q.watchPending.length, 1);
+    assert.deepEqual(Object.keys(q.watchPending[0]), ['path', 'size', 'mtime', 'jobId']);
+    assert.equal(q.watchPending[0].jobId, engine.jobs[0].id);
+    assert.equal(q.watchPending[0].path, join(watch, 'test.nzb.wird-hinzugefuegt'));
+    rmSync(join(process.env.NEOBINZ_HOME!, 'nzb', `${engine.jobs[0].id}.nzb`)); // z. B. Stromausfall
+    const again = make();
+    await again.loadState();
+    assert.equal(again.jobs.length, 0);
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 1, 'erneut übernommen');
+    assert.equal(logLines(again, /^Überwachter Ordner: test\.nzb: Auftrag fehlte nach Neustart – wird erneut übernommen$/).filter((l) => l.level === 'info').length, 1);
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+  });
+
+  test('B2: Quittung ohne jobId (0.6.2) gilt weiter wie bisher', async () => {
+    const { engine, watch, make } = setup();
+    crashAfterSave(engine);
+    await engine.scanWatchDir();
+    const q = readQueue();
+    delete q.watchPending[0].jobId;
+    q.jobs = [];
+    writeFileSync(join(process.env.NEOBINZ_HOME!, 'queue.json'), JSON.stringify(q));
+    rmSync(join(process.env.NEOBINZ_HOME!, 'queue.json.bak'), { force: true });
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 0, 'kein erneuter Import');
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+  });
+
+  test('B3/B1b: Markierung ändert sich vor dem Archivieren → Warnung, watch-imported.json, kein zweiter Auftrag; neue Datei archiviert sie', async () => {
+    const { engine, watch, make } = setup();
+    const real = engine.saveNow.bind(engine);
+    engine.saveNow = async () => false;
+    await engine.scanWatchDir();
+    const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+    const t = new Date(Date.now() - 5_000);
+    utimesSync(marker, t, t); // z. B. Sync-Programm
+    engine.saveNow = real;
+    await engine.scanWatchDir();
+    const w = logLines(engine, /^Überwachter Ordner: test\.nzb: wurde während der Übernahme verändert – bleibt als test\.nzb\.wird-hinzugefuegt liegen$/);
+    assert.equal(w.length, 1, JSON.stringify(engine.logs));
+    assert.equal(w[0].level, 'warn');
+    assert.ok(existsSync(marker), 'nicht archiviert');
+    const st = statSync(marker, { bigint: true });
+    const list = JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), 'utf8'));
+    assert.deepEqual(list, [{ path: marker, size: Number(st.size), mtime: Number(st.mtimeNs / 1_000_000n) }]);
+    assert.equal(engine.watchPending.length, 0);
+    await engine.saveNow();
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 1, 'nur der gespeicherte Auftrag, kein zweiter Import');
+    // B1b: neue test.nzb → die schon übernommene Markierung wird archiviert, die neue Datei übernommen
+    drop(watch, 'test.nzb', otherNzb(2));
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 2);
+    assert.deepEqual(readdirSync(watch).sort(), ['test.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt.1']);
+    const list2 = JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), 'utf8'));
+    assert.deepEqual(list2, [], 'Eintrag entfernt');
+    assert.deepEqual(notInfo(again), []);
+  });
+
+  test('B4/M3/C6: .neobinz-import ist eine Datei → genau eine Warnung je NZB (Importordner nicht verfügbar)', async () => {
+    const { engine, watch } = setup();
+    rmSync(join(watch, 'test.nzb'));
+    writeFileSync(join(watch, '.neobinz-import'), 'x');
+    const n1 = 'ä'.repeat(120) + '.nzb', n2 = 'ö'.repeat(120) + '.nzb';
+    drop(watch, n1); drop(watch, n2);
+    for (let i = 0; i < 5; i++) await engine.scanWatchDir(); // 5 Durchgänge ≈ 25 s
+    assert.equal(engine.jobs.length, 0);
+    const w = notInfo(engine);
+    assert.equal(w.length, 2, JSON.stringify(engine.logs));
+    for (const n of [n1, n2]) {
+      // C6: Fehlertext wie in Rust
+      assert.equal(w.filter((l) => l.level === 'warn' && l.msg === `Überwachter Ordner: ${n}: kann nicht umbenannt werden (Importordner nicht verfügbar) – NZB wird nicht übernommen`).length, 1);
+    }
+    assert.equal(readFileSync(join(watch, '.neobinz-import'), 'utf8'), 'x', 'Datei unangetastet');
+  });
+
+  test('B5/N1: identisches Archiv existiert schon (Absturz zwischen Ablegen und Löschen) → Markierung weg, kein .1', async () => {
+    for (const how of ['hardlink', 'kopie']) {
+      const { engine, watch, make } = setup();
+      crashAfterSave(engine);
+      await engine.scanWatchDir();
+      const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+      if (how === 'hardlink') linkSync(marker, join(watch, 'test.nzb.hinzugefuegt'));
+      else copyFileSync(marker, join(watch, 'test.nzb.hinzugefuegt'));
+      const again = make();
+      await again.loadState();
+      await again.scanWatchDir();
+      assert.equal(again.jobs.length, 1, how);
+      assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt'], how);
+      assert.deepEqual(notInfo(again), [], how);
+    }
+    // nur für Markierungen aus einem früheren Lauf: eine neue Übernahme mit gleichem Inhalt bekommt ihr eigenes Archiv
+    const { engine, watch } = setup();
+    copyFileSync(join(watch, 'test.nzb'), join(watch, 'test.nzb.hinzugefuegt'));
+    await engine.scanWatchDir();
+    assert.equal(engine.jobs.length, 1);
+    assert.deepEqual(readdirSync(watch).sort(), ['test.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt.1']);
+  });
+
+  test('B6/N3: Speicher-Backoff aktiv → Durchgang speichert nicht selbst; Platzprüfung sofort; archiviert erst nach dem Speichern', async () => {
+    const { engine, watch } = setup();
+    engine.saveFailures = 1;
+    engine.saveRetryAt = Date.now() + 60_000;
+    let saves = 0;
+    const real = engine.saveNow.bind(engine);
+    engine.saveNow = async () => { saves++; return real(); };
+    await engine.scanWatchDir();
+    await engine.scanWatchDir();
+    assert.equal(saves, 0, 'kein Speichern während des Backoffs');
+    assert.equal(engine.jobs.length, 1);
+    assert.equal(engine.jobs[0].spaceChecked, true, 'Platzprüfung trotzdem');
+    assert.equal(engine.watchPending.length, 1, 'Quittung bleibt');
+    assert.ok(existsSync(join(watch, 'test.nzb.wird-hinzugefuegt')));
+    engine.saveRetryAt = Date.now() - 1; // Backoff abgelaufen
+    await engine.scanWatchDir();
+    assert.equal(saves, 1);
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.equal(engine.watchPending.length, 0);
+  });
+
+  test('B10: Speicherfehler während der Übernahme → archiviert erst nach erfolgreichem Speichern', { skip: isRoot && 'als root wirkt chmod nicht' }, async () => {
+    const { engine, watch } = setup();
+    const data = process.env.NEOBINZ_HOME!;
+    chmodSync(data, 0o555);
+    readOnly.push(data);
+    try {
+      await engine.scanWatchDir();
+      assert.equal(logLines(engine, /^Speichern fehlgeschlagen: /).length, 1);
+      await engine.scanWatchDir();
+      assert.equal(engine.jobs.length, 1);
+      assert.ok(existsSync(join(watch, 'test.nzb.wird-hinzugefuegt')), 'nicht archiviert');
+    } finally {
+      chmodSync(data, 0o755);
+    }
+    await sleep(Math.max(0, engine.saveRetryAt - Date.now()) + 20);
+    await engine.scanWatchDir();
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.equal(readQueue().watchPending.length, 1, 'Quittung im selben Snapshot wie der Auftrag gespeichert');
+    assert.equal(engine.jobs.length, 1);
+  });
+
+  test('B10: mehrere NZBs in einem Durchgang → genau eine Platzprüfung, alle Aufträge spaceChecked', async () => {
+    const { engine, watch } = setup();
+    for (let i = 1; i <= 3; i++) drop(watch, `n${i}.nzb`, otherNzb(i));
+    let checks = 0;
+    const real = engine.evaluateSpace.bind(engine);
+    engine.evaluateSpace = async (...a: any[]) => { checks++; return real(...a); };
+    process.env.NEOBINZ_TEST_FAST = '1';
+    try {
+      await engine.scanWatchDir();
+      await engine.scanWatchDir(); // ohne neue Dateien: keine Platzprüfung
+    } finally {
+      delete process.env.NEOBINZ_TEST_FAST;
+    }
+    assert.equal(engine.jobs.length, 4);
+    assert.equal(checks, 1);
+    assert.ok(engine.jobs.every((j) => j.spaceChecked));
+    assert.equal(logLines(engine, /^Testmodus: gebündelte Platzprüfung für 4 Aufträge aus dem überwachten Ordner$/).length, 1);
+    assert.equal(logLines(engine, /^Testmodus: /).length, 1);
+  });
+
+  test('B7/N4: mtime in ganzen ms, aus ns abgerundet (Quittung)', async () => {
+    const { mtimeMsFromNs } = await import('../src/engine.ts');
+    const ns = 1700000000123999999n;
+    assert.equal(mtimeMsFromNs(ns), 1700000000123);
+    assert.equal(Math.floor(Number(ns) / 1e6), 1700000000124, 'Double-Rundung wäre falsch');
+    const { engine, watch } = setup();
+    const p = join(watch, 'test.nzb');
+    const r = spawnSync('touch', ['-d', '@1700000000.123999999', p]);
+    if (r.status !== 0 || statSync(p, { bigint: true }).mtimeNs !== ns) return; // Dateisystem ohne ns-Auflösung
+    engine.saveNow = async () => false;
+    await engine.scanWatchDir();
+    assert.equal(engine.watchPending.length, 1);
+    assert.equal(engine.watchPending[0].mtime, 1700000000123);
+  });
+
+  // ---------------------------------------------------------------- 0.6.3 Nachtrag C
+  const readImported = () => JSON.parse(readFileSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json'), 'utf8'));
+
+  test('C1: Quittung mit bekanntem Auftrag, Markierung vor dem Neustart verändert → kein zweiter Auftrag, Warnung, watch-imported.json', async () => {
+    const { engine, watch, make } = setup();
+    crashAfterSave(engine);
+    await engine.scanWatchDir();
+    const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+    const t = new Date(Date.now() - 3_000);
+    utimesSync(marker, t, t);
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 1, 'genau ein Auftrag');
+    const w = logLines(again, /^Überwachter Ordner: test\.nzb: wurde während der Übernahme verändert – bleibt als test\.nzb\.wird-hinzugefuegt liegen$/);
+    assert.equal(w.length, 1, JSON.stringify(again.logs));
+    assert.equal(w[0].level, 'warn');
+    assert.ok(existsSync(marker), 'nicht archiviert');
+    const st = statSync(marker, { bigint: true });
+    assert.deepEqual(readImported(), [{ path: marker, size: Number(st.size), mtime: Number(st.mtimeNs / 1_000_000n) }]);
+    // weiterer Neustart: auch dann kein Import
+    await again.saveNow();
+    const third = make();
+    await third.loadState();
+    await third.scanWatchDir();
+    assert.equal(third.jobs.length, 1);
+  });
+
+  test('C1: Quittung mit bekanntem Auftrag, Markierung fehlt, neue gleichnamige NZB → wird übernommen (2 Aufträge, keine Warnung)', async () => {
+    const { engine, watch, make } = setup();
+    let crashed = false;
+    const real = engine.saveNow.bind(engine);
+    engine.saveNow = async () => (crashed ? false : real());
+    await engine.scanWatchDir(); // gespeichert (Quittung), dann archiviert
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.equal(readQueue().watchPending.length, 1, 'Absturz, bevor queue.json ohne Quittung gespeichert wurde');
+    crashed = true;
+    drop(watch, 'test.nzb', otherNzb(7)); // vor dem Neustart: neue Datei gleichen Namens, anderer Inhalt
+    const again = make();
+    await again.loadState();
+    assert.equal(again.jobs.length, 1);
+    await again.scanWatchDir();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 2, 'neue Datei übernommen');
+    assert.deepEqual(readdirSync(watch).sort(), ['test.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt.1']);
+    assert.equal(readFileSync(join(watch, 'test.nzb.hinzugefuegt'), 'utf8'), nzb, 'altes Archiv bleibt');
+    assert.deepEqual(notInfo(again), []);
+    assert.equal(existsSync(join(process.env.NEOBINZ_HOME!, 'watch-imported.json')), false);
+    assert.equal(again.watchPending.length, 0);
+  });
+
+  test('C2: Auftrag der Quittung steht nur im Verlauf → beim Start kein neuer Auftrag, Markierung archiviert', async () => {
+    const { engine, watch, make } = setup();
+    let fail = true;
+    const real = engine.saveNow.bind(engine);
+    engine.saveNow = async () => (fail ? false : real());
+    await engine.scanWatchDir(); // übernommen, Speichern scheitert, Quittung bleibt
+    const job = engine.jobs[0];
+    // Auftrag wird fertig: in den Verlauf, raus aus der Warteschlange
+    engine.history.unshift({ id: job.id, name: job.name, status: 'done', sizeBytes: 0, completedAt: Date.now(), durationSec: 0, path: '', message: 'ok', log: [] } as any);
+    engine.jobs = [];
+    fail = false;
+    await real(); // Quittung mit jobId, aber ohne Auftrag in queue.json
+    assert.equal(readQueue().watchPending[0].jobId, job.id);
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 0, 'nicht neu importiert');
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.equal(logLines(again, /Auftrag fehlte nach Neustart/).length, 0);
+  });
+
+  test('C2: Auftrag gelöscht, solange die Quittung besteht → jobDone: true; beim Start kein neuer Auftrag, Markierung archiviert', async () => {
+    const { engine, watch, make } = setup();
+    let fail = true;
+    const real = engine.saveNow.bind(engine);
+    engine.saveNow = async () => (fail ? false : real());
+    await engine.scanWatchDir();
+    const jid = engine.jobs[0].id;
+    await engine.deleteJob(jid, false); // vom Nutzer gelöscht, nicht im Verlauf
+    assert.equal(engine.history.length, 0);
+    fail = false;
+    await real();
+    const r = readQueue().watchPending[0];
+    assert.deepEqual(Object.keys(r), ['path', 'size', 'mtime', 'jobId', 'jobDone']);
+    assert.equal(r.jobId, jid);
+    assert.equal(r.jobDone, true);
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 0, 'nicht neu importiert');
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.equal(logLines(again, /Auftrag fehlte nach Neustart/).length, 0);
+  });
+
+  test('C4: beim Start werden *.neobinz-tmp-Dateien im überwachten Ordner gelöscht (keine Ordner, keine Symlinks)', async () => {
+    const { engine, watch } = setup();
+    writeFileSync(join(watch, 'test.nzb.hinzugefuegt.neobinz-tmp'), 'halb');
+    writeFileSync(join(watch, '.0123456789ab.neobinz-tmp'), 'halb');
+    mkdirSync(join(watch, 'ordner.neobinz-tmp'));
+    writeFileSync(join(watch, 'ordner.neobinz-tmp', 'innen.neobinz-tmp'), 'bleibt');
+    const target = join(watch, '..', 'ziel.txt');
+    writeFileSync(target, 'ziel');
+    symlinkSync(target, join(watch, 'link.neobinz-tmp'));
+    await engine.scanWatchDir();
+    assert.equal(engine.jobs.length, 1);
+    assert.deepEqual(readdirSync(watch).sort(), ['link.neobinz-tmp', 'ordner.neobinz-tmp', 'test.nzb.hinzugefuegt']);
+    assert.ok(existsSync(join(watch, 'ordner.neobinz-tmp', 'innen.neobinz-tmp')), 'nicht rekursiv');
+    assert.equal(readFileSync(target, 'utf8'), 'ziel');
+  });
+
+  test('B9/N6: ohne Hardlinks → Kopie über .neobinz-tmp, vorhandenes Archiv bleibt; Fehler → keine Reste', async () => {
+    const { link, rename } = fsp;
+    const eperm = () => Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    (fsp as any).link = async () => { throw eperm(); };
+    try {
+      const { engine, watch } = setup();
+      writeFileSync(join(watch, 'test.nzb.hinzugefuegt'), 'alt');
+      await engine.scanWatchDir();
+      assert.equal(engine.jobs.length, 1);
+      assert.deepEqual(readdirSync(watch).sort(), ['test.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt.1']);
+      assert.equal(readFileSync(join(watch, 'test.nzb.hinzugefuegt'), 'utf8'), 'alt');
+      assert.equal(readFileSync(join(watch, 'test.nzb.hinzugefuegt.1'), 'utf8'), nzb);
+      assert.deepEqual(notInfo(engine), []);
+      // Ablegen scheitert beim Umbenennen der tmp-Datei
+      const s2 = setup();
+      (fsp as any).rename = async (a: any, b: any) => {
+        if (/\.hinzugefuegt(\.\d+)?$/.test(String(b))) throw Object.assign(new Error('simulierter E/A-Fehler'), { code: 'EIO' });
+        return rename(a, b);
+      };
+      await s2.engine.scanWatchDir();
+      assert.deepEqual(readdirSync(s2.watch), ['test.nzb.wird-hinzugefuegt'], 'keine .neobinz-tmp-Reste');
+      assert.equal(logLines(s2.engine, /^Überwachter Ordner: test\.nzb: übernommen, aber nicht umbenannt \(simulierter E\/A-Fehler\) – bleibt als test\.nzb\.wird-hinzugefuegt liegen$/).length, 1);
+      // langer Mehrbyte-Name: `<ziel>.neobinz-tmp` wäre über 255 Byte → versteckter Zufallsname, keine Reste
+      (fsp as any).rename = rename;
+      const s3 = setup();
+      rmSync(join(s3.watch, 'test.nzb'));
+      const longName = 'ä'.repeat(123) + '.nzb';
+      drop(s3.watch, longName);
+      let tmpSeen = '';
+      (fsp as any).rename = async (a: any, b: any) => { if (String(a).endsWith('.neobinz-tmp')) tmpSeen = String(a); return rename(a, b); };
+      await s3.engine.scanWatchDir();
+      assert.equal(s3.engine.jobs.length, 1);
+      assert.match(basename(tmpSeen), /^\.[0-9a-f]{12}\.neobinz-tmp$/);
+      const left = readdirSync(s3.watch);
+      assert.equal(left.length, 1, JSON.stringify(left));
+      assert.ok(left[0].endsWith('.nzb.hinzugefuegt') && Buffer.byteLength(left[0]) <= 255, left[0]);
+      assert.deepEqual(notInfo(s3.engine), []);
+    } finally {
+      (fsp as any).link = link;
+      (fsp as any).rename = rename;
+    }
   });
 });
 

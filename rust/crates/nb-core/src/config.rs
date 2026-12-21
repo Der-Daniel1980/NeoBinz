@@ -333,6 +333,9 @@ pub fn write_text_atomic(p: &Path, text: &str) -> std::io::Result<()> {
             }
             return Err(e);
         }
+        if let Some(dir) = p.parent() {
+            sync_dir(dir);
+        }
         Ok(())
     })();
     if res.is_err() {
@@ -341,13 +344,48 @@ pub fn write_text_atomic(p: &Path, text: &str) -> std::io::Result<()> {
     res
 }
 
-/// Ist `name` ein Rest von [`write_text_atomic`] (`<name>.json.<pid>.<seq>.tmp`)?
+/// Datei sicher schreiben: tmp-Datei, fsync, rename, unter Unix danach fsync des Ordners
+/// (übersteht auch einen Stromausfall). Ohne .bak – gedacht für neue Dateien wie `nzb/<id>.nzb`.
+pub fn write_file_durable(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    let dir = p.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let tmp = PathBuf::from(format!("{}.{}.{}.tmp", p.display(), std::process::id(), seq));
+    let res = (|| -> std::io::Result<()> {
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, p)?;
+        sync_dir(dir);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// fsync des Ordners, damit ein rename einen Stromausfall übersteht (nur Unix; Windows kann das nicht).
+pub fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(f) = std::fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Ist `name` ein Rest von [`write_text_atomic`] bzw. [`write_file_durable`] (`<name>.json|.nzb.<pid>.<seq>.tmp`)?
 fn is_atomic_tmp(name: &str) -> bool {
     let Some(rest) = name.strip_suffix(".tmp") else { return false };
     let mut it = rest.rsplitn(3, '.');
     let (Some(seq), Some(pid), Some(base)) = (it.next(), it.next(), it.next()) else { return false };
     let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
-    digits(seq) && digits(pid) && base.len() > 5 && base.to_ascii_lowercase().ends_with(".json")
+    let base = base.to_ascii_lowercase();
+    digits(seq) && digits(pid) && ((base.len() > 5 && base.ends_with(".json")) || (base.len() > 4 && base.ends_with(".nzb")))
 }
 
 /// Löscht im Ordner `dir` übrig gebliebene tmp-Dateien von [`write_text_atomic`] (z. B. nach einem
@@ -476,5 +514,19 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, [".json.1.2.tmp", "fremd.tmp", "notiz.txt.1.2.tmp", "queue.json", "queue.json.abc.1.tmp"]);
+    }
+
+    #[test]
+    fn nzb_kopie_sicher_geschrieben() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("nzb").join("0123456789ab.nzb");
+        write_file_durable(&p, b"<nzb/>").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"<nzb/>");
+        let left: Vec<String> = std::fs::read_dir(d.path().join("nzb")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["0123456789ab.nzb"]);
+        // Rest eines Absturzes wird beim Start aufgeräumt
+        std::fs::write(d.path().join("nzb").join("0123456789ab.nzb.42.1.tmp"), "x").unwrap();
+        assert_eq!(cleanup_tmp_files(&d.path().join("nzb")), 1);
+        assert!(p.exists());
     }
 }

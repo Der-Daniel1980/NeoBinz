@@ -196,6 +196,7 @@ export function writeJsonAtomic(p: string, data: unknown): Promise<void> {
         if (backedUp) await fs.rename(p + '.bak', p).catch(() => {});
         throw e;
       }
+      await syncDir(dirname(p)); // Umbenennen dauerhaft machen (nicht unter Windows, Fehler ignoriert)
     } catch (e) {
       // 3. bei jedem Fehler keine halbe tmp-Datei liegen lassen
       await fs.rm(tmp, { force: true }).catch(() => {});
@@ -205,6 +206,37 @@ export function writeJsonAtomic(p: string, data: unknown): Promise<void> {
   writeChains.set(key, next);
   next.then(() => {}, () => {}).finally(() => { if (writeChains.get(key) === next) writeChains.delete(key); });
   return next;
+}
+
+/**
+ * Datei dauerhaft und atomar schreiben: tmp-Datei, fsync, rename, unter Linux/macOS zusätzlich
+ * fsync des Ordners (sonst kann ein Stromausfall das Umbenennen verlieren). Ohne .bak.
+ */
+export async function writeFileDurable(p: string, text: string): Promise<void> {
+  const tmp = `${p}.${process.pid}.${++tmpSeq}.tmp`;
+  try {
+    const fh = await fs.open(tmp, 'w');
+    try {
+      await fh.writeFile(text, 'utf8');
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await fs.rename(tmp, p);
+  } catch (e) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+  await syncDir(dirname(p));
+}
+
+/** fsync eines Ordners (nicht unter Windows; Fehler, etwa auf Dateisystemen ohne Unterstützung, werden ignoriert). */
+export async function syncDir(dir: string): Promise<void> {
+  if (process.platform === 'win32') return;
+  try {
+    const fh = await fs.open(dir, 'r');
+    try { await fh.sync(); } finally { await fh.close(); }
+  } catch { /* nicht unterstützt */ }
 }
 
 /** Reste abgebrochener Schreibvorgänge (`<name>.json.<pid>.<seq>.tmp`) im Datenordner löschen (nicht die des eigenen Prozesses). */

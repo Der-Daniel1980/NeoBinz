@@ -4,7 +4,7 @@
 import { fileURLToPath } from 'node:url';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, chmodSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, chmodSync, utimesSync, statSync, renameSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -741,9 +741,9 @@ function watchSetup(sub: string): { watch: string; tweak: (c: any) => void } {
   mkdirSync(watch, { recursive: true });
   return { watch, tweak: (c: any) => { c.watchDir = watch; } };
 }
-function dropNzb(watch: string, name: string): void {
+function dropNzb(watch: string, name: string, xml: string = WATCH_NZB): void {
   const p = join(watch, name);
-  writeFileSync(p, WATCH_NZB);
+  writeFileSync(p, xml);
   const old = new Date(Date.now() - 10_000);
   utimesSync(p, old, old); // älter als 2 s → wird sofort übernommen
 }
@@ -903,21 +903,30 @@ test('A2: config.json fehlt, .bak vorhanden → Sicherung wird benutzt (auch que
   } finally { await stopApp(app2 ?? app); }
 });
 
-test('A3: alle Namen fürs Umbenennen blockiert → Neustart importiert nicht erneut', { skip }, async () => {
+test('A3: Archivieren scheitert → watch-imported.json, Neustart importiert nicht erneut', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+  // 0.6.3: Ausweichnamen ohne Grenze – das Archivieren scheitert hier am schreibgeschützten Ordner.
+  // Datenordner erst schreibgeschützt, damit die Quittung bis dahin wartet (Archiv erst nach dem Speichern).
   const { watch, tweak } = watchSetup('a3');
-  dropNzb(watch, 'test.nzb');
-  mkdirSync(join(watch, 'test.nzb.hinzugefuegt'));
-  for (let i = 1; i <= 9; i++) mkdirSync(join(watch, `test.nzb.hinzugefuegt.${i}`));
   const app = await startApp('a3', [], tweak);
   let app2: App | null = null;
   try {
-    await waitFor('Import', async () => savedNzbs(app) >= 1, 20_000, app);
-    await waitFor('Warnung', async () => (await logLines(app)).some((l) => l.startsWith('warn Überwachter Ordner: test.nzb: übernommen, aber nicht umbenannt (')), 10_000, app);
+    chmodSync(app.data, 0o555);
+    try {
+      dropNzb(watch, 'test.nzb');
+      await waitFor('Markierung', async () => existsSync(join(watch, 'test.nzb.wird-hinzugefuegt')), 20_000, app);
+      await waitFor('Speicherfehler', async () => (await logLines(app)).some((l) => l.startsWith('error Speichern fehlgeschlagen: ')), 15_000, app);
+      chmodSync(watch, 0o555);
+    } finally { chmodSync(app.data, 0o755); }
+    try {
+      await waitFor('Warnung', async () => (await logLines(app)).some((l) => l.startsWith('warn Überwachter Ordner: test.nzb: übernommen, aber nicht umbenannt (')), 30_000, app);
+    } finally { chmodSync(watch, 0o755); }
+    const w = (await logLines(app)).find((l) => l.startsWith('warn Überwachter Ordner: test.nzb: übernommen'))!;
+    assert.match(w, /\) – bleibt als test\.nzb\.wird-hinzugefuegt liegen$/);
     assert.ok(existsSync(join(watch, 'test.nzb.wird-hinzugefuegt')));
+    assert.deepEqual(readdirSync(watch).filter((n) => n.endsWith('.neobinz-tmp')), [], 'keine tmp-Reste');
     const list = JSON.parse(readFileSync(join(app.data, 'watch-imported.json'), 'utf8'));
     assert.equal(list.length, 1);
     assert.ok(list[0].path.endsWith('test.nzb.wird-hinzugefuegt') && list[0].size > 0 && list[0].mtime > 0, JSON.stringify(list));
-    await sleep(6000);
     assert.equal((await api(app, 'GET', '/api/state')).queue.length, 1);
     await stopApp(app);
     app2 = { ...app, proc: launch(app) };
@@ -1076,4 +1085,361 @@ test('0.6.2: Importmarkierung erst nach Queue-Speicherung, lange Namen, kein Üb
     assert.equal(JSON.parse(readFileSync(join(app.data, 'queue.json'), 'utf8')).jobs.length, 2);
     assert.equal(readdirSync(watch).filter(n => n.endsWith('.nzb')).length, 0);
   } finally { await stopApp(app); }
+});
+
+// ====================================================================== 0.6.3 (Prüfbericht 0.6.2)
+/** mtime wie in Quittung und watch-imported.json: ganze ms, abgerundet aus ns. */
+const markId = (p: string) => {
+  const st = statSync(p, { bigint: true });
+  return { path: p, size: Number(st.size), mtime: Number(st.mtimeNs / 1_000_000n) };
+};
+const watchLog = async (app: App) => (await logLines(app)).filter((l) => !l.startsWith('info') && l.includes('Überwachter Ordner'));
+const readQueue = (app: App) => JSON.parse(readFileSync(join(app.data, 'queue.json'), 'utf8'));
+
+/** Nachgestellter Absturz nach dem Speichern, vor dem Archivieren: Job in queue.json, Markierung, Quittung mit jobId. */
+async function crashAfterSave(sub: string): Promise<{ app: App; watch: string; jobId: string; marker: string; archive: string }> {
+  const { watch, tweak } = watchSetup(sub);
+  dropNzb(watch, 'test.nzb');
+  const app = await startApp(sub, [], tweak);
+  const archive = join(watch, 'test.nzb.hinzugefuegt');
+  await waitFor('Archiviert', async () => existsSync(archive), 20_000, app);
+  await stopApp(app);
+  const q = readQueue(app);
+  assert.equal(q.jobs.length, 1);
+  const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+  renameSync(archive, marker);
+  q.watchPending = [{ ...markId(marker), jobId: q.jobs[0].id }];
+  writeFileSync(join(app.data, 'queue.json'), JSON.stringify(q));
+  return { app, watch, jobId: q.jobs[0].id, marker, archive };
+}
+
+test('0.6.3 B10: Absturz nach dem Speichern – Quittung beim Start → kein Doppelimport, danach archiviert', { skip }, async () => {
+  const { app, watch, jobId } = await crashAfterSave('b10-crash');
+  const app2 = { ...app, proc: launch(app) };
+  try {
+    await waitPing(app2.base);
+    await waitFor('Archiviert', async () => existsSync(join(watch, 'test.nzb.hinzugefuegt')), 15_000, app2);
+    await sleep(6000);
+    assert.deepEqual((await api(app2, 'GET', '/api/state')).queue.map((j: any) => j.id), [jobId], 'kein zweiter Import');
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.equal(savedNzbs(app2), 1);
+    assert.deepEqual(await watchLog(app2), []);
+    await waitFor('Quittung entfernt', async () => readQueue(app2).watchPending?.length === 0, 10_000, app2);
+  } finally { await stopApp(app2); }
+});
+
+test('0.6.3 B2: Quittung, aber NZB-Kopie fehlt → beim Start erneut übernommen (ein Auftrag)', { skip }, async () => {
+  const { app, watch, jobId } = await crashAfterSave('b2-missing');
+  rmSync(join(app.data, 'nzb', `${jobId}.nzb`));
+  const app2 = { ...app, proc: launch(app) };
+  try {
+    await waitPing(app2.base);
+    await waitFor('Archiviert', async () => existsSync(join(watch, 'test.nzb.hinzugefuegt')), 15_000, app2);
+    await sleep(6000);
+    const q = (await api(app2, 'GET', '/api/state')).queue;
+    assert.equal(q.length, 1, 'genau ein Auftrag');
+    assert.notEqual(q[0].id, jobId);
+    assert.equal(savedNzbs(app2), 1);
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    const log = await logLines(app2);
+    assert.equal(log.filter((l) => l === 'info Überwachter Ordner: test.nzb: Auftrag fehlte nach Neustart – wird erneut übernommen').length, 1, log.join('\n'));
+  } finally { await stopApp(app2); }
+});
+
+test('0.6.3 B5: identisches Archiv liegt schon da, Markierung noch auch → Markierung weg, kein .1', { skip }, async () => {
+  const { app, watch, jobId, marker, archive } = await crashAfterSave('b5-same');
+  copyFileSync(marker, archive); // Absturz zwischen Link und Löschen (ohne Hardlink: Kopie)
+  const app2 = { ...app, proc: launch(app) };
+  try {
+    await waitPing(app2.base);
+    await waitFor('Markierung weg', async () => !existsSync(marker), 15_000, app2);
+    await sleep(6000);
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.deepEqual((await api(app2, 'GET', '/api/state')).queue.map((j: any) => j.id), [jobId]);
+  } finally { await stopApp(app2); }
+});
+
+test('0.6.3 B1: 13× dieselbe latest.nzb → 13 Aufträge und 13 Archive, ohne Meldung', { skip }, async () => {
+  const { watch, tweak } = watchSetup('b1-latest');
+  const app = await startApp('b1-latest', [], tweak);
+  const archives = () => readdirSync(watch).filter((n) => /^latest\.nzb\.hinzugefuegt(\.\d+)?$/.test(n)).length;
+  try {
+    for (let i = 1; i <= 13; i++) {
+      dropNzb(watch, 'latest.nzb'); // mtime zurückgesetzt → gleich übernommen
+      await waitFor(`Archiv ${i}`, async () => archives() === i && !existsSync(join(watch, 'latest.nzb')), 20_000, app);
+    }
+    assert.equal((await api(app, 'GET', '/api/state')).queue.length, 13);
+    assert.equal(archives(), 13);
+    assert.ok(existsSync(join(watch, 'latest.nzb.hinzugefuegt.12')));
+    assert.deepEqual(await watchLog(app), []);
+  } finally { await stopApp(app); }
+});
+
+test('0.6.3 B1: vorhandene Markierung – aus watch-imported.json archiviert, sonst eine Warnung', { skip }, async () => {
+  const { watch, tweak } = watchSetup('b1-marker');
+  // b) schon übernommen (watch-imported.json): Markierung archivieren, Eintrag entfernen, neue Datei übernehmen
+  const old = join(watch, 'alt.nzb.wird-hinzugefuegt');
+  writeFileSync(old, WATCH_NZB);
+  const data = join(home, 'b1-marker', 'data');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'watch-imported.json'), JSON.stringify([markId(old)]));
+  const app = await startApp('b1-marker', [], tweak);
+  try {
+    await sleep(1500);
+    assert.equal((await api(app, 'GET', '/api/state')).queue.length, 0, 'Start übernimmt die Markierung nicht');
+    dropNzb(watch, 'alt.nzb');
+    await waitFor('beide archiviert', async () => existsSync(join(watch, 'alt.nzb.hinzugefuegt.1')), 20_000, app);
+    assert.ok(existsSync(join(watch, 'alt.nzb.hinzugefuegt')));
+    assert.ok(!existsSync(old));
+    assert.equal((await api(app, 'GET', '/api/state')).queue.length, 1);
+    assert.deepEqual(JSON.parse(readFileSync(join(app.data, 'watch-imported.json'), 'utf8')), []);
+    // c) fremde Markierung: einmal warnen, neue Datei überspringen
+    writeFileSync(join(watch, 'neu.nzb.wird-hinzugefuegt'), WATCH_NZB);
+    dropNzb(watch, 'neu.nzb');
+    await waitFor('Warnung', async () => (await watchLog(app)).length > 0, 15_000, app);
+    await sleep(11_000);
+    assert.deepEqual(await watchLog(app), ['warn Überwachter Ordner: neu.nzb: frühere Übernahme liegt noch als neu.nzb.wird-hinzugefuegt – neue Datei wird übersprungen']);
+    assert.ok(existsSync(join(watch, 'neu.nzb')));
+    assert.equal((await api(app, 'GET', '/api/state')).queue.length, 1);
+  } finally { await stopApp(app); }
+});
+
+test('0.6.3 B1: lange Mehrbyte-Namen (250 Byte) → Archiv endet auf .nzb.hinzugefuegt, höchstens 255 Byte', { skip }, async () => {
+  const { watch, tweak } = watchSetup('b1-long');
+  const a = '€'.repeat(82) + '.nzb';
+  const b = '€'.repeat(81) + 'äx.nzb'; // gleicher Anfang
+  assert.equal(Buffer.byteLength(a), 250);
+  assert.equal(Buffer.byteLength(b), 250);
+  dropNzb(watch, a);
+  dropNzb(watch, b);
+  const app = await startApp('b1-long', [], tweak);
+  try {
+    await waitFor('beide archiviert', async () => readdirSync(watch).filter((n) => n.includes('.hinzugefuegt')).length === 2, 20_000, app);
+    const names = readdirSync(watch).sort();
+    assert.equal(names.length, 2, names.join('\n'));
+    for (const n of names) {
+      assert.ok(Buffer.byteLength(n) <= 255, `${Buffer.byteLength(n)} Byte`);
+      assert.match(n, /\.nzb\.hinzugefuegt(\.\d+)?$/);
+    }
+    assert.ok(names.some((n) => n.endsWith('.nzb.hinzugefuegt')));
+    assert.notEqual(names[0], names[1]);
+    assert.ok(!existsSync(join(watch, '.neobinz-import')), 'leerer Importordner entfernt');
+    assert.equal((await api(app, 'GET', '/api/state')).queue.length, 2);
+  } finally { await stopApp(app); }
+});
+
+test('0.6.3 B4: .neobinz-import ist eine Datei → genau eine Warnung je NZB in 20 s', { skip }, async () => {
+  const { watch, tweak } = watchSetup('b4-file');
+  writeFileSync(join(watch, '.neobinz-import'), 'x');
+  const n1 = 'ä'.repeat(120) + '.nzb';
+  const n2 = 'ö'.repeat(120) + '.nzb';
+  dropNzb(watch, n1);
+  dropNzb(watch, n2);
+  const app = await startApp('b4-file', [], tweak);
+  try {
+    await sleep(21_000);
+    const w = (await logLines(app)).filter((l) => !l.startsWith('info'));
+    assert.equal(w.length, 2, w.join('\n'));
+    for (const n of [n1, n2]) {
+      assert.equal(w.filter((l) => l.startsWith(`warn Überwachter Ordner: ${n}: kann nicht umbenannt werden (`) && l.endsWith(') – NZB wird nicht übernommen')).length, 1, w.join('\n'));
+    }
+    assert.equal((await api(app, 'GET', '/api/state')).queue.length, 0);
+    assert.equal(readFileSync(join(watch, '.neobinz-import'), 'utf8'), 'x', 'Datei bleibt unangetastet');
+  } finally { await stopApp(app); }
+});
+
+test('0.6.3 B10: mehrere NZBs in einem Durchgang → genau eine Platzprüfung, alle Aufträge starten', { skip }, async () => {
+  const rel = makeTestRelease([{ name: 'p.bin', data: randomBytes(60_000) }], { segmentSize: 30_000 });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(srv);
+  const { watch, tweak } = watchSetup('b10-space');
+  for (const n of ['a.nzb', 'b.nzb', 'c.nzb']) dropNzb(watch, n, rel.nzbXml);
+  const app = await startApp('b10-space', [{ port: srv.port, priority: 0 }], (c) => { tweak(c); c.post.par2 = false; c.post.extract = false; });
+  try {
+    await waitFor('archiviert', async () => readdirSync(watch).filter((n) => n.endsWith('.nzb.hinzugefuegt')).length === 3, 20_000, app);
+    const checks = (await logLines(app)).filter((l) => l.startsWith('info Testmodus: gebündelte Platzprüfung'));
+    assert.deepEqual(checks, ['info Testmodus: gebündelte Platzprüfung für 3 Aufträge aus dem überwachten Ordner']);
+    // spaceChecked: ein Auftrag startet erst nach der Platzprüfung → alle drei werden fertig
+    await waitHistory(app, 3);
+    await sleep(6000);
+    assert.equal((await logLines(app)).filter((l) => l.startsWith('info Testmodus: gebündelte Platzprüfung')).length, 1, 'Durchgänge ohne neue Aufträge prüfen nicht');
+  } finally { await stopApp(app); }
+});
+
+test('0.6.3 B6/B10: Speicherfehler während der Übernahme → erst nach erfolgreichem Speichern archiviert, Backoff gilt', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+  const { watch, tweak } = watchSetup('b6-save');
+  const app = await startApp('b6-save', [], tweak);
+  const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+  try {
+    chmodSync(app.data, 0o555);
+    try {
+      dropNzb(watch, 'test.nzb');
+      await waitFor('Markierung', async () => existsSync(marker), 20_000, app);
+      await waitFor('Speicherfehler', async () => (await logLines(app)).some((l) => l.startsWith('error Speichern fehlgeschlagen: ')), 15_000, app);
+      await sleep(20_000);
+      assert.ok(existsSync(marker), 'bleibt markiert, solange nicht gespeichert');
+      assert.ok(!existsSync(join(watch, 'test.nzb.hinzugefuegt')));
+    } finally { chmodSync(app.data, 0o755); }
+    await waitFor('Archiviert', async () => existsSync(join(watch, 'test.nzb.hinzugefuegt')), 90_000, app);
+    assert.equal(readQueue(app).jobs.length, 1, 'Auftrag gespeichert, bevor archiviert wurde');
+    const log = await logLines(app);
+    const m = log.map((l) => /^info Speichern wieder möglich \(nach (\d+) Fehlversuchen\)$/.exec(l)).find(Boolean);
+    assert.ok(m, log.join('\n'));
+    // Backoff 3 s, 6 s, 12 s … – der überwachte Ordner (alle 5 s) speichert nicht zusätzlich
+    assert.ok(Number(m![1]) <= 4, `Fehlversuche: ${m![1]}`);
+    assert.equal((await api(app, 'GET', '/api/state')).queue.length, 1);
+  } finally { await stopApp(app); }
+});
+
+test('0.6.3 B3: Markierung ändert sich vor dem Archivieren → Warnung, watch-imported.json, kein zweiter Auftrag', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+  const { watch, tweak } = watchSetup('b3-changed');
+  const app = await startApp('b3-changed', [], tweak);
+  const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+  let app2: App | null = null;
+  try {
+    chmodSync(app.data, 0o555);
+    try {
+      dropNzb(watch, 'test.nzb');
+      await waitFor('Markierung', async () => existsSync(marker), 20_000, app);
+      await waitFor('Speicherfehler', async () => (await logLines(app)).some((l) => l.startsWith('error Speichern fehlgeschlagen: ')), 15_000, app);
+      const t = new Date(Date.now() - 60_000);
+      utimesSync(marker, t, t); // z. B. ein Sync-Programm
+    } finally { chmodSync(app.data, 0o755); }
+    const text = 'warn Überwachter Ordner: test.nzb: wurde während der Übernahme verändert – bleibt als test.nzb.wird-hinzugefuegt liegen';
+    await waitFor('Warnung', async () => (await logLines(app)).includes(text), 90_000, app);
+    await sleep(6000);
+    assert.equal((await logLines(app)).filter((l) => l === text).length, 1);
+    assert.ok(existsSync(marker));
+    assert.ok(!existsSync(join(watch, 'test.nzb.hinzugefuegt')));
+    assert.deepEqual(JSON.parse(readFileSync(join(app.data, 'watch-imported.json'), 'utf8')), [markId(marker)]);
+    assert.equal((await api(app, 'GET', '/api/state')).queue.length, 1);
+    await stopApp(app);
+    app2 = { ...app, proc: launch(app) };
+    await waitPing(app2.base);
+    await sleep(7000);
+    assert.equal((await api(app2, 'GET', '/api/state')).queue.length, 1, 'kein zweiter Auftrag nach dem Neustart');
+    assert.equal(savedNzbs(app2), 1);
+  } finally { await stopApp(app2 ?? app); }
+});
+
+test('0.6.3 B8: Ablage als .fehler scheitert → eine Warnung', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+  const { watch, tweak } = watchSetup('b8-fehler');
+  writeFileSync(join(watch, 'kaputt.nzb.wird-hinzugefuegt'), 'keine NZB');
+  chmodSync(watch, 0o555);
+  try {
+    const app = await startApp('b8-fehler', [], tweak);
+    try {
+      const pre = 'warn Überwachter Ordner: kaputt.nzb: konnte nicht als .fehler abgelegt werden (';
+      await waitFor('Warnung', async () => (await logLines(app)).some((l) => l.startsWith(pre)), 15_000, app);
+      await sleep(6000);
+      const w = (await logLines(app)).filter((l) => l.startsWith(pre));
+      assert.equal(w.length, 1);
+      assert.match(w[0], /\)$/);
+      assert.ok((await logLines(app)).some((l) => l.startsWith('error Überwachter Ordner: kaputt.nzb: ')));
+    } finally { await stopApp(app); }
+  } finally { chmodSync(watch, 0o755); }
+});
+
+// ====================================================================== 0.6.3 Nachtrag C
+test('0.6.3 C1: Quittung mit Auftrag, Markierung beim Start verändert → kein Import, Warnung, watch-imported.json', { skip }, async () => {
+  const { app, watch, jobId, marker } = await crashAfterSave('c1-changed');
+  const t = new Date(Date.now() - 3000);
+  utimesSync(marker, t, t);
+  const app2 = { ...app, proc: launch(app) };
+  try {
+    await waitPing(app2.base);
+    const text = 'warn Überwachter Ordner: test.nzb: wurde während der Übernahme verändert – bleibt als test.nzb.wird-hinzugefuegt liegen';
+    await waitFor('Warnung', async () => (await logLines(app2)).includes(text), 15_000, app2);
+    await sleep(6000);
+    assert.deepEqual((await api(app2, 'GET', '/api/state')).queue.map((j: any) => j.id), [jobId], 'genau ein Auftrag');
+    assert.equal(savedNzbs(app2), 1);
+    assert.deepEqual(await watchLog(app2), [text]);
+    assert.deepEqual(readdirSync(watch), ['test.nzb.wird-hinzugefuegt'], 'nicht archiviert');
+    assert.deepEqual(JSON.parse(readFileSync(join(app2.data, 'watch-imported.json'), 'utf8')), [markId(marker)]);
+  } finally { await stopApp(app2); }
+});
+
+for (const variant of ['Verlauf', 'jobDone'] as const) {
+  test(`0.6.3 C2: Quittung, Auftrag nicht mehr in der Warteschlange (${variant}) → nur archiviert, kein neuer Auftrag`, { skip }, async () => {
+    const { app, watch, jobId } = await crashAfterSave(`c2-${variant}`);
+    const q = readQueue(app);
+    const job = q.jobs[0];
+    q.jobs = [];
+    if (variant === 'jobDone') q.watchPending[0].jobDone = true;
+    writeFileSync(join(app.data, 'queue.json'), JSON.stringify(q));
+    rmSync(join(app.data, 'queue.json.bak'), { force: true });
+    rmSync(join(app.data, 'nzb', `${jobId}.nzb`), { force: true });
+    if (variant === 'Verlauf') {
+      writeFileSync(join(app.data, 'history.json'), JSON.stringify([{ id: jobId, name: job.name, status: 'done', sizeBytes: 1, completedAt: Date.now(), durationSec: 1, path: '', message: 'ok', log: [] }]));
+    }
+    const app2 = { ...app, proc: launch(app) };
+    try {
+      await waitPing(app2.base);
+      await waitFor('Archiviert', async () => existsSync(join(watch, 'test.nzb.hinzugefuegt')), 15_000, app2);
+      await sleep(6000);
+      assert.equal((await api(app2, 'GET', '/api/state')).queue.length, 0, 'kein neuer Auftrag');
+      assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+      assert.ok(!(await logLines(app2)).some((l) => l.includes('Auftrag fehlte nach Neustart')));
+      assert.deepEqual(await watchLog(app2), []);
+    } finally { await stopApp(app2); }
+  });
+}
+
+test('0.6.3 C4: tmp-Reste *.neobinz-tmp im überwachten Ordner werden beim Start gelöscht (nur Dateien)', { skip }, async () => {
+  const { watch, tweak } = watchSetup('c4-tmp');
+  writeFileSync(join(watch, 'x.nzb.hinzugefuegt.neobinz-tmp'), 'halb');
+  writeFileSync(join(watch, '.0123456789ab.neobinz-tmp'), 'halb');
+  writeFileSync(join(watch, 'notiz.txt'), 'bleibt');
+  mkdirSync(join(watch, 'ordner.neobinz-tmp'));
+  mkdirSync(join(watch, 'sub'));
+  writeFileSync(join(watch, 'sub', 'tief.neobinz-tmp'), 'bleibt');
+  const app = await startApp('c4-tmp', [], tweak);
+  try {
+    await sleep(500);
+    assert.deepEqual(readdirSync(watch).sort(), ['notiz.txt', 'ordner.neobinz-tmp', 'sub']);
+    assert.ok(existsSync(join(watch, 'sub', 'tief.neobinz-tmp')), 'nicht rekursiv');
+  } finally { await stopApp(app); }
+});
+
+test('0.6.3 C1: Quittung überlebt den Start, neue gleichnamige NZB → übernommen (2 Aufträge, .hinzugefuegt.1); Feldreihenfolge in queue.json', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+  const { watch, tweak } = watchSetup('c1-new');
+  dropNzb(watch, 'test.nzb');
+  const app = await startApp('c1-new', [], tweak);
+  const archive = join(watch, 'test.nzb.hinzugefuegt');
+  await waitFor('Archiviert', async () => existsSync(archive), 20_000, app);
+  await stopApp(app);
+  const q = readQueue(app);
+  const jobId = q.jobs[0].id;
+  const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+  // Quittung mit bekanntem Auftrag, Markierung fehlt (z. B. schon archiviert, Quittung noch nicht entfernt)
+  const { size, mtime } = markId(archive);
+  q.watchPending = [{ path: marker, size, mtime, jobId }];
+  writeFileSync(join(app.data, 'queue.json'), JSON.stringify(q));
+  // überwachter Ordner beim Start nicht lesbar → die Quittung übersteht den Start
+  chmodSync(watch, 0o000);
+  const app2 = { ...app, proc: launch(app) };
+  try {
+    try {
+      await waitPing(app2.base);
+      await api(app2, 'POST', '/api/pause'); // Speichern auslösen, solange die Quittung noch besteht
+      await waitFor('gespeichert', async () => readQueue(app2).paused === true, 10_000, app2);
+      const text = readFileSync(join(app2.data, 'queue.json'), 'utf8');
+      const m = /"watchPending": \[\s*\{([^}]*)\}/.exec(text);
+      assert.ok(m, text);
+      assert.deepEqual([...m![1].matchAll(/"(\w+)":/g)].map((x) => x[1]), ['path', 'size', 'mtime', 'jobId'], 'Feldreihenfolge wie Node');
+    } finally { chmodSync(watch, 0o755); }
+    // neue gleichnamige NZB mit anderem Inhalt
+    const other = makeTestRelease([{ name: 'n.bin', data: randomBytes(3000) }], { segmentSize: 100_000 }).nzbXml;
+    dropNzb(watch, 'test.nzb', other);
+    await waitFor('neue NZB archiviert', async () => existsSync(archive + '.1'), 20_000, app2);
+    await sleep(6000);
+    const st = await api(app2, 'GET', '/api/state');
+    assert.equal(st.queue.length, 2, 'neue NZB übernommen');
+    assert.ok(st.queue.some((j: any) => j.id === jobId));
+    assert.deepEqual(await watchLog(app2), [], 'keine Warnung');
+    assert.deepEqual(readdirSync(watch).sort(), ['test.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt.1']);
+    const wi = join(app2.data, 'watch-imported.json');
+    if (existsSync(wi)) assert.deepEqual(JSON.parse(readFileSync(wi, 'utf8')), []);
+    await waitFor('Quittungen entfernt', async () => readQueue(app2).watchPending?.length === 0, 10_000, app2);
+  } finally { await stopApp(app2); }
 });

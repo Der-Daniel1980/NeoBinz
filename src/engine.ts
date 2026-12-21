@@ -1,7 +1,7 @@
 // Download-Engine: Warteschlange, Verteilung der Artikel auf Server/Verbindungen,
 // Zusammenbau der Dateien, Persistenz und Übergabe an die Nachbearbeitung.
 import { promises as fs, existsSync, statSync, readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
 import { join, basename, dirname, resolve, parse } from 'node:path';
 import { planSpace, looksLikeArchive, volumeInfo, type SpaceJob } from './diskspace.ts';
@@ -16,7 +16,7 @@ import { DecodePool } from './decode-pool.ts';
 import { runPostProcess, findTools } from './postprocess.ts';
 import { parsePar2File, md5First16k, isPar2File, type Par2FileEntry } from './par2.ts';
 import { sanitizeFilename, id as newId, TokenBucket, sleep, formatBytes, isWithin, isStrictlyInside, truncateUtf8, redactSecrets } from './util.ts';
-import { dataDir, writeJsonAtomic, removeStaleTmpFiles } from './config.ts';
+import { dataDir, writeJsonAtomic, writeFileDurable, syncDir, removeStaleTmpFiles } from './config.ts';
 
 /** Einzige Quelle der Versionsnummer ist package.json (wird mit installiert). */
 export const VERSION: string = (() => {
@@ -51,25 +51,140 @@ const serverDownMs = () => (testFast() ? 3_000 : 30 * 60_000);
 const otherOkMs = () => (testFast() ? 3_000 : 5 * 60_000);
 /** Abbruch vor der Statuszeile zählt als Artikelfehler, wenn derselbe Server so kürzlich auf BODY antwortete. */
 const RECENT_BODY_MS = 60_000;
-/** Höchstzahl der Einträge in watch-imported.json (die ältesten fallen heraus). */
-type WatchReceipt = { path: string; size: number; mtime: number };
+/**
+ * Quittung des überwachten Ordners (queue.json → `watchPending`): Markierung (Pfad, Größe, mtime in ms)
+ * und der daraus angelegte Auftrag. Quittungen aus 0.6.2 haben kein `jobId`.
+ */
+type WatchReceipt = { path: string; size: number; mtime: number; jobId?: string; jobDone?: true };
+type FileId = { size: number; mtime: number; isFile: boolean };
 
-async function archiveWatch(source: string, orig: string, suffix: string): Promise<void> {
-  const base = join(dirname(orig), truncateUtf8(basename(orig), 238));
-  for (let i = 0; i < 10; i++) {
-    const target = base + '.' + suffix + (i ? '.' + i : '');
+/** mtime in ganzen Millisekunden, abgerundet aus Nanosekunden (wie Rust `as_millis()`). */
+export function mtimeMsFromNs(ns: bigint): number {
+  return Number(ns / 1_000_000n);
+}
+
+/** Größe und mtime (ms, aus ns abgerundet) ohne Symlinks zu folgen; `null`, wenn nicht vorhanden. */
+async function fileId(p: string): Promise<FileId | null> {
+  try {
+    const st = await fs.lstat(p, { bigint: true });
+    return { size: Number(st.size), mtime: mtimeMsFromNs(st.mtimeNs), isFile: st.isFile() };
+  } catch { return null; }
+}
+
+/** Höchstlänge eines Dateinamens (Byte) und Platz für die längste Ausweichnummer. */
+const ARCHIVE_NAME_MAX = 255;
+const ARCHIVE_NUM_RESERVE = '.99999'.length;
+const ARCHIVE_MAX_NUM = 99_999;
+const ARCHIVE_MAX_TRIES = 10_000;
+/** Größere Dateien gelten beim Vergleich „schon archiviert?“ nie als identisch. */
+const ARCHIVE_IDENTICAL_MAX = 64 * 1024 * 1024;
+
+/**
+ * Archivname ohne Nummer: `<name>.<suffix>`. Wäre `<name>.<suffix>.99999` länger als 255 Byte, wird
+ * nur der Teil vor `.nzb` UTF-8-sicher gekürzt, die Endung `.nzb` bleibt immer erhalten.
+ */
+export function watchArchiveBase(name: string, suffix: string): string {
+  const tail = '.' + suffix;
+  const tailBytes = Buffer.byteLength(tail);
+  if (Buffer.byteLength(name) + tailBytes + ARCHIVE_NUM_RESERVE <= ARCHIVE_NAME_MAX) return name + tail;
+  const ext = /\.nzb$/i.test(name) ? name.slice(-4) : '';
+  const stem = ext ? name.slice(0, -4) : name;
+  return truncateUtf8(stem, ARCHIVE_NAME_MAX - ARCHIVE_NUM_RESERVE - tailBytes - ext.length) + ext + tail;
+}
+
+/** Ist `target` schon eine Kopie von `source` (gleiche Datei oder gleiche Größe und gleiche Bytes, höchstens 64 MB)? */
+async function sameContent(source: string, target: string): Promise<boolean> {
+  try {
+    const [a, b] = await Promise.all([fs.stat(source, { bigint: true }), fs.lstat(target, { bigint: true })]);
+    if (!b.isFile() || !a.isFile()) return false;
+    // dieselbe Datei (Hardlink): nur mit exakten dev/ino; unter Windows nur Größe und Bytes (wie Rust)
+    if (process.platform !== 'win32' && a.dev === b.dev && a.ino === b.ino) return true;
+    if (a.size !== b.size || a.size > BigInt(ARCHIVE_IDENTICAL_MAX)) return false;
+    const [x, y] = await Promise.all([fs.readFile(source), fs.readFile(target)]);
+    return x.equals(y);
+  } catch { return false; }
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  return fs.lstat(p).then(() => true, () => false);
+}
+
+/**
+ * Legt `source` unter `target` ab, ohne etwas zu überschreiben: Hardlink, sonst Kopie über
+ * `<target>.neobinz-tmp` (fsync) und dann Hardlink bzw. „existiert nicht“ + rename.
+ * Ergebnis `exists`: der Zielname ist schon belegt (nichts verändert).
+ */
+async function placeNoOverwrite(source: string, target: string): Promise<'placed' | 'exists'> {
+  try {
+    await fs.link(source, target);
+    return 'placed';
+  } catch (e: any) {
+    if (e?.code === 'EEXIST') return 'exists';
+    if (await pathExists(target)) return 'exists';
+    if (!(await pathExists(source))) throw e;
+  }
+  // Dateisystem ohne Hardlinks (FAT, exFAT, manche Netzlaufwerke)
+  // zu langer Name: versteckter Zufallsname im selben Ordner (wie Rust)
+  const tmp = Buffer.byteLength(basename(target) + '.neobinz-tmp') > ARCHIVE_NAME_MAX
+    ? join(dirname(target), `.${randomBytes(6).toString('hex')}.neobinz-tmp`)
+    : target + '.neobinz-tmp';
+  try {
+    await fs.copyFile(source, tmp);
+    const fh = await fs.open(tmp, 'r+');
+    try { await fh.sync(); } finally { await fh.close(); }
     try {
-      await fs.link(source, target);
+      await fs.link(tmp, target);
     } catch (e: any) {
-      if (e.code === 'EEXIST' || existsSync(target)) continue;
-      await fs.copyFile(source, target, fs.constants.COPYFILE_EXCL);
+      if (e?.code === 'EEXIST' || (await pathExists(target))) {
+        await fs.rm(tmp, { force: true }).catch(() => {});
+        return 'exists';
+      }
+      await fs.rename(tmp, target);
+      return 'placed';
     }
-    await fs.unlink(source);
-    return;
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    return 'placed';
+  } catch (e) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
+/**
+ * Archiviert eine Markierung als `<name>.<suffix>`, `.1`, `.2` … (nie überschreibend). Beginnt nach
+ * einmaligem Lesen des Ordners bei der kleinsten freien Nummer; höchstens 10 000 Versuche (und
+ * Nummer ≤ 99 999), sonst Fehler. `recover` (Markierung aus einem früheren Lauf): ein schon vorhandenes,
+ * inhaltlich identisches Archiv (Absturz zwischen Ablegen und Löschen) zählt als erledigt, dann wird nur
+ * die Quelle gelöscht. Ohne `recover` bekommt jede Übernahme ihr eigenes Archiv, auch bei gleichem Inhalt.
+ */
+async function archiveWatch(source: string, orig: string, suffix: string, recover = false): Promise<void> {
+  const dir = dirname(orig);
+  await archiveWatchIn(dir, source, orig, suffix, recover);
+  // Ablage und Löschen der Markierung dauerhaft machen, bevor die Quittung entfernt wird (nicht unter Windows)
+  await syncDir(dir);
+  if (resolve(dirname(source)) !== resolve(dir)) await syncDir(dirname(source));
+}
+
+async function archiveWatchIn(dir: string, source: string, orig: string, suffix: string, recover: boolean): Promise<void> {
+  const base = watchArchiveBase(basename(orig), suffix);
+  const cand = (n: number) => join(dir, n ? `${base}.${n}` : base);
+  const names = new Set(await fs.readdir(dir).catch(() => [] as string[]));
+  let n = 0;
+  for (; n <= ARCHIVE_MAX_NUM && names.has(basename(cand(n))); n++) {
+    if (recover && (await sameContent(source, cand(n)))) { await fs.unlink(source); return; }
+  }
+  for (let tries = 0; tries < ARCHIVE_MAX_TRIES && n <= ARCHIVE_MAX_NUM; tries++, n++) {
+    const target = cand(n);
+    if (!names.has(basename(target)) && (await placeNoOverwrite(source, target)) === 'placed') {
+      await fs.unlink(source);
+      return;
+    }
+    if (recover && (await sameContent(source, target))) { await fs.unlink(source); return; }
   }
   throw new Error('Alle Ausweichnamen belegt');
 }
 
+/** Höchstzahl der Einträge in watch-imported.json (die ältesten fallen heraus). */
 const WATCH_IMPORTED_MAX = 200;
 const SAVE_BACKOFF_MS = 3_000;          // Speichern: 3 s → 6 s → 12 s … höchstens 60 s
 const SAVE_BACKOFF_MAX_MS = 60_000;
@@ -196,6 +311,10 @@ export class Engine extends EventEmitter {
   watchWarned = new Set<string>();   // überwachter Ordner: Pfade, zu denen schon gewarnt wurde
   watchStartupDone = false;
   watchPending: WatchReceipt[] = [];
+  /** Quittungen aus queue.json, deren Auftrag beim Start fehlte (Markierung wird erneut übernommen). */
+  watchLost: WatchReceipt[] = [];
+  /** Beim Start aus queue.json übernommene Quittungen (Archivieren mit Identitätsprüfung, B5). */
+  watchRestored = new Set<WatchReceipt>();
 
   constructor(cfg: Config) {
     super();
@@ -883,6 +1002,7 @@ export class Engine extends EventEmitter {
     this.history.unshift(entry);
     if (this.history.length > 500) this.history.length = 500;
     this.jobs = this.jobs.filter((j) => j !== job);
+    this.markWatchJobDone(job.id);
     if (success) {
       // nur Ordner aufräumen, aus denen tatsächlich per MD5 übernommen wurde
       const key = (d: string) => resolve(d).toLowerCase();
@@ -912,10 +1032,11 @@ export class Engine extends EventEmitter {
       password, category: opts.category ?? doc.meta.category?.[0] ?? null,
       added: Date.now(), paused: !!opts.paused,
     });
-    await fs.writeFile(join(dataDir(), 'nzb', `${jid}.nzb`), serializeNzb(doc), 'utf8');
+    // dauerhaft schreiben, bevor eine Quittung gespeichert werden kann (sonst Auftrag weg, Quelle archiviert)
+    await writeFileDurable(join(dataDir(), 'nzb', `${jid}.nzb`), serializeNzb(doc));
     await this.startAdoptCheck(job);
     this.jobs.push(job);
-    if (receipt) this.watchPending.push(receipt);
+    if (receipt) this.watchPending.push({ path: receipt.path, size: receipt.size, mtime: receipt.mtime, jobId: jid });
     else await this.evaluateSpace().catch(() => { job.spaceChecked = true; });
     const total = job.files.reduce((a, f) => a + f.totalBytes, 0);
     this.log('info', `Hinzugefügt: ${job.files.length} Dateien, ${formatBytes(total)}${password ? ', mit Passwort' : ''}`, job);
@@ -1048,6 +1169,7 @@ export class Engine extends EventEmitter {
     const j = this.getJob(jid);
     j.deleted = true;
     this.jobs = this.jobs.filter((x) => x !== j);
+    this.markWatchJobDone(j.id);
     this.postQueue = this.postQueue.filter((x) => x !== j);
     for (const f of j.files) { while (f.writes > 0) await sleep(5); await this.closeFile(f); }
     if (deleteFiles) await fs.rm(j.dir, { recursive: true, force: true }).catch(() => {});
@@ -1190,7 +1312,21 @@ export class Engine extends EventEmitter {
   async scanWatchDir(): Promise<void> {
     if (this.watchScanning) return; // ein Durchgang zur Zeit
     this.watchScanning = true;
-    try { await this.scanWatchDirOnce(); } finally { this.watchScanning = false; }
+    try {
+      await this.scanWatchDirOnce();
+    } finally {
+      await this.removeEmptyImportDir();
+      this.watchScanning = false;
+    }
+  }
+
+  /** `.neobinz-import` am Ende eines Durchgangs entfernen, wenn leer (nur rmdir, nie rekursiv, nie über Symlinks). */
+  private async removeEmptyImportDir(): Promise<void> {
+    const dir = this.cfg.watchDir;
+    if (!dir) return;
+    const long = join(dir, '.neobinz-import');
+    const st = await fs.lstat(long).catch(() => null);
+    if (st?.isDirectory()) await fs.rmdir(long).catch(() => {});
   }
 
   private async scanWatchDirOnce(): Promise<void> {
@@ -1198,25 +1334,32 @@ export class Engine extends EventEmitter {
     if (!dir || !existsSync(dir)) return;
     const entries = await fs.readdir(dir, { withFileTypes: true });
     const long = join(dir, '.neobinz-import');
+    const added: string[] = []; // in diesem Durchgang angelegte Aufträge (für die gebündelte Platzprüfung)
+    const note = (jid: string | null) => { if (jid) added.push(jid); };
     if (!this.watchStartupDone) {
       this.watchStartupDone = true;
+      // Reste abgebrochener Kopien (`….neobinz-tmp`, auch `.<12 hex>.neobinz-tmp`): nur Dateien, nicht rekursiv
+      for (const e of entries) {
+        if (e.isFile() && e.name.endsWith('.neobinz-tmp')) await fs.unlink(join(dir, e.name)).catch(() => {});
+      }
       const done = await this.loadWatchImported();
       if (await fs.lstat(long).then(st => st.isDirectory(), () => false)) {
-        for (const e of await fs.readdir(long, { withFileTypes: true })) {
-          if (e.isFile() && /\.nzb$/i.test(e.name)) await this.importWatched(join(long, e.name), join(dir, e.name), e.name, done);
+        let inner: import('node:fs').Dirent[] | null = null;
+        try { inner = await fs.readdir(long, { withFileTypes: true }); } catch {
+          // nicht lesbar: keine spätere „Auftrag fehlte“-Meldung für Markierungen dort
+          this.watchLost = this.watchLost.filter((x) => resolve(dirname(x.path)) !== resolve(long));
+        }
+        for (const e of inner ?? []) {
+          if (e.isFile() && /\.nzb$/i.test(e.name)) note(await this.importWatched(join(long, e.name), join(dir, e.name), e.name, done, true));
         }
       }
       for (const e of entries) {
         if (!e.isFile() || !/\.nzb\.wird-hinzugefuegt$/i.test(e.name)) continue;
-        const claimed = join(dir, e.name);
-        // schon übernommen, ließ sich nur nicht umbenennen (gleicher Pfad, gleiche Größe und mtime)
-        try {
-          const st = await fs.stat(claimed);
-          if (done.some((x) => x.path === claimed && x.size === st.size && x.mtime === Math.floor(st.mtimeMs))) continue;
-        } catch { continue; }
         const base = e.name.slice(0, -'.wird-hinzugefuegt'.length);
-        await this.importWatched(claimed, join(dir, base), base);
+        // schon übernommen, ließ sich nur nicht umbenennen (gleicher Pfad, gleiche Größe und mtime): importWatched prüft `done`
+        note(await this.importWatched(join(dir, e.name), join(dir, base), base, done, true));
       }
+      this.watchLost = [];
     }
     for (const e of entries) {
       if (!e.isFile() || !/\.nzb$/i.test(e.name)) continue;
@@ -1228,10 +1371,12 @@ export class Engine extends EventEmitter {
       } catch { continue; } // inzwischen weg
       try {
         if (dirname(claimed) === long) {
-          await fs.mkdir(long, { recursive: true });
+          const pre = await fs.lstat(long).catch(() => null);
+          if (pre && !pre.isDirectory()) throw new Error('Importordner nicht verfügbar');
+          if (!pre) await fs.mkdir(long).catch((e: any) => { if (e?.code !== 'EEXIST') throw e; });
           if (!(await fs.lstat(long)).isDirectory()) throw new Error('Importordner nicht verfügbar');
         }
-        if (existsSync(claimed)) continue;
+        if (await pathExists(claimed) && !(await this.clearOldMarker(claimed, p, e.name))) continue;
         await fs.rename(p, claimed);
       } catch (err: any) {
         if (err?.code === 'ENOENT') continue; // inzwischen entfernt
@@ -1242,12 +1387,21 @@ export class Engine extends EventEmitter {
         continue;
       }
       this.watchWarned.delete(p);
-      await this.importWatched(claimed, p, e.name);
+      this.watchWarned.delete(claimed);
+      note(await this.importWatched(claimed, p, e.name));
+    }
+    if (added.length) {
+      // eine Platzprüfung für alle neuen Aufträge dieses Durchgangs, auch wenn danach nicht gespeichert werden kann
+      const fresh = this.jobs.filter((j) => added.includes(j.id));
+      await this.evaluateSpace().catch(() => { for (const j of fresh) j.spaceChecked = true; this.wake(); });
+      if (testFast()) this.log('info', `Testmodus: gebündelte Platzprüfung für ${added.length} Aufträge aus dem überwachten Ordner`);
     }
     if (!this.watchPending.length) return;
-    await this.evaluateSpace();
+    // Speicher-Backoff aktiv: nicht selbst speichern; archiviert wird nach dem nächsten erfolgreichen Speichern
+    if (this.saveFailures > 0 && Date.now() < this.saveRetryAt) return;
     if (!(await this.saveNow())) return;
-    for (const id of this.watchPending) {
+    const pending = this.watchPending;
+    for (const id of pending) {
       const claimed = id.path;
       const name = basename(claimed);
       const base = dirname(claimed) === long ? name : name.replace(/\.wird-hinzugefuegt$/, '');
@@ -1255,43 +1409,118 @@ export class Engine extends EventEmitter {
       if (dirname(claimed) === long) {
         if (!(await fs.lstat(long).then(st => st.isDirectory(), () => false))) continue;
       } else if (resolve(dirname(claimed)) !== resolve(dir) || base === name) continue;
-      const st = await fs.lstat(claimed).catch(() => null);
-      if (!st?.isFile() || st.size !== id.size || Math.floor(st.mtimeMs) !== id.mtime) continue;
-      await this.finishWatch(claimed, join(dir, base), base);
+      const st = await fileId(claimed);
+      if (!st?.isFile) continue; // Markierung inzwischen weg: Quittung ohne Meldung entfernen
+      if (st.size !== id.size || st.mtime !== id.mtime) {
+        // eine neuere Quittung für genau diese Datei (Neustart nach Absturz) erledigt das Archivieren
+        if (pending.some((o) => o !== id && o.path === claimed && o.size === st.size && o.mtime === st.mtime)) continue;
+        // verändert (z. B. Sync-Programm): nicht archivieren, aber als übernommen merken → kein zweiter Import
+        await this.addWatchImported({ path: claimed, size: st.size, mtime: st.mtime });
+        if (!this.watchWarned.has(claimed)) {
+          this.watchWarned.add(claimed);
+          this.log('warn', `Überwachter Ordner: ${base}: wurde während der Übernahme verändert – bleibt als ${name} liegen`);
+        }
+        continue;
+      }
+      await this.finishWatch(claimed, join(dir, base), base, this.watchRestored.has(id));
     }
-    this.watchPending = [];
+    this.watchPending = this.watchPending.filter((x) => !pending.includes(x));
+    for (const x of pending) this.watchRestored.delete(x);
     this.dirty = true;
   }
 
-  /** Importiert eine schon als `.wird-hinzugefuegt` markierte NZB (`base` = ursprünglicher Pfad `x.nzb`). */
-  async importWatched(claimed: string, base: string, name: string, done: WatchReceipt[] = []): Promise<void> {
-    const st = await fs.stat(claimed).catch(() => null);
-    if (!st) return;
-    const id = { path: claimed, size: st.size, mtime: Math.floor(st.mtimeMs) };
-    const matches = (x: WatchReceipt) => x.path === claimed && x.size === id.size && x.mtime === id.mtime;
-    if (this.watchPending.some(matches) || done.some(matches)) return;
-    try {
-      await this.addNzb(await fs.readFile(claimed, 'utf8'), name, {}, id);
-    } catch (err: any) {
-      this.log('error', `Überwachter Ordner: ${name}: ${errMsg(err)}`);
-      await archiveWatch(claimed, base, 'fehler').catch(() => {});
+  /** Auftrag verlässt die Warteschlange (fertig, fehlgeschlagen, gelöscht): offene Quittungen merken sich das (`jobDone`). */
+  private markWatchJobDone(jid: string): void {
+    for (const r of this.watchPending) {
+      if (r.jobId === jid && !r.jobDone) { r.jobDone = true; this.dirty = true; }
     }
   }
 
-  private async finishWatch(claimed: string, base: string, name: string): Promise<void> {
+  /**
+   * Eine neue `x.nzb` trifft auf eine vorhandene Markierung. `true`: Markierung ist weg, die neue Datei
+   * kann übernommen werden; `false`: in diesem Durchgang überspringen.
+   */
+  private async clearOldMarker(claimed: string, p: string, name: string): Promise<boolean> {
+    // a) gehört zur laufenden Übernahme: der nächste Durchgang nimmt die neue Datei
+    if (this.watchPending.some((x) => x.path === claimed)) return false;
+    // b) schon übernommen (watch-imported.json): wegarchivieren, dann die neue Datei normal übernehmen
+    const st = await fileId(claimed);
+    if (st?.isFile && (await this.loadWatchImported()).some((x) => x.path === claimed && x.size === st.size && x.mtime === st.mtime)) {
+      try {
+        await archiveWatch(claimed, p, 'hinzugefuegt', true);
+        await this.removeWatchImported(claimed);
+        return true;
+      } catch { /* weiter mit c) */ }
+    }
+    // c) sonst: einmal warnen; die Markierung wird beim nächsten Start wiederhergestellt
+    if (!this.watchWarned.has(p)) {
+      this.watchWarned.add(p);
+      this.log('warn', `Überwachter Ordner: ${name}: frühere Übernahme liegt noch als ${basename(claimed)} – neue Datei wird übersprungen`);
+    }
+    return false;
+  }
+
+  /**
+   * Importiert eine schon als `.wird-hinzugefuegt` markierte NZB (`base` = ursprünglicher Pfad `x.nzb`).
+   * Ergebnis: ID des neuen Auftrags bzw. `null` (übersprungen oder fehlerhaft). `startup`: Markierung lag schon
+   * vor diesem Start da (nur aus dem Start-Durchgang gesetzt).
+   */
+  async importWatched(claimed: string, base: string, name: string, done: WatchReceipt[] = [], startup = false): Promise<string | null> {
+    const st = await fileId(claimed);
+    if (!st?.isFile) return null;
+    const id = { path: claimed, size: st.size, mtime: st.mtime };
+    const matches = (x: WatchReceipt) => x.path === claimed && x.size === id.size && x.mtime === id.mtime;
+    if (this.watchPending.some(matches) || done.some(matches)) return null;
+    // Nur beim Start für schon vorhandene Markierungen: Quittung aus queue.json mit bekanntem Auftrag gilt schon bei
+    // gleichem Pfad (verändert → B3 am Ende des Durchgangs). Eine im normalen Durchgang neu markierte Datei ist neu.
+    if (startup && this.watchPending.some((x) => x.path === claimed && x.jobId !== undefined && this.watchRestored.has(x))) return null;
+    if (this.watchLost.some((x) => x.path === claimed)) {
+      this.watchLost = this.watchLost.filter((x) => x.path !== claimed);
+      this.log('info', `Überwachter Ordner: ${name}: Auftrag fehlte nach Neustart – wird erneut übernommen`);
+    }
+    try {
+      return await this.addNzb(await fs.readFile(claimed, 'utf8'), name, {}, id);
+    } catch (err: any) {
+      this.log('error', `Überwachter Ordner: ${name}: ${errMsg(err)}`);
+      try {
+        await archiveWatch(claimed, base, 'fehler');
+      } catch (e2: any) {
+        if (!this.watchWarned.has(claimed)) {
+          this.watchWarned.add(claimed);
+          this.log('warn', `Überwachter Ordner: ${name}: konnte nicht als .fehler abgelegt werden (${errMsg(e2)})`);
+        }
+      }
+      return null;
+    }
+  }
+
+  private async finishWatch(claimed: string, base: string, name: string, recover = false): Promise<void> {
     let firstErr;
     try {
-      await archiveWatch(claimed, base, 'hinzugefuegt');
+      await archiveWatch(claimed, base, 'hinzugefuegt', recover);
       return;
     } catch (err) { firstErr = err; }
     // Kein Name ging: merken, damit der Neustart die Datei nicht ein zweites Mal übernimmt
-    try {
-      const st = await fs.stat(claimed);
-      const list = (await this.loadWatchImported()).filter((x) => x.path !== claimed);
-      list.push({ path: claimed, size: st.size, mtime: Math.floor(st.mtimeMs) });
-      await writeJsonAtomic(join(dataDir(), 'watch-imported.json'), list.slice(-WATCH_IMPORTED_MAX));
-    } catch { /* Datei inzwischen weg bzw. Datenordner nicht schreibbar */ }
+    const st = await fileId(claimed);
+    if (st) await this.addWatchImported({ path: claimed, size: st.size, mtime: st.mtime });
     this.log('warn', `Überwachter Ordner: ${name}: übernommen, aber nicht umbenannt (${errMsg(firstErr)}) – bleibt als ${basename(claimed)} liegen`);
+  }
+
+  /** Eintrag in watch-imported.json setzen (ein Eintrag je Pfad, höchstens 200). */
+  private async addWatchImported(entry: { path: string; size: number; mtime: number }): Promise<void> {
+    try {
+      const list = (await this.loadWatchImported()).filter((x) => x.path !== entry.path);
+      list.push(entry);
+      await writeJsonAtomic(join(dataDir(), 'watch-imported.json'), list.slice(-WATCH_IMPORTED_MAX));
+    } catch { /* Datenordner nicht schreibbar */ }
+  }
+
+  private async removeWatchImported(path: string): Promise<void> {
+    try {
+      const list = await this.loadWatchImported();
+      if (!list.some((x) => x.path === path)) return;
+      await writeJsonAtomic(join(dataDir(), 'watch-imported.json'), list.filter((x) => x.path !== path));
+    } catch { /* Datenordner nicht schreibbar */ }
   }
 
   /** Liste schon übernommener `.wird-hinzugefuegt`-Dateien (watch-imported.json im Datenordner). */
@@ -1718,7 +1947,6 @@ export class Engine extends EventEmitter {
     if (Array.isArray(hist)) this.history = hist;
     const q = await readJson(join(dir, 'queue.json'));
     if (!q || !Array.isArray(q.jobs)) return;
-    if (Array.isArray(q.watchPending)) this.watchPending = q.watchPending.filter((x: WatchReceipt) => typeof x?.path === 'string');
     // `tried`-Bits gehören zu Server-Positionen: andere Serverliste → Bits gelten nicht mehr
     const savedIds = Array.isArray(q.serverIds) ? q.serverIds.map(String) : null;
     const resetTried = !savedIds || savedIds.join('\n') !== this.serverIds().join('\n');
@@ -1786,6 +2014,19 @@ export class Engine extends EventEmitter {
       }
     }
     if (q.paused) this.paused = true;
+    // Quittungen gelten nur, wenn ihr Auftrag geladen wurde; ohne `jobId` (0.6.2) wie bisher immer
+    if (Array.isArray(q.watchPending)) {
+      // „Auftrag bekannt“: in der Warteschlange, im Verlauf oder als erledigt markiert (jobDone)
+      const ids = new Set([...this.jobs.map((j) => j.id), ...this.history.map((h: any) => h?.id).filter((x: any) => typeof x === 'string')]);
+      for (const x of q.watchPending) {
+        if (typeof x?.path !== 'string' || typeof x.size !== 'number' || typeof x.mtime !== 'number') continue;
+        const r: WatchReceipt = { path: x.path, size: x.size, mtime: x.mtime };
+        if (typeof x.jobId === 'string') r.jobId = x.jobId;
+        if (x.jobDone === true) r.jobDone = true;
+        if (r.jobId === undefined || r.jobDone || ids.has(r.jobId)) { this.watchPending.push(r); this.watchRestored.add(r); }
+        else this.watchLost.push(r);
+      }
+    }
   }
 }
 
