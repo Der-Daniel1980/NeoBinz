@@ -92,12 +92,28 @@ async function fileId(p: string): Promise<FileId | null> {
 /** Zustand einer Markierung: vorhanden (Größe, mtime), wirklich weg (`missing`) oder nicht abfragbar (`unknown`). */
 type MarkerState = { size: number; mtime: number } | 'missing' | 'unknown';
 
+/** Ist der Ordner lesbar und enthält mindestens einen Eintrag? (liest höchstens einen Block) */
+async function dirHasEntries(dir: string): Promise<boolean> {
+  try {
+    const d = await fs.opendir(dir);
+    try { return (await d.read()) !== null; } finally { await d.close(); }
+  } catch { return false; }
+}
+
 /**
  * Nur „wirklich weg“ darf eine Quittung oder einen Nachweis entfernen: lstat scheitert mit ENOENT/ENOTDIR oder
  * der Pfad ist keine reguläre Datei. Jeder andere Fehler heißt „nicht abfragbar“ (behalten, später erneut versuchen).
+ * Ist der überwachte Ordner `dir` leer oder nicht lesbar, gilt eine fehlende Markierung ebenfalls als nicht abfragbar:
+ * so sieht ein Einhängepunkt ohne eingehängtes Laufwerk aus. Geprüft wird das erst nach der Markierung, damit auch
+ * ein Aushängen mitten im Durchgang zählt.
  * `long` ist `.neobinz-import`: als Symlink wird der Ordner nie angefasst (Markierung gilt als nicht abfragbar).
  */
-async function markerState(claimed: string, long: string): Promise<MarkerState> {
+async function markerState(claimed: string, dir: string, long: string): Promise<MarkerState> {
+  const st = await markerStat(claimed, long);
+  return st === 'missing' && !(await dirHasEntries(dir)) ? 'unknown' : st;
+}
+
+async function markerStat(claimed: string, long: string): Promise<MarkerState> {
   try {
     if (dirname(claimed) === long) {
       const d = await fs.lstat(long);
@@ -1573,6 +1589,7 @@ export class Engine extends EventEmitter {
     // neu aufgetauchte NZB (gegenüber dem letzten Durchgang) oder neu übernommene Datei: Abstand zurück auf 5 s
     let fresh = false;
     const seen = new Set<string>();
+    let indexed: Set<string> | null = null; // Pfade in watch-imported.json, erst bei der ersten neuen Datei gelesen
     for (const e of entries) {
       if (!e.isFile() || !/\.nzb$/i.test(e.name)) continue;
       seen.add(e.name);
@@ -1590,7 +1607,12 @@ export class Engine extends EventEmitter {
           if (!pre) await fs.mkdir(long).catch((e: any) => { if (e?.code !== 'EEXIST') throw e; });
           if (!(await fs.lstat(long)).isDirectory()) throw new Error('Importordner nicht verfügbar');
         }
-        if (await pathExists(claimed) && !(await this.clearOldMarker(claimed, p, e.name))) continue;
+        if (await pathExists(claimed)) {
+          if (!(await this.clearOldMarker(claimed, p, e.name))) continue;
+        } else {
+          indexed ??= new Set((await this.loadWatchImported()).map((x) => x.path));
+          await this.forgetOldMarker(claimed, p, indexed.has(claimed));
+        }
         await fs.rename(p, claimed);
       } catch (err: any) {
         if (err?.code === 'ENOENT') continue; // inzwischen entfernt
@@ -1629,10 +1651,16 @@ export class Engine extends EventEmitter {
       const name = basename(claimed);
       const base = watchOrigName(dir, long, claimed);
       if (base === null) continue;
-      const st = await markerState(claimed, long);
-      // nicht abfragbar (EACCES, EIO, Netzlaufwerk): Quittung behalten und später erneut versuchen
+      const st = await markerState(claimed, dir, long);
+      // nicht abfragbar (EACCES, EIO, Netzlaufwerk, leerer Ordner): Quittung behalten und später erneut versuchen
       if (st === 'unknown') { retry.add(claimed); continue; }
-      if (st === 'missing') continue; // Markierung wirklich weg: Quittung ohne Meldung entfernen
+      if (st === 'missing') {
+        // Quittung aus dem letzten Lauf, und genau diese Datei liegt wieder als x.nzb da: nur das Umbenennen ging
+        // verloren (Stromausfall). Quittung behalten, bis ein Durchgang die Datei wieder markiert (kein zweiter Import).
+        const orig = this.watchRestored.has(id) ? await fileId(join(dir, base)).catch(() => null) : null;
+        if (orig?.isFile && orig.size === id.size && orig.mtime === id.mtime) retry.add(claimed);
+        continue; // sonst Markierung wirklich weg: Quittung ohne Meldung entfernen
+      }
       if (st.size !== id.size || st.mtime !== id.mtime) {
         // eine neuere Quittung für genau diese Datei (Neustart nach Absturz) erledigt das Archivieren
         if (pending.some((o) => o !== id && o.path === claimed && o.size === st.size && o.mtime === st.mtime)) continue;
@@ -1698,7 +1726,7 @@ export class Engine extends EventEmitter {
     for (const x of list) {
       const base = watchOrigName(dir, long, x.path);
       if (base === null) { keep.push(x); continue; }
-      const st = await markerState(x.path, long);
+      const st = await markerState(x.path, dir, long);
       if (st === 'missing') continue;
       if (st === 'unknown' || st.size !== x.size || st.mtime !== x.mtime) { keep.push(x); continue; }
       try {
@@ -1750,6 +1778,28 @@ export class Engine extends EventEmitter {
   }
 
   /**
+   * Vor dem Markieren einer neuen `x.nzb`, wenn am Zielpfad keine Markierung liegt: einen veralteten Nachweis und
+   * veraltete Quittungen für diesen Pfad entfernen. Sonst gälte die neue Datei nach einem Absturz zwischen Umbenennen
+   * und Speichern als schon übernommen. Ausnahme: Eine Quittung aus dem letzten Lauf für genau diese Datei (Größe,
+   * mtime) bleibt – dann ging nur das Umbenennen verloren (Stromausfall), der Auftrag ist schon da.
+   */
+  private async forgetOldMarker(claimed: string, p: string, indexed: boolean): Promise<void> {
+    if (!indexed && !this.watchPending.some((x) => x.path === claimed)) return;
+    if (await fileId(claimed)) return; // nicht abfragbar: wirft, die Datei wird in diesem Durchgang übersprungen
+    if (indexed) await this.removeWatchImported(claimed);
+    const cur = await fileId(p);
+    const stale = new Set(this.watchPending.filter((x) => x.path === claimed
+      && !(this.watchRestored.has(x) && cur && x.size === cur.size && x.mtime === cur.mtime)));
+    if (!stale.size) return;
+    this.watchPending = this.watchPending.filter((x) => !stale.has(x));
+    for (const x of stale) this.watchRestored.delete(x);
+    this.watchRev++;
+    this.dirty = true;
+    // vor dem Umbenennen sichern; klappt das nicht, bleibt nach einem Absturz die Warnung zur veränderten Markierung
+    if (!(this.saveFailures > 0 && Date.now() < this.saveRetryAt)) await this.saveNow();
+  }
+
+  /**
    * Importiert eine schon als `.wird-hinzugefuegt` markierte NZB (`base` = ursprünglicher Pfad `x.nzb`).
    * Ergebnis: ID des neuen Auftrags bzw. `null` (übersprungen oder fehlerhaft). `startup`: Markierung lag schon
    * vor diesem Start da (nur aus dem Start-Durchgang gesetzt).
@@ -1759,12 +1809,20 @@ export class Engine extends EventEmitter {
     if (!st?.isFile) return null;
     const id = { path: claimed, size: st.size, mtime: st.mtime };
     const matches = (x: WatchReceipt) => x.path === claimed && x.size === id.size && x.mtime === id.mtime;
-    // Nachweis in watch-imported.json (nur beim Start übergeben): schon übernommen. Es zählt der Pfad – auch eine
-    // inzwischen veränderte Markierung wird nicht erneut übernommen, sie bleibt mit ihrem Eintrag liegen.
-    if (this.watchPending.some(matches) || done.some((x) => x.path === claimed)) return null;
+    if (this.watchPending.some(matches)) return null;
     // Nur beim Start für schon vorhandene Markierungen: Quittung aus queue.json mit bekanntem Auftrag gilt schon bei
     // gleichem Pfad (verändert → B3 am Ende des Durchgangs). Eine im normalen Durchgang neu markierte Datei ist neu.
     if (startup && this.watchPending.some((x) => x.path === claimed && x.jobId !== undefined && this.watchRestored.has(x))) return null;
+    // Nachweis in watch-imported.json (nur beim Start übergeben): schon übernommen. Es zählt der Pfad – auch eine
+    // inzwischen veränderte Markierung wird nicht erneut übernommen, sie bleibt mit ihrem Eintrag liegen.
+    const known = done.filter((x) => x.path === claimed);
+    if (known.length) {
+      if (!known.some(matches) && !this.watchWarned.has(claimed)) {
+        this.watchWarned.add(claimed);
+        this.log('warn', `Überwachter Ordner: ${name}: frühere Übernahme liegt verändert als ${basename(claimed)} – wird nicht erneut übernommen`);
+      }
+      return null;
+    }
     if (this.watchLost.some((x) => x.path === claimed)) {
       this.watchLost = this.watchLost.filter((x) => x.path !== claimed);
       this.log('info', `Überwachter Ordner: ${name}: Auftrag fehlte nach Neustart – wird erneut übernommen`);

@@ -2791,6 +2791,8 @@ impl Engine {
         // neu aufgetauchte NZB (gegenüber dem letzten Durchgang) oder neu übernommene Datei: Abstand zurück auf 5 s
         let mut fresh_file = false;
         let mut seen = HashSet::new();
+        // Pfade in watch-imported.json, erst bei der ersten neuen Datei gelesen
+        let mut indexed: Option<HashSet<String>> = None;
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !e.file_type().map(|t| t.is_file()).unwrap_or(false) || !name.to_lowercase().ends_with(".nzb") {
@@ -2817,8 +2819,17 @@ impl Engine {
             } else {
                 PathBuf::from(format!("{}.wird-hinzugefuegt", p.display()))
             };
-            if claimed.symlink_metadata().is_ok() && !self.clear_stale_marker(&p, &claimed, &name).await {
-                continue;
+            if claimed.symlink_metadata().is_ok() {
+                if !self.clear_stale_marker(&p, &claimed, &name).await {
+                    continue;
+                }
+            } else {
+                let known = indexed.get_or_insert_with(|| load_watch_imports().into_iter().map(|x| x.path).collect());
+                let known = known.contains(claimed.to_string_lossy().as_ref());
+                if let Err(err) = self.forget_old_marker(&p, &claimed, known).await {
+                    self.warn_rename_once(&p, &name, &err);
+                    continue;
+                }
             }
             if let Err(err) = std::fs::rename(&p, &claimed) {
                 if err.kind() != std::io::ErrorKind::NotFound {
@@ -2870,6 +2881,63 @@ impl Engine {
             self.log("warn", format!("Überwachter Ordner: {name}: frühere Übernahme liegt noch als {cn} – neue Datei wird übersprungen"));
         }
         false
+    }
+
+    /// Vor dem Markieren einer neuen `x.nzb`, wenn am Zielpfad keine Markierung liegt: einen veralteten Nachweis und
+    /// veraltete Quittungen für diesen Pfad entfernen. Sonst gälte die neue Datei nach einem Absturz zwischen Umbenennen
+    /// und Speichern als schon übernommen. Ausnahme: Eine Quittung aus dem letzten Lauf für genau diese Datei (Größe,
+    /// mtime) bleibt – dann ging nur das Umbenennen verloren (Stromausfall), der Auftrag ist schon da.
+    /// Fehler: Der Zielpfad ist nicht abfragbar, die Datei wird in diesem Durchgang übersprungen.
+    async fn forget_old_marker(&self, p: &Path, claimed: &Path, indexed: bool) -> std::io::Result<()> {
+        let key = claimed.to_string_lossy();
+        if !indexed && !self.with(|st| st.watch_pending.iter().any(|r| r.path == key)) {
+            return Ok(());
+        }
+        match claimed.symlink_metadata() {
+            Ok(_) => return Ok(()),
+            Err(e) if is_missing(&e) => {}
+            Err(e) => return Err(e),
+        }
+        if indexed {
+            forget_watch_import_path(&key);
+        }
+        let cur = watch_import_id(p);
+        let (stale, backoff) = self.with(|st| {
+            let n = st.watch_pending.len();
+            st.watch_pending.retain(|r| r.path != key || (r.restored && cur.as_ref().is_some_and(|c| c.size == r.size && c.mtime == r.mtime)));
+            let stale = st.watch_pending.len() != n;
+            if stale {
+                st.watch_rev += 1;
+                st.dirty = true;
+            }
+            (stale, st.save_failures > 0 && now_ms() < st.save_retry_at)
+        });
+        // vor dem Umbenennen sichern; klappt das nicht, bleibt nach einem Absturz die Warnung zur veränderten Markierung
+        if stale && !backoff {
+            self.save_now().await;
+        }
+        Ok(())
+    }
+
+    /// Beim Start: Hat die Markierung `p` (ursprünglich `name`) einen Nachweis in watch-imported.json? Dann ist sie
+    /// schon übernommen. Es zählt der Pfad – auch eine inzwischen veränderte Markierung wird nicht erneut übernommen,
+    /// sie bleibt mit ihrem Eintrag liegen (eine Warnung, wenn nicht schon eine Quittung für sie zuständig ist).
+    fn known_watch_import(&self, imported: &[WatchImport], p: &Path, name: &str) -> bool {
+        let key = p.to_string_lossy();
+        if !imported.iter().any(|x| x.path == key) {
+            return false;
+        }
+        if let Some(id) = watch_import_id(p)
+            && !imported.iter().any(|x| x.same_file(&id))
+            && self.with(|st| {
+                !st.watch_pending.iter().any(|r| r.same_file(&id) || (r.restored && r.job_id.is_some() && r.path == id.path))
+                    && st.watch_warned.insert(p.to_path_buf())
+            })
+        {
+            let marker = file_name_of(p);
+            self.log("warn", format!("Überwachter Ordner: {name}: frühere Übernahme liegt verändert als {marker} – wird nicht erneut übernommen"));
+        }
+        true
     }
 
     /// Importiert eine schon in `….nzb.wird-hinzugefuegt` (bzw. `.neobinz-import/…`) umbenannte NZB.
@@ -3068,10 +3136,9 @@ impl Engine {
             if !e.file_type().is_ok_and(|t| t.is_file()) || !orig.to_lowercase().ends_with(".nzb") {
                 continue;
             }
-            // schon importiert, nur das Umbenennen hatte nicht geklappt: es zählt der Pfad – auch eine inzwischen
-            // veränderte Markierung wird nicht erneut übernommen, sie bleibt mit ihrem Eintrag liegen
+            // schon importiert, nur das Umbenennen hatte nicht geklappt
             let p = e.path();
-            if imported.iter().any(|x| x.path == p.to_string_lossy()) {
+            if self.known_watch_import(&imported, &p, orig) {
                 continue;
             }
             found.push((p, orig.to_string()));
@@ -3084,7 +3151,7 @@ impl Engine {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if e.file_type().is_ok_and(|t| t.is_file())
                     && name.to_lowercase().ends_with(".nzb")
-                    && !imported.iter().any(|x| x.path == e.path().to_string_lossy())
+                    && !self.known_watch_import(&imported, &e.path(), &name)
                 {
                     found.push((e.path(), name));
                 }
@@ -4058,8 +4125,23 @@ fn is_missing(e: &std::io::Error) -> bool {
 
 /// Nur „wirklich weg“ darf eine Quittung oder einen Nachweis entfernen: Abfrage scheitert mit „nicht gefunden“
 /// (ENOENT/ENOTDIR) oder der Pfad ist keine reguläre Datei. Jeder andere Fehler heißt „nicht abfragbar“ (behalten,
-/// später erneut versuchen). `.neobinz-import` als Symlink wird nie angefasst (Markierung gilt als nicht abfragbar).
+/// später erneut versuchen). Ist der überwachte Ordner `dir` leer oder nicht lesbar, gilt eine fehlende Markierung
+/// ebenfalls als nicht abfragbar: so sieht ein Einhängepunkt ohne eingehängtes Laufwerk aus. Geprüft wird das erst
+/// nach der Markierung, damit auch ein Aushängen mitten im Durchgang zählt.
+/// `.neobinz-import` als Symlink wird nie angefasst (Markierung gilt als nicht abfragbar).
 fn marker_state(dir: &Path, p: &Path) -> MarkerState {
+    match marker_stat(dir, p) {
+        MarkerState::Missing if !dir_has_entries(dir) => MarkerState::Unknown,
+        st => st,
+    }
+}
+
+/// Ist der Ordner lesbar und enthält mindestens einen Eintrag?
+fn dir_has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut rd| matches!(rd.next(), Some(Ok(_))))
+}
+
+fn marker_stat(dir: &Path, p: &Path) -> MarkerState {
     let long = dir.join(WATCH_LONG_DIR);
     if p.parent() == Some(long.as_path()) {
         match long.symlink_metadata() {
@@ -4106,7 +4188,14 @@ fn receipt_step(dir: &Path, r: &WatchImport, pending: &[WatchImport]) -> Receipt
     let Some(orig) = watch_orig_name(dir, p) else { return ReceiptStep::Done };
     let cur = match marker_state(dir, p) {
         MarkerState::Present(cur) => cur,
-        MarkerState::Missing => return ReceiptStep::Done,
+        // Quittung aus dem letzten Lauf, und genau diese Datei liegt wieder als x.nzb da: nur das Umbenennen ging
+        // verloren (Stromausfall). Quittung behalten, bis ein Durchgang die Datei wieder markiert (kein zweiter Import).
+        MarkerState::Missing => {
+            let lost = r.restored
+                && dir.join(&orig).symlink_metadata().is_ok_and(|m| m.is_file())
+                && watch_import_id(&dir.join(&orig)).is_some_and(|c| c.size == r.size && c.mtime == r.mtime);
+            return if lost { ReceiptStep::Retry } else { ReceiptStep::Done };
+        }
         MarkerState::Unknown => return ReceiptStep::Retry,
     };
     if cur.same_file(r) {
@@ -4391,6 +4480,16 @@ fn forget_watch_import(id: &WatchImport) {
     let mut list = load_watch_imports();
     let n = list.len();
     list.retain(|x| !x.same_file(id));
+    if list.len() != n {
+        let _ = write_json_atomic(&watch_imports_path(), &list);
+    }
+}
+
+/// Alle Einträge zu einem Pfad entfernen (die Markierung gibt es nicht mehr, eine neue Datei bekommt den Namen).
+fn forget_watch_import_path(path: &str) {
+    let mut list = load_watch_imports();
+    let n = list.len();
+    list.retain(|x| x.path != path);
     if list.len() != n {
         let _ = write_json_atomic(&watch_imports_path(), &list);
     }
@@ -4871,6 +4970,41 @@ mod watch_073_tests {
         let retry: HashSet<String> = [a.path.clone()].into();
         assert!(finish_receipts(&mut list, &pending, &retry));
         assert_eq!(list, [a]);
+    }
+
+    #[test]
+    fn leerer_ordner_behaelt_eintraege_und_quittungen() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("watch");
+        std::fs::create_dir(&dir).unwrap();
+        let a = marker(&dir, "a.nzb", "eins");
+        std::fs::remove_file(&a.path).unwrap();
+        let one = std::slice::from_ref(&a);
+        // leer (Einhängepunkt ohne Laufwerk): nicht „weg“
+        assert!(!dir_has_entries(&dir));
+        assert_eq!(receipt_step(&dir, &a, one), ReceiptStep::Retry);
+        assert_eq!(tidy_watch_imports(&dir, vec![a.clone()]).0, one);
+        // irgendein Eintrag: die Markierung ist wirklich weg
+        std::fs::write(dir.join("x.txt"), "x").unwrap();
+        assert_eq!(receipt_step(&dir, &a, one), ReceiptStep::Done);
+        assert!(tidy_watch_imports(&dir, vec![a.clone()]).0.is_empty());
+        // Ordner fehlt ganz: ebenfalls behalten
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(receipt_step(&dir, &a, one), ReceiptStep::Retry);
+    }
+
+    #[test]
+    fn verlorenes_umbenennen_behaelt_quittung_aus_dem_letzten_lauf() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let a = marker(dir, "a.nzb", "eins");
+        std::fs::rename(&a.path, dir.join("a.nzb")).unwrap();
+        let restored = WatchImport { restored: true, ..a.clone() };
+        assert_eq!(receipt_step(dir, &restored, std::slice::from_ref(&restored)), ReceiptStep::Retry);
+        // Quittung aus diesem Lauf: neu abgelegte Datei, die alte Quittung ist erledigt
+        assert_eq!(receipt_step(dir, &a, std::slice::from_ref(&a)), ReceiptStep::Done);
+        std::fs::write(dir.join("a.nzb"), "andere").unwrap();
+        assert_eq!(receipt_step(dir, &restored, std::slice::from_ref(&restored)), ReceiptStep::Done);
     }
 
     #[test]

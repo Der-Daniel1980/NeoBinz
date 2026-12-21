@@ -1674,7 +1674,7 @@ test('0.7.3 D3: watch-imported.json beim Start – fehlende Markierung entfernt,
       assert.deepEqual(readdirSync(watch).sort(), ['1.nzb.wird-hinzugefuegt', '2.nzb.hinzugefuegt'], `Start ${run}`);
       assert.equal(readQueue(app).jobs.length, 3, `Start ${run}: nichts erneut übernommen`);
       assert.equal(savedNzbs(app), 3, `Start ${run}: kein Doppelimport`);
-      assert.deepEqual(log.filter((l) => !l.startsWith('info ')), [], `Start ${run}: keine Warnungen`);
+      assert.deepEqual(log.filter((l) => !l.startsWith('info ')), ['warn Überwachter Ordner: 1.nzb: frühere Übernahme liegt verändert als 1.nzb.wird-hinzugefuegt – wird nicht erneut übernommen'], `Start ${run}: genau eine Warnung`);
     }
     // auch die letzte Markierung ist weg: die Liste wird leer geschrieben
     rmSync(marker(1));
@@ -1686,4 +1686,91 @@ test('0.7.3 D3: watch-imported.json beim Start – fehlende Markierung entfernt,
     chmodSync(watch, 0o755);
     if (app) await stopApp(app);
   }
+});
+
+/** Laufwerk ausgehängt: der Einhängepunkt ist da, aber leer. Ergebnis: wieder einhängen. */
+function unmountDir(watch: string): () => void {
+  const mode = statSync(watch).mode & 0o777;
+  chmodSync(watch, 0o755);
+  renameSync(watch, watch + '.weg');
+  mkdirSync(watch);
+  chmodSync(watch + '.weg', mode);
+  return () => { chmodSync(watch + '.weg', 0o755); rmSync(watch, { recursive: true }); renameSync(watch + '.weg', watch); };
+}
+
+for (const kind of ['Nachweise', 'Quittungen beim Start', 'Quittungen im Betrieb'] as const) {
+  test(`0.7.3 E1: überwachter Ordner zeitweise leer (${kind}) → kein Doppelimport`, { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
+    const sub = `leer-${kind.replaceAll(' ', '-')}`;
+    const { watch, tweak } = watchSetup(sub);
+    putMarkers(watch, 2);
+    const receipts = kind !== 'Nachweise';
+    const unblock = receipts ? blockIndex(sub) : () => {};
+    chmodSync(watch, 0o555);
+    let app: App | null = null;
+    let mount: (() => void) | null = null;
+    try {
+      app = await startApp(sub, [], tweak);
+      const first = app;
+      if (receipts) await waitFor('Quittungen gespeichert', async () => existsSync(join(first.data, 'queue.json')) && readQueue(first).watchPending?.length === 2, 20_000, first);
+      else await waitFor('Ersatznachweise', async () => readIndex(first)?.length === 2 && readQueue(first).watchPending?.length === 0, 20_000, first);
+      if (kind === 'Quittungen im Betrieb') {
+        mount = unmountDir(watch);
+        await sleep(16_000); // fälliger Archivier-Durchgang (5 s, dann 10 s)
+        await stopApp(app);
+      } else {
+        await stopApp(app);
+        mount = unmountDir(watch);
+        app = await restartApp(app);
+        await sleep(6_000); // ein weiterer Durchgang
+        await stopApp(app);
+      }
+      if (receipts) assert.equal(readQueue(app).watchPending.length, 2, 'Quittungen bleiben');
+      else assert.equal(readIndex(app)?.length, 2, 'Nachweise bleiben');
+      mount();
+      mount = null;
+      unblock();
+      app = await restartApp(app);
+      await stopApp(app);
+      assert.equal(readQueue(app).jobs.length, 2);
+      assert.equal(savedNzbs(app), 2, 'kein Doppelimport');
+      assert.equal(countNames(watch, /\.nzb\.hinzugefuegt$/), 2);
+      assert.equal(countNames(watch, /\.wird-hinzugefuegt$/), 0);
+    } finally {
+      mount?.();
+      chmodSync(watch, 0o755);
+      unblock();
+      if (app) await stopApp(app);
+    }
+  });
+}
+
+test('0.7.3 E2: veralteter Nachweis und veraltete Quittung → neue x.nzb wird übernommen, beide sind danach weg', { skip }, async () => {
+  const sub = 'veraltet';
+  const { watch, tweak } = watchSetup(sub);
+  writeFileSync(join(watch, 'andere.txt'), 'x');
+  let app = await startApp(sub, [], tweak);
+  try {
+    const index = join(app.data, 'watch-imported.json');
+    const entry = (n: string) => ({ path: join(watch, `${n}.wird-hinzugefuegt`), size: 1, mtime: 2 });
+    // im laufenden Betrieb: Nachweis ohne Markierung, dann eine neue Datei mit diesem Namen
+    writeFileSync(index, JSON.stringify([entry('a.nzb'), entry('b.nzb')]));
+    dropNzb(watch, 'a.nzb', tinyNzb(1));
+    const first = app;
+    await waitFor('Übernahme', async () => existsSync(join(watch, 'a.nzb.hinzugefuegt')), 20_000, first);
+    assert.deepEqual(readIndex(app), [entry('b.nzb')], 'nur der Nachweis der neuen Datei ist weg');
+    await stopApp(app);
+    assert.equal(savedNzbs(app), 1);
+    // verlorenes Umbenennen (Stromausfall): Quittung für genau diese Datei bleibt gültig, kein Doppelimport
+    renameSync(join(watch, 'a.nzb.hinzugefuegt'), join(watch, 'a.nzb'));
+    const st = statSync(join(watch, 'a.nzb'), { bigint: true });
+    const q = readQueue(app);
+    q.watchPending = [{ path: join(watch, 'a.nzb.wird-hinzugefuegt'), size: Number(st.size), mtime: Number(st.mtimeNs / 1_000_000n), jobId: q.jobs[0].id }];
+    writeFileSync(join(app.data, 'queue.json'), JSON.stringify(q));
+    app = await restartApp(app);
+    const second = app;
+    await waitFor('archiviert', async () => existsSync(join(watch, 'a.nzb.hinzugefuegt')), 20_000, second);
+    await stopApp(app);
+    assert.equal(savedNzbs(app), 1, 'kein Doppelimport');
+    assert.equal(readQueue(app).watchPending.length, 0);
+  } finally { await stopApp(app); }
 });

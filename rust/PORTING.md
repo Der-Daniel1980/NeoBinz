@@ -100,6 +100,16 @@ setzen ihn zurück; neue NZBs werden weiter im 5-s-Takt übernommen. `queue.json
 nur gespeichert, wenn sich die Quittungen seit dem letzten Speichern geändert haben, `watch-imported.json`
 nur bei neuem Inhalt. In der Meldung zur Indexdatei steht jetzt auch in Rust die Fehlerursache.
 
+Ist der überwachte Ordner leer oder nicht lesbar (Einhängepunkt ohne Laufwerk), gilt eine fehlende Markierung
+ebenfalls als nicht abfragbar: Quittungen und Nachweise bleiben, beim Start und im Betrieb. Liegt genau die
+Datei einer Quittung aus dem letzten Lauf wieder als `x.nzb` da, ging nur das Umbenennen verloren
+(Stromausfall): Die Quittung bleibt, die Datei wird nur archiviert.
+
+Bevor eine neue `x.nzb` markiert wird, ohne dass am Zielpfad eine Markierung liegt, verschwinden veraltete
+Nachweise und Quittungen dieses Pfads (`forget_old_marker` / `forgetOldMarker`). Sonst gälte die neue Datei nach
+einem Absturz als schon übernommen. Liegt beim Start eine Markierung, deren Nachweis nicht mehr passt, gibt
+es eine Warnung („frühere Übernahme liegt verändert als …“).
+
 Einmal je Start wird `watch-imported.json` aufgeräumt: Eintrag ohne Markierung entfernen, unveränderte
 Markierung als `.hinzugefuegt[.n]` archivieren und danach ihren Eintrag entfernen (erst Ordner-fsync, dann
 die Liste schreiben), veränderte oder nicht abfragbare Markierung samt Eintrag liegen lassen. Eine

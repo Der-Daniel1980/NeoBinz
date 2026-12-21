@@ -552,7 +552,7 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
         drop(watch, 'neu.nzb', otherNzb(1));
         await engine.scanWatchDir();
         assert.equal(engine.jobs.length, 2);
-        assert.equal(passes, 6);
+        assert.equal(passes, 7, 'ein Durchgang, dazu einmal Lesen vor dem Umbenennen der neuen Datei');
         assert.equal(saves, 1, 'neue Quittung gespeichert');
         assert.equal(readQueue().watchPending.length, 2);
         assert.equal(engine.watchRetryMs, 5_000);
@@ -626,7 +626,7 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(blocked.jobs.length, 4);
     assert.deepEqual(readIndex(), [...list.filter((x: any) => x !== entry('a.nzb')), foreign], 'Reihenfolge bleibt');
     assert.deepEqual(archiveWarnings(blocked).map((l) => l.msg.split(':')[1].trim()).sort(), ['c.nzb', 'test.nzb']);
-    assert.equal(notInfo(blocked).length, 2);
+    assert.equal(notInfo(blocked).length, 3, 'dazu eine Warnung zur veränderten Markierung');
     // Neustart mit schreibbarem Ordner: unveränderte Markierungen werden archiviert, ihre Einträge entfernt
     const again = make();
     await again.loadState();
@@ -634,7 +634,8 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(again.jobs.length, 4, 'nichts erneut übernommen');
     assert.deepEqual(readdirSync(watch).sort(), ['b.nzb.wird-hinzugefuegt', 'c.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt']);
     assert.deepEqual(readIndex(), [entry('b.nzb'), foreign], 'veränderte Markierung behält ihren Eintrag');
-    assert.deepEqual(notInfo(again), []);
+    await again.scanWatchDir();
+    assert.deepEqual(notInfo(again).map((l) => l.msg), ['Überwachter Ordner: b.nzb: frühere Übernahme liegt verändert als b.nzb.wird-hinzugefuegt – wird nicht erneut übernommen'], 'genau eine Warnung');
     // weiterer Neustart: die veränderte Markierung wird weder archiviert noch erneut übernommen
     const third = make();
     await third.loadState();
@@ -688,6 +689,146 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(third.jobs.length, 1);
     assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
     assert.deepEqual(readIndex(), []);
+  });
+
+  /** Laufwerk ausgehängt: der Einhängepunkt ist da, aber leer. Ergebnis: wieder einhängen. */
+  const unmount = (watch: string) => {
+    renameSync(watch, watch + '.weg');
+    mkdirSync(watch);
+    return () => { rmSync(watch, { recursive: true }); renameSync(watch + '.weg', watch); };
+  };
+
+  test('0.7.3 E1: überwachter Ordner beim Start leer → Nachweise bleiben, kein Doppelimport', async () => {
+    const { engine, watch, make } = setup();
+    await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir());
+    await engine.saveNow();
+    const list = readIndex();
+    assert.equal(list.length, 1);
+    const mount = unmount(watch);
+    const empty = make();
+    await empty.loadState();
+    await empty.scanWatchDir();
+    assert.deepEqual(readIndex(), list, 'leerer Ordner: Nachweis bleibt');
+    assert.deepEqual(notInfo(empty), []);
+    mount();
+    const again = make();
+    await again.loadState();
+    await again.scanWatchDir();
+    assert.equal(again.jobs.length, 1, 'kein Doppelimport');
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    assert.deepEqual(readIndex(), []);
+  });
+
+  for (const live of [false, true]) {
+    test(`0.7.3 E1: überwachter Ordner ${live ? 'im Betrieb' : 'beim Start'} leer → offene Quittungen bleiben, kein Doppelimport`, async () => {
+      const { engine, watch, make } = setup();
+      const unblock = blockIndex();
+      try { await blockArchive(/\.hinzugefuegt/, () => engine.scanWatchDir()); } finally { unblock(); }
+      assert.equal(engine.watchPending.length, 1);
+      const mount = unmount(watch);
+      let e = engine;
+      if (!live) { e = make(); await e.loadState(); }
+      e.watchRetryAt = 0;
+      await e.scanWatchDir();
+      assert.equal(e.watchPending.length, 1, 'Quittung bleibt');
+      await e.saveNow();
+      assert.equal(readQueue().watchPending.length, 1);
+      mount();
+      const again = make();
+      await again.loadState();
+      await again.scanWatchDir();
+      assert.equal(again.jobs.length, 1, 'kein Doppelimport');
+      assert.equal(again.watchPending.length, 0);
+      assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+    });
+  }
+
+  test('0.7.3 E1: Ordner nach dem Abfragen der Markierung nicht mehr leer bzw. Markierung einzeln gelöscht → Quittung entfernt', async () => {
+    const { engine, watch } = setup();
+    drop(watch, 'b.nzb', otherNzb(1));
+    const unblock = blockIndex();
+    try {
+      await blockArchive(/\.hinzugefuegt/, async () => {
+        await engine.scanWatchDir();
+        rmSync(join(watch, 'test.nzb.wird-hinzugefuegt'));
+        engine.watchRetryAt = 0;
+        await engine.scanWatchDir();
+      });
+    } finally { unblock(); }
+    assert.deepEqual(engine.watchPending.map((x) => basename(x.path)), ['b.nzb.wird-hinzugefuegt']);
+  });
+
+  /** Absturz direkt nach dem Umbenennen von `x.nzb`: Markierung liegt da, weder Auftrag noch Quittung gespeichert. */
+  async function crashAfterClaim(engine: EngineT): Promise<void> {
+    const real = engine.importWatched.bind(engine);
+    engine.importWatched = async (claimed, base, name, done, startup) => {
+      if (startup) return real(claimed, base, name, done, startup);
+      throw new Error('simulierter Absturz');
+    };
+    await assert.rejects(engine.scanWatchDir(), /simulierter Absturz/);
+  }
+
+  for (const same of [true, false]) {
+    test(`0.7.3 E2: veralteter Nachweis (${same ? 'gleiche' : 'andere'} Größe) und neue x.nzb, Absturz nach dem Umbenennen → die neue Datei wird übernommen`, async () => {
+      const { engine, watch, make } = setup();
+      const index = join(process.env.NEOBINZ_HOME!, 'watch-imported.json');
+      await engine.saveNow();
+      await engine.scanWatchDir(); // erster Durchgang (Start) ist vorbei
+      const jobs = engine.jobs.length;
+      await engine.saveNow();
+      drop(watch, 'x.nzb', otherNzb(1));
+      const st = statSync(join(watch, 'x.nzb'), { bigint: true });
+      const other = { path: join(watch, 'y.nzb.wird-hinzugefuegt'), size: 1, mtime: 2 };
+      writeFileSync(index, JSON.stringify([{ path: join(watch, 'x.nzb.wird-hinzugefuegt'), size: Number(st.size) + (same ? 0 : 1), mtime: Number(st.mtimeNs / 1_000_000n) }, other]));
+      await crashAfterClaim(engine);
+      assert.ok(existsSync(join(watch, 'x.nzb.wird-hinzugefuegt')));
+      assert.deepEqual(readIndex(), [other], 'nur der veraltete Nachweis ist vor dem Umbenennen entfernt');
+      const again = make();
+      await again.loadState();
+      await again.scanWatchDir();
+      assert.equal(again.jobs.length, jobs + 1, 'neue Datei übernommen');
+      assert.deepEqual(notInfo(again), []);
+    });
+  }
+
+  test('0.7.3 E2: veraltete Quittung – neue Datei (auch gleiche) wird übernommen; nur verlorenes Umbenennen nach Neustart nicht', async () => {
+    const { engine, watch, make } = setup();
+    const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
+    const orig = join(watch, 'test.nzb');
+    writeFileSync(join(watch, 'andere.txt'), 'x');
+    const unblock = blockIndex();
+    try {
+      await blockArchive(/\.hinzugefuegt/, async () => {
+        await engine.scanWatchDir();
+        assert.equal(engine.watchPending.length, 1);
+        await engine.saveNow();
+        // Neustart nach Stromausfall: das Umbenennen ging verloren, Auftrag und Quittung sind gespeichert
+        renameSync(marker, orig);
+        const lost = make();
+        await lost.loadState();
+        await lost.scanWatchDir();
+        assert.equal(lost.jobs.length, 1, 'kein Doppelimport');
+        assert.equal(lost.watchPending.length, 1);
+        // im selben Lauf: Markierung gelöscht und dieselbe Datei neu abgelegt → bewusst erneut
+        renameSync(marker, orig);
+        await engine.scanWatchDir();
+        assert.equal(engine.jobs.length, 2, 'dieselbe Datei neu abgelegt');
+        assert.equal(engine.watchPending.length, 1, 'alte Quittung entfernt');
+        await engine.saveNow();
+        // nach Neustart: andere Datei gleichen Namens → neue Übernahme, alte Quittung weg und schon gespeichert
+        const third = make();
+        await third.loadState();
+        await third.scanWatchDir();
+        rmSync(marker);
+        drop(watch, 'test.nzb', otherNzb(2));
+        await crashAfterClaim(third);
+        assert.equal(readQueue().watchPending.length, 0, 'vor dem Umbenennen gespeichert');
+        const fourth = make();
+        await fourth.loadState();
+        await fourth.scanWatchDir();
+        assert.equal(fourth.jobs.length, 3, 'neue Datei nach Absturz übernommen');
+      });
+    } finally { unblock(); }
   });
 
   test('schreibgeschützter Ordner → nichts importiert, genau eine Warnung; Neustart importiert auch nichts', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {
