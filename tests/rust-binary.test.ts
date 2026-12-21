@@ -50,6 +50,8 @@ async function freePort(): Promise<number> {
   throw new Error('kein freier Port zwischen 7100 und 7149');
 }
 const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+/** Schreibschutz per chmod wirkt nicht als root und nicht bei Ordnern unter Windows. */
+const noChmod = isRoot || process.platform === 'win32';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function makeRelease(size: number, name = 'film.mkv'): Array<{ name: string; data: Buffer }> {
@@ -499,6 +501,46 @@ test('K1: Server 10 s nicht erreichbar – kein Artikel FAILED, Job wird vollst�
   } finally { await stopApp(app); }
 });
 
+test('0.6.4: BODY 502 „Kontingent aufgebraucht“ – kein Artikel FAILED, Hinweis am Server, danach fertig', { skip }, async () => {
+  const data = randomBytes(300_000);
+  const rel = makeTestRelease([{ name: 'q.bin', data }], { segmentSize: 50_000 });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', bodyReply: '502 Download quota exceeded' });
+  mocks.push(srv);
+  const app = await startApp('quota', [{ port: srv.port, priority: 0 }]);
+  try {
+    await addNzb(app, rel.nzbXml, 'Kontingent.nzb');
+    // früher nach 4 Antworten je Artikel FAILED, die Warteschlange scheiterte in Sekunden
+    await waitFor('abgelehnte Abrufe', async () => srv.stats.bodyRequests >= 12, 30_000, app);
+    const st = await api(app, 'GET', '/api/state');
+    assert.equal(failedSegs(st), 0, 'Ablehnungen des Servers zählen nicht als fehlende Artikel');
+    assert.equal(st.history.length, 0);
+    assert.match(st.servers[0].lastError ?? '', /Server lehnt den Abruf ab \(502/);
+    const log = await logLines(app);
+    assert.equal(log.filter((l) => /^warn Server S0: Server lehnt den Abruf ab \(502.* – neuer Versuch in \d+ s$/.test(l)).length, 1, log.join('\n'));
+    srv.opts.bodyReply = undefined;
+    const [h] = await waitHistory(app, 1, 60_000);
+    assert.equal(h.status, 'done', await detail(app, h));
+    assert.ok(readFileSync(join(h.path, 'q.bin')).equals(data));
+  } finally { await stopApp(app); }
+});
+
+test('0.6.4: Hauptserver lehnt ab (502 Kontingent), Backup hat noch nichts geliefert → Backup übernimmt', { skip }, async () => {
+  const data = randomBytes(300_000);
+  const rel = makeTestRelease([{ name: 'bk.bin', data }], { segmentSize: 50_000 });
+  const main = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', bodyReply: '502 Download quota exceeded' });
+  const backup = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(main, backup);
+  const app = await startApp('quota-backup', [{ port: main.port, priority: 0 }, { port: backup.port, priority: 1 }]);
+  try {
+    await addNzb(app, rel.nzbXml, 'Backup.nzb');
+    const [h] = await waitHistory(app, 1, 60_000);
+    assert.equal(h.status, 'done', await detail(app, h));
+    assert.ok(readFileSync(join(h.path, 'bk.bin')).equals(data));
+    const log = await logLines(app);
+    assert.equal(log.filter((l) => l === 'warn Server S0: lehnt Abrufe ab – andere Server übernehmen').length, 1, log.join('\n'));
+  } finally { await stopApp(app); }
+});
+
 test('K1: falsches Passwort über mehrere Backoff-Runden – kein Artikel FAILED', { skip }, async () => {
   const data = randomBytes(300_000);
   const rel = makeTestRelease([{ name: 'b.bin', data }], { segmentSize: 50_000 });
@@ -527,7 +569,7 @@ test('K1: falsches Passwort über mehrere Backoff-Runden – kein Artikel FAILED
   } finally { await stopApp(app); }
 });
 
-test('K1: schreibgeschützter Job-Ordner pausiert alle Downloads, kein Artikel FAILED', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('K1: schreibgeschützter Job-Ordner pausiert alle Downloads, kein Artikel FAILED', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const data = randomBytes(200_000);
   const rel = makeTestRelease([{ name: 'c.bin', data }], { segmentSize: 50_000 });
   const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
@@ -621,7 +663,7 @@ test('H5: Backup wird deaktiviert, während ein Artikel auf ihn wartet → Job s
   } finally { await stopApp(app); }
 });
 
-test('H7: Job-Ordner kurz schreibgeschützt → Datei wird danach doch fertiggestellt', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('H7: Job-Ordner kurz schreibgeschützt → Datei wird danach doch fertiggestellt', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const a = randomBytes(300_000);
   const b = randomBytes(1_200_000);
   const rel = makeTestRelease([{ name: 'a.bin', data: a }, { name: 'b.bin', data: b }], { segmentSize: 50_000 });
@@ -650,7 +692,7 @@ test('H7: Job-Ordner kurz schreibgeschützt → Datei wird danach doch fertigges
   }
 });
 
-test('H7: Job-Ordner dauerhaft schreibgeschützt → Job endet „failed“ statt zu hängen', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('H7: Job-Ordner dauerhaft schreibgeschützt → Job endet „failed“ statt zu hängen', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const rel = makeTestRelease([{ name: 'g.bin', data: randomBytes(600_000) }], { segmentSize: 50_000 });
   const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', latencyMs: 200 });
   mocks.push(srv);
@@ -767,7 +809,7 @@ test('BUG-001: Verzeichnis „test.nzb.hinzugefuegt“ blockiert das Umbenennen 
   } finally { await stopApp(app); }
 });
 
-test('BUG-001: schreibgeschützter Ordner → kein Import, genau eine Warnung', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('BUG-001: schreibgeschützter Ordner → kein Import, genau eine Warnung', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const { watch, tweak } = watchSetup('w-ro');
   dropNzb(watch, 'test.nzb');
   chmodSync(watch, 0o555);
@@ -810,7 +852,7 @@ test('BUG-001: Neustart importiert nichts erneut, Absturzrest wird einmal übern
 });
 
 // --------------------------------------------------------------- BUG-002: Speichern mit Wiederholung
-test('BUG-002: Datenordner kurz schreibgeschützt → Pause landet trotzdem in queue.json', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('BUG-002: Datenordner kurz schreibgeschützt → Pause landet trotzdem in queue.json', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const app = await startApp('save', []);
   try {
     const id = await addNzb(app, WATCH_NZB, 'Speichern.nzb');
@@ -903,7 +945,7 @@ test('A2: config.json fehlt, .bak vorhanden → Sicherung wird benutzt (auch que
   } finally { await stopApp(app2 ?? app); }
 });
 
-test('A3: Archivieren scheitert → watch-imported.json, Neustart importiert nicht erneut', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('A3: Archivieren scheitert → watch-imported.json, Neustart importiert nicht erneut', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   // 0.6.3: Ausweichnamen ohne Grenze – das Archivieren scheitert hier am schreibgeschützten Ordner.
   // Datenordner erst schreibgeschützt, damit die Quittung bis dahin wartet (Archiv erst nach dem Speichern).
   const { watch, tweak } = watchSetup('a3');
@@ -1266,7 +1308,7 @@ test('0.6.3 B10: mehrere NZBs in einem Durchgang → genau eine Platzprüfung, a
   } finally { await stopApp(app); }
 });
 
-test('0.6.3 B6/B10: Speicherfehler während der Übernahme → erst nach erfolgreichem Speichern archiviert, Backoff gilt', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('0.6.3 B6/B10: Speicherfehler während der Übernahme → erst nach erfolgreichem Speichern archiviert, Backoff gilt', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const { watch, tweak } = watchSetup('b6-save');
   const app = await startApp('b6-save', [], tweak);
   const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
@@ -1291,7 +1333,7 @@ test('0.6.3 B6/B10: Speicherfehler während der Übernahme → erst nach erfolgr
   } finally { await stopApp(app); }
 });
 
-test('0.6.3 B3: Markierung ändert sich vor dem Archivieren → Warnung, watch-imported.json, kein zweiter Auftrag', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('0.6.3 B3: Markierung ändert sich vor dem Archivieren → Warnung, watch-imported.json, kein zweiter Auftrag', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const { watch, tweak } = watchSetup('b3-changed');
   const app = await startApp('b3-changed', [], tweak);
   const marker = join(watch, 'test.nzb.wird-hinzugefuegt');
@@ -1322,7 +1364,7 @@ test('0.6.3 B3: Markierung ändert sich vor dem Archivieren → Warnung, watch-i
   } finally { await stopApp(app2 ?? app); }
 });
 
-test('0.6.3 B8: Ablage als .fehler scheitert → eine Warnung', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('0.6.3 B8: Ablage als .fehler scheitert → eine Warnung', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const { watch, tweak } = watchSetup('b8-fehler');
   writeFileSync(join(watch, 'kaputt.nzb.wird-hinzugefuegt'), 'keine NZB');
   chmodSync(watch, 0o555);
@@ -1401,7 +1443,7 @@ test('0.6.3 C4: tmp-Reste *.neobinz-tmp im überwachten Ordner werden beim Start
   } finally { await stopApp(app); }
 });
 
-test('0.6.3 C1: Quittung überlebt den Start, neue gleichnamige NZB → übernommen (2 Aufträge, .hinzugefuegt.1); Feldreihenfolge in queue.json', { skip: skip || (isRoot && 'läuft als root') }, async () => {
+test('0.6.3 C1: Quittung überlebt den Start, neue gleichnamige NZB → übernommen (2 Aufträge, .hinzugefuegt.1); Feldreihenfolge in queue.json', { skip: skip || (noChmod && 'chmod wirkt hier nicht (root bzw. Windows)') }, async () => {
   const { watch, tweak } = watchSetup('c1-new');
   dropNzb(watch, 'test.nzb');
   const app = await startApp('c1-new', [], tweak);

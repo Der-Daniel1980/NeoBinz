@@ -29,6 +29,8 @@ export interface MockNntpOptions {
   corruptIds?: Set<string>;
   /** Bei BODY für diese Artikel die Verbindung trennen, ohne eine Statuszeile zu senden. */
   dropOnBodyIds?: Set<string>;
+  /** Auf jedes BODY mit dieser Zeile antworten (z. B. „502 Download quota exceeded“) statt den Artikel zu liefern. */
+  bodyReply?: string;
 }
 
 export interface MockNntp {
@@ -144,6 +146,7 @@ export async function startMockNntp(opts: MockNntpOptions): Promise<MockNntp> {
         if (opts.latencyMs) await sleep(opts.latencyMs);
         const id = line.slice(5).trim().replace(/^<|>$/g, '');
         if (opts.dropOnBodyIds?.has(id)) { sock.destroy(); return; }
+        if (opts.bodyReply) { await write(`${opts.bodyReply}\r\n`); return; }
         const art = opts.articles.get(id);
         if (!art) { await write('430 No such article\r\n'); return; }
         await write(`222 0 <${id}> body follows\r\n`);

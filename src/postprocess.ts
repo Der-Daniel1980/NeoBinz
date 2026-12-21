@@ -668,6 +668,18 @@ export async function runPostProcess(job: PostJob, cfg: PostConfig, tools: Found
 
     // 4) Aufräumen (nur bei Erfolg)
     onStage('cleanup');
+    // Unfertige Dateien oder fehlende Artikel ohne par2-Bestätigung: nichts löschen – die Quellen
+    // (par2, Archive, .neobinz-part) werden für einen neuen Versuch bzw. eine Reparatur noch gebraucht.
+    if (job.unfinishedFiles || (job.missingArticles && !result.par2Verified)) {
+      log(job.unfinishedFiles
+        ? 'Aufräumen übersprungen: nicht alle Dateien konnten fertiggestellt werden – Download-Ordner bleibt erhalten'
+        : 'Aufräumen übersprungen: es fehlen Artikel und par2 konnte das Ergebnis nicht bestätigen – Download-Ordner bleibt erhalten');
+      if (!sameDir) {
+        const left = await readdir(dir).catch(() => ['x']);
+        if (left.length === 0) await rmdir(dir).catch(() => {});
+      }
+      return await finish(true, notes.length ? `Fertig: ${notes.join(', ')}` : 'Fertig');
+    }
     if (cfg.deleteArchives) for (const f of archiveFiles) await rm(join(dir, f), { force: true }).catch((e) => log(`Löschen fehlgeschlagen: ${f} (${(e as Error).message})`));
     if (cfg.deletePar2 && par2s.length > 0) for (const f of par2s) await rm(join(dir, f), { force: true }).catch(() => {});
     // par2-Reparatur hinterlässt Sicherungen (datei.1) – nach Erfolg entfernen

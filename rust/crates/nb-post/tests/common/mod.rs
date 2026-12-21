@@ -86,6 +86,8 @@ pub fn job(files: &[(&str, &[u8])]) -> (tempfile::TempDir, PostJob) {
         target_dir: s(&root.path().join("out")),
         password: None,
         verified_files: Vec::new(),
+        unfinished_files: false,
+        missing_articles: false,
     };
     (root, j)
 }

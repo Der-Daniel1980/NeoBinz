@@ -549,6 +549,20 @@ async fn stages(job: &PostJob, cfg: &PostConfig, tools: &FoundTools, rep: &Rep, 
 
     // 4) Aufräumen (nur bei Erfolg)
     rep.stage(PostStage::Cleanup);
+    // Unfertige Dateien oder fehlende Artikel ohne par2-Bestätigung: nichts löschen – die Quellen
+    // (par2, Archive, .neobinz-part) werden für einen neuen Versuch bzw. eine Reparatur noch gebraucht.
+    if job.unfinished_files || (job.missing_articles && !result.par2_verified) {
+        rep.log(if job.unfinished_files {
+            "Aufräumen übersprungen: nicht alle Dateien konnten fertiggestellt werden – Download-Ordner bleibt erhalten"
+        } else {
+            "Aufräumen übersprungen: es fehlen Artikel und par2 konnte das Ergebnis nicht bestätigen – Download-Ordner bleibt erhalten"
+        });
+        if !same_dir && fs::read_dir(&dir).is_ok_and(|mut r| r.next().is_none()) {
+            let _ = fs::remove_dir(&dir);
+        }
+        let msg = if notes.is_empty() { "Fertig".to_string() } else { format!("Fertig: {}", notes.join(", ")) };
+        return finish(true, &msg);
+    }
     if cfg.delete_archives {
         for f in &archive_files {
             if let Err(e) = fs::remove_file(dir.join(f))

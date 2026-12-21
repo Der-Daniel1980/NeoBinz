@@ -104,6 +104,13 @@ export interface PostJob {
   password: string | null;
   /** Dateien, deren vollständige MD5 schon gegen den par2-Index geprüft wurde (übernommene Dateien) */
   verifiedFiles?: string[];
+  /**
+   * Dateien konnten nicht fertiggestellt werden (z. B. vom Virenscanner gesperrt): Download-Ordner
+   * samt par2-Dateien und Archiven bleibt erhalten, auch bei „alles aufräumen“.
+   */
+  unfinishedFiles?: boolean;
+  /** Es fehlen Artikel bzw. es gab CRC-Fehler: Quellen bleiben erhalten, wenn par2 das Ergebnis nicht bestätigt. */
+  missingArticles?: boolean;
 }
 
 export type PostStage = 'deobfuscate' | 'verify' | 'repair' | 'extract' | 'cleanup' | 'script';

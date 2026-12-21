@@ -24,6 +24,8 @@ export class NntpError extends Error {
   badId = false;
   /** Verbindung brach nach dem BODY-Befehl ab, bevor die Statuszeile kam. */
   beforeStatus = false;
+  /** Server lehnte BODY insgesamt ab (400/403/481/482/502) – Fehler des Servers, nicht des Artikels. */
+  rejected = false;
   constructor(code: number, message: string, limit = false) {
     super(message);
     this.name = 'NntpError';
@@ -33,9 +35,32 @@ export class NntpError extends Error {
 }
 
 /** Erkennt Ablehnungen wegen Verbindungslimit (viele Anbieter nutzen dafür ebenfalls 481/482/502). */
+/** Kontingent- bzw. Kontomeldung des Anbieters (nie ein Verbindungslimit). */
+export function isQuotaText(text: string): boolean {
+  return /quota|expired|download limit|traffic|volume|credit|block account/i.test(text);
+}
+
+/** Ablehnung des Zugangs wegen Kontingent/Konto – wie eine BODY-Ablehnung behandeln (andere Server übernehmen). */
+function quotaRejection(code: number, text: string): NntpError {
+  const e = new NntpError(code, `Server lehnt den Zugang ab (${code} ${text})`);
+  e.rejected = true;
+  return e;
+}
+
 export function isConnectionLimit(code: number, text: string): boolean {
+  // Kontingent- und Kontomeldungen („quota exceeded“, „download limit reached“, „account expired“) sind kein Verbindungslimit
+  if (isQuotaText(text)) return false;
   if (code === 400) return true;
   return /connection|too many|limit|maximum|exceed|session|in use|already logged/i.test(text);
+}
+
+/**
+ * BODY-Antworten, mit denen der Server den Zugang insgesamt ablehnt (nicht den einzelnen Artikel):
+ * 400 Dienst nicht verfügbar, 403 interner Fehler, 481/482 Anmeldung/Konto, 502 Zugriff verweigert
+ * (z. B. Kontingent aufgebraucht).
+ */
+export function isServerRejection(code: number): boolean {
+  return code === 400 || code === 403 || code === 481 || code === 482 || code === 502;
 }
 
 export interface NntpOptions {
@@ -122,6 +147,7 @@ export class NntpConnection {
       const greet = await this.expect(() => false);
       if (greet.code !== 200 && greet.code !== 201) {
         // Ablehnung schon bei der Begrüßung hat nie mit dem Passwort zu tun – meist Verbindungslimit/Überlast
+        if (isQuotaText(greet.text)) throw quotaRejection(greet.code, greet.text);
         throw new NntpError(greet.code, `Server hat die Verbindung nicht akzeptiert (${greet.code} ${greet.text})`, greet.code === 400 || greet.code === 502);
       }
       if (this.opts.username) await this.authenticate();
@@ -351,6 +377,7 @@ export class NntpConnection {
     let r = await this.send(`AUTHINFO USER ${username}`);
     if (r.code === 381) r = await this.send(`AUTHINFO PASS ${password}`);
     if (r.code === 281 || r.code === 250) return;
+    if ((r.code === 481 || r.code === 482 || r.code === 502) && isQuotaText(r.text)) throw quotaRejection(r.code, r.text);
     if ((r.code === 481 || r.code === 482 || r.code === 502) && isConnectionLimit(r.code, r.text)) {
       throw new NntpError(r.code, `Zu viele gleichzeitige Verbindungen (${r.code} ${r.text})`, true);
     }
@@ -389,6 +416,16 @@ export class NntpConnection {
       }
       if (r.code === 222 && r.body) return r.body;
       if (r.code === 430 || r.code === 423) throw new ArticleNotFoundError(id, r.code);
+      if (isServerRejection(r.code)) {
+        // Ablehnung des Servers, nicht des Artikels (Kontingent aufgebraucht, Konto abgelaufen, Dienst nicht
+        // verfügbar): wie ein Verbindungsfehler behandeln – Server pausieren, Artikel nicht als fehlend zählen.
+        // nach erfolgreicher Anmeldung nur eindeutige Verbindungshinweise als Limit werten:
+        // „quota exceeded“, „download limit reached“ sind Kontingent-Meldungen, keine Verbindungslimits
+        const limit = /too many connections|connection limit|connections? in use|already logged/i.test(r.text);
+        const e = new NntpError(r.code, `Server lehnt den Abruf ab (${r.code} ${r.text})`, limit);
+        e.rejected = true;
+        throw e;
+      }
       const e = new NntpError(r.code, `Unerwartete Serverantwort auf BODY (${r.code} ${r.text})`);
       e.article = true;
       throw e;

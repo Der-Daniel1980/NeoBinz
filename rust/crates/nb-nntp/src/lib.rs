@@ -44,12 +44,15 @@ pub struct NntpError {
     /// Fehler betrifft den Artikel, nicht Verbindung oder Server: BODY-Antwort weder 222 noch 430/423,
     /// Abbruch oder Zeitüberschreitung mitten im Rumpf, ungültige Message-ID.
     pub article: bool,
+    /// Server lehnte BODY insgesamt ab (400/403/481/482/502, z. B. Kontingent aufgebraucht oder Konto
+    /// abgelaufen): Fehler des Servers, nicht des Artikels.
+    pub rejected: bool,
 }
 
 impl NntpError {
     /// Neuer Fehler ohne Limit-Kennzeichen.
     pub fn new(code: u16, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), limit: false, article: false }
+        Self { code, message: message.into(), limit: false, article: false, rejected: false }
     }
 
     /// Derselbe Fehler, als Artikelfehler gekennzeichnet.
@@ -91,6 +94,10 @@ impl Error {
     pub fn is_article_error(&self) -> bool {
         matches!(self, Error::Nntp(e) if e.article)
     }
+    /// Server lehnte den Abruf insgesamt ab (Kontingent, Konto, Dienst): wie ein Serverfehler behandeln.
+    pub fn is_rejected(&self) -> bool {
+        matches!(self, Error::Nntp(e) if e.rejected)
+    }
     /// Ungültige Message-ID (vor dem Senden erkannt): wie „nicht gefunden“ behandeln.
     pub fn is_invalid_message_id(&self) -> bool {
         matches!(self, Error::Nntp(e) if e.article && e.code == 0 && e.message.starts_with(INVALID_ID_PREFIX))
@@ -102,8 +109,41 @@ const INVALID_ID_PREFIX: &str = "Ungültige Message-ID: ";
 /// Ergebnis-Typ dieses Crates.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// BODY-Antworten, mit denen der Server den Zugang insgesamt ablehnt (nicht den einzelnen Artikel):
+/// 400 Dienst nicht verfügbar, 403 interner Fehler, 481/482 Anmeldung/Konto, 502 Zugriff verweigert
+/// (z. B. Kontingent aufgebraucht).
+pub fn is_server_rejection(code: u16) -> bool {
+    matches!(code, 400 | 403 | 481 | 482 | 502)
+}
+
+/// Verbindungslimit in einer BODY-Ablehnung nach erfolgreicher Anmeldung: nur eindeutige Hinweise.
+/// „quota exceeded“ oder „download limit reached“ sind Kontingent-Meldungen, keine Verbindungslimits.
+pub fn is_body_connection_limit(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("too many connections")
+        || t.contains("connection limit")
+        || t.contains("connections in use")
+        || t.contains("connection in use")
+        || t.contains("already logged")
+}
+
+/// Ablehnung des Zugangs wegen Kontingent/Konto – wie eine BODY-Ablehnung behandeln (andere Server übernehmen).
+fn quota_rejection(code: u16, text: &str) -> NntpError {
+    NntpError { code, message: format!("Server lehnt den Zugang ab ({code} {text})"), limit: false, article: false, rejected: true }
+}
+
+/// Kontingent- bzw. Kontomeldung des Anbieters (nie ein Verbindungslimit).
+pub fn is_quota_text(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    ["quota", "expired", "download limit", "traffic", "volume", "credit", "block account"].iter().any(|p| t.contains(p))
+}
+
 /// Erkennt Ablehnungen wegen Verbindungslimit (viele Anbieter nutzen dafür ebenfalls 481/482/502).
 pub fn is_connection_limit(code: u16, text: &str) -> bool {
+    // Kontingent- und Kontomeldungen („quota exceeded“, „download limit reached“, „account expired“) sind kein Verbindungslimit
+    if is_quota_text(text) {
+        return false;
+    }
     if code == 400 {
         return true;
     }
@@ -453,7 +493,10 @@ async fn authenticate(s: &mut Session<'_>, opts: &NntpOptions) -> std::result::R
     if r.code == 281 || r.code == 250 {
         return Ok(());
     }
-    let soft = |code: u16, message: String, limit: bool| OpError::Soft(Error::Nntp(NntpError { code, message, limit, article: false }));
+    let soft = |code: u16, message: String, limit: bool| OpError::Soft(Error::Nntp(NntpError { code, message, limit, article: false, rejected: false }));
+    if matches!(r.code, 481 | 482 | 502) && is_quota_text(&r.text) {
+        return Err(OpError::Soft(Error::Nntp(quota_rejection(r.code, &r.text))));
+    }
     if matches!(r.code, 481 | 482 | 502) && is_connection_limit(r.code, &r.text) {
         return Err(soft(r.code, format!("Zu viele gleichzeitige Verbindungen ({} {})", r.code, r.text), true));
     }
@@ -619,11 +662,15 @@ impl NntpConnection {
         let greet = s.expect().await?;
         if greet.code != 200 && greet.code != 201 {
             // Ablehnung schon bei der Begrüßung hat nie mit dem Passwort zu tun – meist Verbindungslimit/Überlast
+            if is_quota_text(&greet.text) {
+                return Err(Error::Nntp(quota_rejection(greet.code, &greet.text)));
+            }
             return Err(Error::Nntp(NntpError {
                 code: greet.code,
                 message: format!("Server hat die Verbindung nicht akzeptiert ({} {})", greet.code, greet.text),
                 limit: greet.code == 400 || greet.code == 502,
                 article: false,
+                rejected: false,
             }));
         }
         if !self.opts.username.is_empty() {
@@ -686,6 +733,16 @@ impl NntpConnection {
         }
         if code == 430 || code == 423 {
             return Err(OpError::Soft(Error::ArticleNotFound(ArticleNotFoundError { code, message_id: id.to_string() })));
+        }
+        if is_server_rejection(code) {
+            // Ablehnung des Servers, nicht des Artikels: Server pausieren, Artikel nicht als fehlend zählen
+            return Err(OpError::Soft(Error::Nntp(NntpError {
+                code,
+                message: format!("Server lehnt den Abruf ab ({code} {text})"),
+                limit: is_body_connection_limit(&text),
+                article: false,
+                rejected: true,
+            })));
         }
         Err(OpError::Soft(Error::Nntp(
             NntpError::new(code, format!("Unerwartete Serverantwort auf BODY ({code} {text})")).for_article(),
@@ -767,6 +824,23 @@ mod tests {
     }
 
     #[test]
+    fn body_ablehnung_des_servers() {
+        for c in [400, 403, 481, 482, 502] {
+            assert!(is_server_rejection(c), "{c}");
+        }
+        for c in [222, 430, 423, 480, 500, 501] {
+            assert!(!is_server_rejection(c), "{c}");
+        }
+        assert!(!is_body_connection_limit("Download quota exceeded"));
+        assert!(!is_connection_limit(502, "Download quota exceeded"));
+        assert!(!is_connection_limit(481, "Account expired"));
+        assert!(!is_connection_limit(400, "Traffic limit reached"));
+        assert!(!is_body_connection_limit("download limit reached"));
+        assert!(is_body_connection_limit("Too many connections"));
+        assert!(is_body_connection_limit("account already logged in"));
+    }
+
+    #[test]
     fn verbindungslimit_erkennung() {
         assert!(is_connection_limit(400, ""));
         assert!(is_connection_limit(502, "Too Many Connections"));
@@ -789,7 +863,7 @@ mod tests {
         assert_eq!(e.to_string(), "Artikel nicht gefunden: <a@b>");
         assert!(e.is_not_found());
         assert_eq!(e.code(), 430);
-        let e: Error = NntpError { code: 482, message: "x".into(), limit: true, article: false }.into();
+        let e: Error = NntpError { code: 482, message: "x".into(), limit: true, article: false, rejected: false }.into();
         assert!(e.is_limit());
         assert!(!e.is_article_error());
         let e: Error = NntpError::new(500, "y").for_article().into();

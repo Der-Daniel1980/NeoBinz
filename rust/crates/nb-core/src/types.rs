@@ -147,6 +147,13 @@ pub struct PostJob {
     /// Dateien, deren vollständige MD5 schon gegen den par2-Index geprüft wurde
     #[serde(default)]
     pub verified_files: Vec<String>,
+    /// Dateien konnten nicht fertiggestellt werden (z. B. vom Virenscanner gesperrt): Download-Ordner
+    /// samt par2-Dateien und Archiven bleibt erhalten, auch bei „alles aufräumen“.
+    #[serde(default)]
+    pub unfinished_files: bool,
+    /// Es fehlen Artikel bzw. es gab CRC-Fehler: Quellen bleiben erhalten, wenn par2 das Ergebnis nicht bestätigt.
+    #[serde(default)]
+    pub missing_articles: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

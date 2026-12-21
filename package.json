@@ -1,6 +1,6 @@
 {
   "name": "neobinz",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Moderner, plattformübergreifender Usenet-NZB-Downloader (Windows & Linux)",
   "type": "module",
   "license": "MIT",

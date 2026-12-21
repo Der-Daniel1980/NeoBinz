@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "nb-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "hex",
  "rand",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "nb-indexer"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "futures-util",
  "nb-core",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "nb-integration"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "nb-core",
  "regex",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "nb-nntp"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "futures-util",
  "hex",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "nb-nzb"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "crc32fast",
  "memchr",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "nb-par2"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "hex",
  "md-5",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "nb-post"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "libc",
  "md-5",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "neobinz"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "axum",
  "base64 0.22.1",

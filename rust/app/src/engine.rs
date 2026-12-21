@@ -213,6 +213,20 @@ struct ServerRuntime {
     last_body_ok: i64,
     /// seit 30 min nicht nutzbar: zählt für fehlende Artikel nicht mehr (`level_for`)
     dead: bool,
+    /// Ausfall endet hier: danach wird der Server wieder normal versucht
+    dead_until: i64,
+    /// letzter Verbindungs-/Serverfehler der laufenden Serie
+    last_fail_at: i64,
+    /// Dauer des letzten Ausfalls (verdoppelt sich bei erneutem Fehler in der Probezeit)
+    down_ms: i64,
+    /// Ausfall gerade abgelaufen: der nächste Fehler setzt sofort wieder „ausgefallen“
+    probe: bool,
+    /// Beginn einer Serie von BODY-Ablehnungen (Kontingent, Konto; 0 = keine)
+    rejected_since: i64,
+    /// Ende der Probezeit nach Ablauf eines Ausfalls
+    probe_until: i64,
+    /// Beginn von Limit-Meldungen ohne eine einzige offene Verbindung (0 = keine)
+    limit_since: i64,
 }
 
 /// Ab wann ein Server als dauerhaft nicht nutzbar gilt (30 min; Testmodus 3 s) und wie frisch die
@@ -221,6 +235,20 @@ fn dead_after_ms() -> i64 {
     if test_fast() { 3000 } else { 30 * 60_000 }
 }
 fn other_ok_within_ms() -> i64 {
+    if test_fast() { 3000 } else { 5 * 60_000 }
+}
+/// Liegt der letzte Fehler so lange zurück (länger als die größte Sperre), beginnt eine neue Fehlerserie.
+fn series_gap_ms() -> i64 {
+    if test_fast() { 8000 } else { 10 * 60_000 }
+}
+/// Lehnt ein Server Abrufe so lange ab (Kontingent, Konto), übernehmen andere Server – ohne 30 min Wartezeit.
+fn reject_down_ms() -> i64 {
+    if test_fast() { 3000 } else { 2 * 60_000 }
+}
+/// Ausfall nach erneutem Fehler in der Probezeit: Dauer verdoppelt, höchstens so lange.
+const MAX_DOWN_MS: i64 = 4 * 60 * 60_000;
+/// Limit-Meldungen ohne eine einzige offene Verbindung: so lange still abwarten, danach als Serverfehler.
+fn limit_grace_ms() -> i64 {
     if test_fast() { 3000 } else { 5 * 60_000 }
 }
 
@@ -619,20 +647,22 @@ impl State {
     }
 
     fn release_segment(&mut self, t: &Task) {
+        let Some(tried) = self.job(&t.job).and_then(|j| j.files.get(t.fi)).filter(|f| f.status[t.s] == ACTIVE).map(|f| f.tried[t.s])
+        else {
+            return;
+        };
+        // Kein Server mehr zuständig (z. B. Backup inzwischen deaktiviert): abschließen statt ewig warten
+        // (ohne Eintrag in der Retry-Liste – der bliebe sonst bis zum Ende des Jobs liegen)
+        let give_up = tried != 0 && level_for(&self.servers, tried) == NO_LEVEL && any_alive(&self.servers);
         let Some(job) = self.job_mut(&t.job) else { return };
         let f = &mut job.files[t.fi];
-        if f.status[t.s] != ACTIVE {
-            return;
-        }
         f.status[t.s] = PENDING;
-        let tried = f.tried[t.s];
         if tried == 0 {
             f.cursor = f.cursor.min(t.s);
-        } else {
+        } else if !give_up {
             job.retry.push((t.fi, t.s));
         }
-        // Kein Server mehr zuständig (z. B. Backup inzwischen deaktiviert): abschließen statt ewig warten
-        if tried != 0 && level_for(&self.servers, tried) == NO_LEVEL && any_alive(&self.servers) {
+        if give_up {
             self.finish_segment(t, FAILED, false);
         }
         self.wake();
@@ -675,6 +705,9 @@ impl State {
         s.backoff_ms = 0;
         s.last_body_ok = now_ms();
         s.fail_since = 0;
+        s.rejected_since = 0;
+        s.probe = false;
+        s.down_ms = 0;
         s.dead = false; // wieder nutzbar, ohne Meldung
         if s.failing {
             s.failing = false;
@@ -684,14 +717,26 @@ impl State {
     }
 
     /// Verbindungs-/Anmeldefehler: Server für den Backoff sperren (Segment wird ohne Zählung zurückgelegt).
-    fn server_failed(&mut self, si: usize, epoch: u64, msg: &str) {
+    fn server_failed(&mut self, si: usize, epoch: u64, msg: &str, rejected: bool) {
         let Some(s) = self.srv(si, epoch) else { return };
         s.errors += 1;
         s.last_error = Some(msg.to_string());
         let now = now_ms();
+        // Einzelne Fehler mit langer Pause dazwischen (z. B. ein Backup-Server, der nur selten gebraucht
+        // wird) sind keine durchgehende Fehlerserie: neu beginnen statt den alten Beginn weiterzuführen.
+        if s.fail_since != 0 && now - s.last_fail_at > series_gap_ms() {
+            s.fail_since = 0;
+            s.rejected_since = 0;
+            s.backoff_ms = 0;
+            s.failing = false;
+        }
         if s.fail_since == 0 {
             s.fail_since = now;
         }
+        if rejected && s.rejected_since == 0 {
+            s.rejected_since = now;
+        }
+        s.last_fail_at = now;
         if now < s.blocked_until {
             return; // gleiche Runde: eine andere Verbindung hat den Server schon gesperrt
         }
@@ -709,16 +754,32 @@ impl State {
     /// nicht mehr für sie aufgehoben. Fallen alle aus, ist das ein Ausfall – dann wird nur gewartet.
     fn check_dead_servers(&mut self) {
         let now = now_ms();
+        self.expire_dead(now);
+        // Serien ohne neuen Fehler seit `series_gap_ms` sind beendet (der Server wurde nur nicht mehr gebraucht):
+        // sonst gälte ein Backup-Server nach einem einzelnen alten Fehler 30 min später als ausgefallen.
+        for s in self.servers.iter_mut() {
+            if s.probe && now >= s.probe_until {
+                s.probe = false; // Probezeit vorbei
+            }
+            if s.fail_since != 0 && now - s.last_fail_at > series_gap_ms() {
+                s.fail_since = 0;
+                s.rejected_since = 0;
+                s.backoff_ms = 0;
+                s.failing = false;
+            }
+        }
         let mut newly = vec![];
+        let mut special: Vec<(usize, i64, String)> = vec![];
         for i in 0..self.servers.len() {
             let s = &self.servers[i];
-            if !s.usable || s.dead || s.fail_since == 0 || now - s.fail_since < dead_after_ms() {
+            if !s.usable || s.dead || s.fail_since == 0 {
                 continue;
             }
+            let others = self.servers.iter().enumerate().any(|(j, o)| j != i && o.usable && !o.dead);
+            let since = s.fail_since;
             // Ein anderer Server antwortet (in den letzten 5 min bzw. seit kurz vor Beginn der Fehlerserie)
             // und steckt selbst nicht in einer Fehlerserie – sonst ist es eher ein Ausfall der eigenen Leitung.
             // Ohne die zweite Bedingung hinge der Job, sobald der andere Server alles andere geladen hat.
-            let since = s.fail_since;
             let other_ok = self.servers.iter().enumerate().any(|(j, o)| {
                 j != i
                     && o.usable
@@ -727,20 +788,69 @@ impl State {
                     && o.last_body_ok > 0
                     && (now - o.last_body_ok <= other_ok_within_ms() || o.last_body_ok >= since - other_ok_within_ms())
             });
+            if s.probe && other_ok {
+                // erneuter Fehler direkt nach Ablauf des Ausfalls: gleich wieder überspringen, doppelt so lange
+                let ms = (s.down_ms.max(dead_after_ms()) * 2).min(MAX_DOWN_MS);
+                let name = s.cfg.name.clone();
+                special.push((i, ms, format!("Server {name}: weiterhin nicht nutzbar – wird für fehlende Artikel übersprungen")));
+                continue;
+            }
+            if others && s.rejected_since != 0 && now - s.rejected_since >= reject_down_ms() {
+                // Server antwortet, lehnt aber ab (Kontingent aufgebraucht, Konto abgelaufen): andere Server übernehmen
+                let name = s.cfg.name.clone();
+                special.push((i, dead_after_ms(), format!("Server {name}: lehnt Abrufe ab – andere Server übernehmen")));
+                continue;
+            }
+            if now - s.fail_since < dead_after_ms() {
+                continue;
+            }
             if other_ok {
                 newly.push(i);
             }
         }
-        if newly.is_empty() {
+        if newly.is_empty() && special.is_empty() {
             return;
         }
         for i in newly {
-            self.servers[i].dead = true;
             let name = self.servers[i].cfg.name.clone();
-            self.log("warn", format!("Server {name}: seit 30 min nicht nutzbar – wird für fehlende Artikel übersprungen"), None);
+            special.push((i, dead_after_ms(), format!("Server {name}: seit 30 min nicht nutzbar – wird für fehlende Artikel übersprungen")));
+        }
+        for (i, ms, msg) in special {
+            let s = &mut self.servers[i];
+            s.dead = true;
+            s.probe = false;
+            s.down_ms = ms;
+            s.dead_until = now + ms;
+            self.log("warn", msg, None);
         }
         self.fail_unreachable_segments();
         self.wake();
+    }
+
+    /// Ausfall nach Ablauf aufheben: der Server wird wieder für neue und fehlende Artikel versucht,
+    /// mit frischer Fehlerserie. Sonst bliebe er bis zum Neustart übersprungen.
+    fn expire_dead(&mut self, now: i64) {
+        let mut any = false;
+        for i in 0..self.servers.len() {
+            let s = &mut self.servers[i];
+            if !s.dead || now < s.dead_until {
+                continue;
+            }
+            s.dead = false;
+            s.probe = true;
+            s.probe_until = now + series_gap_ms();
+            s.fail_since = 0;
+            s.rejected_since = 0;
+            s.backoff_ms = 0;
+            s.blocked_until = 0;
+            s.failing = false;
+            let name = s.cfg.name.clone();
+            self.log("info", format!("Server {name}: wird wieder versucht"), None);
+            any = true;
+        }
+        if any {
+            self.wake();
+        }
     }
 
     /// Plattenfehler beim Schreiben eines Teils: alle Downloads pausieren (einmal protokolliert).
@@ -789,6 +899,8 @@ impl State {
     fn requeue_failed_for_new_servers(&mut self) {
         let servers = &self.servers;
         for job in self.jobs.iter_mut() {
+            // neu aufbauen statt anhängen: sonst wächst die Retry-Liste mit jeder Serveränderung um Duplikate
+            job.retry.clear();
             for (fi, f) in job.files.iter().enumerate() {
                 if f.finished {
                     continue;
@@ -1424,6 +1536,7 @@ impl Engine {
     fn start_workers(&self) {
         let (epoch, plan) = self.with(|st| {
             st.epoch += 1;
+            let old = std::mem::take(&mut st.servers);
             st.servers = st
                 .cfg
                 .servers
@@ -1448,10 +1561,47 @@ impl Engine {
                     fail_since: 0,
                     last_body_ok: 0,
                     dead: false,
+                    dead_until: 0,
+                    last_fail_at: 0,
+                    down_ms: 0,
+                    probe: false,
+                    rejected_since: 0,
+                    probe_until: 0,
+                    limit_since: 0,
                     usable: cfg.enabled && !(!cfg.username.is_empty() && cfg.password.is_empty()),
                     cfg: cfg.clone(),
                 })
                 .collect();
+            // Zustand desselben Servers (gleiche ID, gleicher Zugang) übernehmen: sonst vergisst eine Serveränderung,
+            // dass ein Server ausgefallen ist bzw. ein anderer eben noch lieferte – und ein Job hinge für immer.
+            for s in st.servers.iter_mut().filter(|s| s.usable) {
+                let Some(p) = old.iter().find(|o| o.cfg.id == s.cfg.id && o.cfg.host == s.cfg.host && o.cfg.port == s.cfg.port)
+                else {
+                    continue;
+                };
+                s.last_ok = p.last_ok;
+                s.last_body_ok = p.last_body_ok;
+                // Fehler- und Sperrzustand nur bei gleichem Zugang (sonst bliebe z. B. ein korrigiertes Passwort gesperrt)
+                let (c, o) = (&s.cfg, &p.cfg);
+                if c.username != o.username || c.password != o.password || c.ssl != o.ssl || c.reject_unauthorized != o.reject_unauthorized {
+                    continue;
+                }
+                s.errors = p.errors;
+                s.last_error = p.last_error.clone();
+                s.blocked_until = p.blocked_until;
+                s.limit_logged = p.limit_logged;
+                s.backoff_ms = p.backoff_ms;
+                s.failing = p.failing;
+                s.fail_since = p.fail_since;
+                s.dead = p.dead;
+                s.dead_until = p.dead_until;
+                s.last_fail_at = p.last_fail_at;
+                s.down_ms = p.down_ms;
+                s.probe = p.probe;
+                s.rejected_since = p.rejected_since;
+                s.probe_until = p.probe_until;
+                s.limit_since = p.limit_since;
+            }
             // Andere Serverliste (gelöscht, umsortiert …): die tried-Bits passen nicht mehr
             let ids = server_ids(&st.cfg);
             if ids != st.tried_ids {
@@ -1599,7 +1749,7 @@ impl Engine {
                         }
                     });
                 }
-                Err(WorkErr::Conn { msg, code, limit }) => {
+                Err(WorkErr::Conn { msg, code, limit, rejected }) => {
                     let had_conn = conn.take().is_some();
                     let auth_fail = matches!(code, Some(481 | 482 | 502));
                     let jitter = if test_fast() { 1000 + rand_ms(1000) } else { 20_000 + rand_ms(20_000) };
@@ -1612,7 +1762,16 @@ impl Engine {
                         if had_conn {
                             s.live = s.live.saturating_sub(1);
                         }
-                        let is_limit = limit || (auth_fail && (s.live > 0 || now_ms() - s.last_ok < 5 * 60_000));
+                        // Ablehnung auf BODY (Kontingent, Konto) nach erfolgreicher Anmeldung ist kein Verbindungslimit
+                        // Ein Limit gibt es nur, wenn der Server gerade Verbindungen zulässt: ohne eine einzige offene
+                        // Verbindung (z. B. dauerhaft „400 service discontinued“) wäre es sonst eine Endlosschleife ohne Hinweis.
+                        // Ohne offene Verbindung gilt ein Limit nur 5 min lang (z. B. nach einem Neustart zählt der
+                        // Anbieter alte Sitzungen noch), danach als Serverfehler.
+                        let hint = limit || (auth_fail && !rejected);
+                        if hint && s.live == 0 && s.limit_since == 0 {
+                            s.limit_since = now_ms();
+                        }
+                        let is_limit = hint && (s.live > 0 || now_ms() - s.limit_since < limit_grace_ms());
                         let mut log_limit = false;
                         if is_limit {
                             // sperrt nur neue Verbindungen – bestehende laden weiter
@@ -1622,7 +1781,7 @@ impl Engine {
                                 log_limit = true;
                             }
                         } else {
-                            st.server_failed(si, epoch, &msg);
+                            st.server_failed(si, epoch, &msg, rejected && !limit);
                         }
                         (is_limit, log_limit)
                     });
@@ -1652,23 +1811,34 @@ impl Engine {
     /// So erzeugt ein Server, der bei einem bestimmten Artikel trennt, keine Endlosschleife.
     fn body_abort_kind(&self, si: usize, epoch: u64, e: WorkErr) -> WorkErr {
         match e {
-            WorkErr::Conn { msg, code: None, limit: false } => {
+            WorkErr::Conn { msg, code: None, limit: false, rejected: false } => {
                 let recent = self.with(|st| st.srv(si, epoch).is_some_and(|s| s.last_body_ok > 0 && now_ms() - s.last_body_ok <= 60_000));
-                if recent { WorkErr::Article { msg } } else { WorkErr::Conn { msg, code: None, limit: false } }
+                if recent { WorkErr::Article { msg } } else { WorkErr::Conn { msg, code: None, limit: false, rejected: false } }
             }
             other => other,
         }
     }
 
     async fn connect_conn(&self, conn: &mut Option<compat::Conn>, si: usize, epoch: u64, srv: &ServerConfig) -> Result<(), WorkErr> {
-        *conn = None;
+        // eine (vom Server getrennte) alte Verbindung zählt nicht mehr als offen
+        if conn.take().is_some() {
+            self.with(|st| {
+                if let Some(s) = st.srv(si, epoch) {
+                    s.live = s.live.saturating_sub(1);
+                }
+            });
+        }
         let c = compat::Conn::connect(srv, 60_000).await?;
         *conn = Some(c);
         self.with(|st| {
             if let Some(s) = st.srv(si, epoch) {
                 s.last_ok = now_ms(); // Anmeldung klappt – Zugangsdaten sind richtig
                 s.live += 1;
-                s.last_error = None;
+                s.limit_since = 0;
+                // während einer Fehlerserie (z. B. BODY 502 nach erfolgreicher Anmeldung) bleibt der Hinweis stehen
+                if s.fail_since == 0 {
+                    s.last_error = None;
+                }
             }
         });
         Ok(())
@@ -1683,20 +1853,15 @@ impl Engine {
         self.0.bucket.take(task.bytes).await;
         let first = match conn.as_ref() {
             Some(c) => c.body(&task.message_id).await,
-            None => Err(WorkErr::Conn { msg: "Nicht mit dem Server verbunden".into(), code: None, limit: false }),
+            None => Err(WorkErr::Conn { msg: "Nicht mit dem Server verbunden".into(), code: None, limit: false, rejected: false }),
         };
         let body = match first {
             // Eine länger offene Verbindung kann der Server inzwischen geschlossen haben: einmal neu verbinden
             Err(WorkErr::Conn { code: None, .. }) if !fresh => {
-                self.with(|st| {
-                    if let Some(s) = st.srv(si, epoch) {
-                        s.live = s.live.saturating_sub(1);
-                    }
-                });
                 self.connect_conn(conn, si, epoch, srv).await?;
                 match conn.as_ref() {
                     Some(c) => c.body(&task.message_id).await.map_err(|e| self.body_abort_kind(si, epoch, e))?,
-                    None => return Err(WorkErr::Conn { msg: "Nicht mit dem Server verbunden".into(), code: None, limit: false }),
+                    None => return Err(WorkErr::Conn { msg: "Nicht mit dem Server verbunden".into(), code: None, limit: false, rejected: false }),
                 }
             }
             other => other.map_err(|e| self.body_abort_kind(si, epoch, e))?,
@@ -1716,7 +1881,11 @@ impl Engine {
         if crc_bad {
             // CRC-Fehler bzw. fehlendes =yend: lieber auf einem anderen zuständigen Server versuchen
             let retried = self.with(|st| {
-                let Some(bit) = st.srv(si, epoch).map(|s| s.bit) else { return false };
+                let Some(bit) = st.srv(si, epoch).map(|s| s.bit) else {
+                    // alte Worker-Generation (Serverliste geändert): Segment ohne Zählung zurücklegen
+                    st.release_segment(task);
+                    return true;
+                };
                 let Some(ji) = st.jobs.iter().position(|j| j.id == task.job) else { return false };
                 let tried = st.jobs[ji].files[task.fi].tried[task.s] | bit;
                 if level_for(&st.servers, tried) == NO_LEVEL {
@@ -2007,9 +2176,11 @@ impl Engine {
             let j = st.job_mut(jid)?;
             j.message = None;
             let verified: Vec<String> = j.files.iter().filter(|f| f.md5ok).filter_map(|f| f.final_name.clone()).collect();
-            Some((complete, post, tools, j.name.clone(), j.dir.clone(), j.password.clone(), verified))
+            let unfinished = j.files.iter().any(|f| f.complete_error.is_some());
+            let missing = j.files.iter().any(|f| f.seg_failed > 0 || f.crc_errors > 0);
+            Some((complete, post, tools, j.name.clone(), j.dir.clone(), j.password.clone(), verified, unfinished, missing))
         });
-        let Some((complete, post, tools, name, dir, password, verified)) = prep else { return };
+        let Some((complete, post, tools, name, dir, password, verified, unfinished, missing)) = prep else { return };
         let target = unique_dir(Path::new(&complete), &sanitize_filename(&name, "download"));
         let _ = std::fs::create_dir_all(&dir);
         let pj = nb_core::PostJob {
@@ -2019,6 +2190,8 @@ impl Engine {
             target_dir: target.to_string_lossy().into_owned(),
             password,
             verified_files: verified,
+            unfinished_files: unfinished,
+            missing_articles: missing,
         };
         let me = self.clone();
         let j1 = jid.to_string();
@@ -3496,7 +3669,8 @@ pub enum WorkErr {
     /// Ungültige Message-ID in der NZB: sofort wie 430 (nächster Server bzw. FAILED), Verbindung bleibt
     BadId { msg: String },
     /// Verbindungs-, Anmelde- oder Serverfehler (zählt nie gegen das Segment; Server wird gesperrt)
-    Conn { msg: String, code: Option<u16>, limit: bool },
+    /// `rejected`: Server lehnte BODY nach erfolgreicher Anmeldung ab (Kontingent, Konto) – kein Verbindungslimit
+    Conn { msg: String, code: Option<u16>, limit: bool, rejected: bool },
     /// Schreibfehler auf der Platte (Downloads werden pausiert)
     Disk { msg: String },
 }
@@ -3504,6 +3678,87 @@ pub enum WorkErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two_server_engine() -> Engine {
+        let mut cfg = nb_core::config::default_config();
+        cfg.servers = (0..2)
+            .map(|i| ServerConfig {
+                id: format!("id{i}"),
+                name: format!("S{i}"),
+                host: "127.0.0.1".into(),
+                port: 1 + i as u16,
+                ssl: false,
+                reject_unauthorized: true,
+                username: "u".into(),
+                password: "p".into(),
+                connections: 1,
+                priority: i,
+                enabled: true,
+            })
+            .collect();
+        let e = Engine::new(cfg, std::env::temp_dir());
+        e.start_workers(); // running = false: Worker enden sofort
+        e
+    }
+
+    /// 0.6.4: einzelner alter Fehler beginnt eine neue Serie; Ausfall läuft ab; Probezeit; Ablehnungen.
+    #[tokio::test]
+    async fn fehlerserie_ausfall_probezeit_und_ablehnung() {
+        let e = two_server_engine();
+        e.with(|st| {
+            let now = now_ms();
+            st.servers[0].last_body_ok = now; // Hauptserver liefert
+            // ein einzelner Fehler des Backups liegt lange zurück
+            st.servers[1].fail_since = now - dead_after_ms() - 1000;
+            st.servers[1].last_fail_at = now - series_gap_ms() - 1000;
+            st.check_dead_servers();
+            assert!(!st.servers[1].dead, "alte Einzelfehler sind keine Serie");
+            assert_eq!(st.servers[1].fail_since, 0);
+            // durchgehende Serie über die Ausfallzeit
+            st.servers[1].fail_since = now - dead_after_ms() - 1000;
+            st.servers[1].last_fail_at = now - 500;
+            st.check_dead_servers();
+            assert!(st.servers[1].dead);
+            let until = st.servers[1].dead_until;
+            st.expire_dead(until + 1);
+            assert!(!st.servers[1].dead && st.servers[1].probe && st.servers[1].fail_since == 0);
+            // erneuter Fehler in der Probezeit → sofort wieder ausgefallen, doppelt so lange
+            st.server_failed(1, st.epoch, "Verbindung abgelehnt", false);
+            st.check_dead_servers();
+            assert!(st.servers[1].dead);
+            assert_eq!(st.servers[1].down_ms, dead_after_ms() * 2);
+            // Hauptserver lehnt Abrufe ab (Kontingent): andere Server übernehmen nach kurzer Frist
+            st.servers[1].dead = false;
+            st.servers[1].probe = false;
+            st.server_failed(0, st.epoch, "Server lehnt den Abruf ab (502 quota)", true);
+            st.servers[0].rejected_since = now_ms() - reject_down_ms() - 1;
+            st.check_dead_servers();
+            assert!(st.servers[0].dead, "ablehnender Server wird übersprungen");
+            let logs: Vec<String> = st.logs.iter().map(|l| l.msg.clone()).collect();
+            assert!(logs.iter().any(|m| m == "Server S1: weiterhin nicht nutzbar – wird für fehlende Artikel übersprungen"), "{logs:?}");
+            assert!(logs.iter().any(|m| m == "Server S0: lehnt Abrufe ab – andere Server übernehmen"), "{logs:?}");
+        });
+    }
+
+    /// 0.6.4: eine Serveränderung (nur Verbindungszahl) behält den Zustand desselben Servers.
+    #[tokio::test]
+    async fn serveraenderung_behaelt_zustand() {
+        let e = two_server_engine();
+        e.with(|st| {
+            st.servers[0].last_body_ok = 12345;
+            st.servers[1].dead = true;
+            st.servers[1].dead_until = now_ms() + 60_000;
+            st.cfg.servers[0].connections = 3;
+        });
+        e.start_workers();
+        e.with(|st| {
+            assert_eq!(st.servers[0].last_body_ok, 12345);
+            assert!(st.servers[1].dead, "bleibt ausgefallen");
+            st.cfg.servers[1].host = "127.0.0.2".into();
+        });
+        e.start_workers();
+        e.with(|st| assert!(!st.servers[1].dead, "anderer Zugang: frischer Zustand"));
+    }
 
     #[test]
     fn recovery_names() {

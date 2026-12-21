@@ -311,6 +311,38 @@ async fn lose_datei_neben_archiv_landet_im_ziel() {
     }
 }
 
+/// 0.6.4: nicht fertiggestellte Datei → bei „alles aufräumen“ bleibt der Download-Ordner samt par2 und Teildatei.
+async fn unfertige_datei_verhindert_aufraeumen() {
+    let archive = json(serde_json::json!({ "files": { "film.mkv": "video" } }));
+    let (_r, mut j) = job(&[("rel.7z", &archive), ("rel.par2", b"x"), ("0002.neobinz-part", b"halb"), ("rel.nfo", b"n")]);
+    j.unfinished_files = true;
+    let cfg = nb_core::PostConfig { par2: false, cleanup_all: true, ..base_cfg() };
+    let r = run_post_process(&j, &cfg, &fake_tools(), PostHooks::new()).await;
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(names(&j.target_dir), vec!["film.mkv", "rel.nfo"]);
+    assert_eq!(names(&j.dir), vec!["0002.neobinz-part", "rel.7z", "rel.par2"], "nichts gelöscht");
+}
+
+/// 0.6.4: fehlende Artikel ohne par2-Bestätigung → par2 und Archive bleiben; leerer Ordner wird entfernt.
+async fn fehlende_artikel_ohne_par2_behalten_quellen() {
+    let archive = json(serde_json::json!({ "files": { "film.mkv": "video" } }));
+    let (_r, mut j) = job(&[("rel.7z", &archive), ("rel.par2", b"x")]);
+    j.missing_articles = true;
+    let cfg = nb_core::PostConfig { par2: false, ..base_cfg() };
+    let r = run_post_process(&j, &cfg, &fake_tools(), PostHooks::new()).await;
+    assert!(r.ok, "{}", r.message);
+    assert!(!r.par2_verified);
+    assert_eq!(names(&j.dir), vec!["rel.7z", "rel.par2"]);
+
+    let (_r2, mut j2) = job(&[("film.mkv", b"video")]);
+    j2.missing_articles = true;
+    let cfg = nb_core::PostConfig { par2: false, cleanup_all: true, ..base_cfg() };
+    let r = run_post_process(&j2, &cfg, &fake_tools(), PostHooks::new()).await;
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(names(&j2.target_dir), vec!["film.mkv"]);
+    assert!(!Path::new(&j2.dir).exists(), "leerer Ordner entfernt");
+}
+
 async fn ohne_extract_werden_archive_verschoben() {
     let (_r, j) = job(&[("a.rar", b"x")]);
     let cfg = nb_core::PostConfig { extract: false, ..base_cfg() };
@@ -398,6 +430,8 @@ fn main() {
         meldet_fehlenden_entpacker,
         ohne_extract_werden_archive_verschoben,
         lose_datei_neben_archiv_landet_im_ziel,
+        unfertige_datei_verhindert_aufraeumen,
+        fehlende_artikel_ohne_par2_behalten_quellen,
         bricht_entpacken_ab_und_beendet_das_werkzeug,
         path_traversal_im_archiv_wird_entfernt,
     ];

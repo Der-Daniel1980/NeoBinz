@@ -24,6 +24,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const mocks: Array<{ close(): Promise<void> }> = [];
 const readOnly: string[] = [];
+/** Schreibschutz per chmod wirkt nicht als root und nicht bei Ordnern unter Windows. */
+const noChmod = (typeof process.getuid === 'function' && process.getuid() === 0) || process.platform === 'win32';
+const chmodSkip = { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' };
 after(async () => {
   for (const d of readOnly) { try { chmodSync(d, 0o755); } catch { /* weg */ } }
   for (const m of mocks) await m.close();
@@ -126,7 +129,110 @@ test('K1: falsches Passwort (482) über mehrere Backoff-Runden → kein Artikel 
   }
 });
 
-test('K1: schreibgeschützter Job-Ordner → Downloads pausiert, eine Logzeile, kein Artikel FAILED', async () => {
+test('0.6.4: BODY 502 „Kontingent aufgebraucht“ → kein Artikel FAILED, Server pausiert, danach fertig', async () => {
+  process.env.NEOBINZ_TEST_FAST = '1';
+  const data = randomBytes(300_000);
+  const rel = makeTestRelease([{ name: 'quota.bin', data }], { segmentSize: 50_000 });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', bodyReply: '502 Download quota exceeded', port: await port() });
+  mocks.push(srv);
+  const engine = new Engine(makeCfg('quota', [{ port: srv.port, connections: 3 }]));
+  await engine.start();
+  try {
+    await engine.addNzb(rel.nzbXml, 'Kontingent.nzb');
+    // mehrere Backoff-Runden mit abgelehnten Abrufen (früher: nach 4 Antworten je Artikel FAILED)
+    await waitFor(() => srv.stats.bodyRequests >= 12, 30_000, 'BODY-Versuche');
+    assert.equal(failedSegments(engine), 0, 'Ablehnungen des Servers zählen nicht als fehlende Artikel');
+    assert.equal(engine.history.length, 0);
+    assert.match(engine.state().servers[0].lastError ?? '', /Server lehnt den Abruf ab \(502/);
+    assert.equal(logLines(engine, /^Server S0: Server lehnt den Abruf ab \(502.* – neuer Versuch in /).length, 1, 'eine Warnung pro Serie');
+    srv.opts.bodyReply = undefined; // Kontingent wieder frei
+    await waitFor(() => engine.history.length === 1, 60_000, 'Job fertig');
+    const h = engine.history[0];
+    assert.equal(h.status, 'done', h.message + '\n' + h.log.join('\n'));
+    assert.ok(readFileSync(join(h.path, 'quota.bin')).equals(data));
+  } finally {
+    delete process.env.NEOBINZ_TEST_FAST;
+    await engine.stop();
+  }
+});
+
+test('0.6.4: Hauptserver lehnt ab (502 Kontingent), Backup hat noch nichts geliefert → Backup übernimmt', async () => {
+  process.env.NEOBINZ_TEST_FAST = '1';
+  const data = randomBytes(300_000);
+  const rel = makeTestRelease([{ name: 'backup.bin', data }], { segmentSize: 50_000 });
+  const main = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', bodyReply: '502 Download quota exceeded', port: await port() });
+  const backup = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', port: await port() });
+  mocks.push(main, backup);
+  const engine = new Engine(makeCfg('quota-backup', [{ port: main.port, priority: 0 }, { port: backup.port, priority: 1 }]));
+  await engine.start();
+  try {
+    await engine.addNzb(rel.nzbXml, 'Backup.nzb');
+    await waitFor(() => engine.history.length === 1, 60_000, 'Job über Backup fertig');
+    const h = engine.history[0];
+    assert.equal(h.status, 'done', h.message + '\n' + h.log.join('\n'));
+    assert.ok(readFileSync(join(h.path, 'backup.bin')).equals(data));
+    assert.equal(logLines(engine, /^Server S0: lehnt Abrufe ab – andere Server übernehmen$/).length, 1);
+  } finally {
+    delete process.env.NEOBINZ_TEST_FAST;
+    await engine.stop();
+  }
+});
+
+test('0.6.4: Serveränderung behält den Zustand (ausgefallen, letzte Antwort) desselben Servers', async () => {
+  const engine = new Engine(makeCfg('keep-state', [{ port: 1, connections: 1 }, { port: 2, connections: 1 }]));
+  (engine as any).running = false;
+  engine.startWorkers();
+  const [a, b] = (engine as any).servers;
+  a.lastBodyOk = 12345;
+  b.down = true; b.downUntil = Date.now() + 60_000; b.failingSince = 1;
+  const cfg = structuredClone(engine.cfg);
+  cfg.servers[0].connections = 3; // nur die Verbindungszahl ändert sich
+  await engine.applyConfig(cfg);
+  const [a2, b2] = (engine as any).servers;
+  assert.notEqual(a2, a, 'neue Laufzeitdaten');
+  assert.equal(a2.lastBodyOk, 12345);
+  assert.equal(b2.down, true, 'bleibt ausgefallen');
+  // anderer Zugang (Host geändert): frischer Zustand
+  const cfg2 = structuredClone(engine.cfg);
+  cfg2.servers[1].host = '127.0.0.2';
+  await engine.applyConfig(cfg2);
+  assert.equal((engine as any).servers[1].down, false);
+});
+
+test('0.6.4: Backup-Server mit einzelnen Fehlern weit auseinander → nicht als ausgefallen übersprungen', async () => {
+  process.env.NEOBINZ_TEST_FAST = '1';
+  try {
+    const engine = new Engine(makeCfg('serie', [{ port: 1, connections: 1 }, { port: 2, connections: 1 }]));
+    // ohne start(): nur die Serverlogik prüfen
+    (engine as any).running = false;
+    engine.startWorkers();
+    const [a, b] = (engine as any).servers;
+    const now = Date.now();
+    a.lastBodyOk = now; // Hauptserver liefert
+    b.failingSince = now - 60_000; b.lastFailAt = now - 60_000; // ein einzelner Fehler vor 60 s (Testmodus: Serienpause 8 s)
+    engine.serverFailed(b, 'Verbindung abgelehnt');
+    assert.equal(b.down, false, 'neuer Fehler nach langer Pause beginnt eine neue Serie');
+    assert.ok(now - b.failingSince < 1_000);
+    // durchgehende Serie über die Ausfallzeit (Testmodus 3 s) → ausgefallen, danach automatisch wieder versucht
+    b.failingSince = Date.now() - 4_000; b.lastFailAt = Date.now() - 1_000;
+    engine.serverFailed(b, 'Verbindung abgelehnt');
+    assert.equal(b.down, true);
+    engine.expireDown(b.downUntil + 1);
+    assert.equal(b.down, false, 'Ausfall läuft ab');
+    assert.equal(b.failingSince, 0);
+    assert.equal(logLines(engine, /^Server S1: wird wieder versucht$/).length, 1);
+    // Probezeit: der nächste Fehler setzt sofort wieder „ausgefallen“, doppelt so lange
+    const before = Date.now();
+    engine.serverFailed(b, 'Verbindung abgelehnt');
+    assert.equal(b.down, true, 'erneuter Fehler nach Ablauf → gleich wieder ausgefallen');
+    assert.ok(b.downUntil - before >= 6_000 - 50, `doppelte Dauer (${b.downUntil - before} ms)`);
+    assert.equal(logLines(engine, /^Server S1: weiterhin nicht nutzbar – wird für fehlende Artikel übersprungen$/).length, 1);
+  } finally {
+    delete process.env.NEOBINZ_TEST_FAST;
+  }
+});
+
+test('K1: schreibgeschützter Job-Ordner → Downloads pausiert, eine Logzeile, kein Artikel FAILED', chmodSkip, async () => {
   const data = randomBytes(300_000);
   const rel = makeTestRelease([{ name: 'platte.bin', data }], { segmentSize: 50_000 });
   const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', port: await port() });
@@ -360,7 +466,7 @@ async function slowJob(sub: string, name: string) {
   return { engine, job, data };
 }
 
-test('H7: Ordner kurz (3 s) schreibgeschützt → Datei wird danach doch noch fertiggestellt', async () => {
+test('H7: Ordner kurz (3 s) schreibgeschützt → Datei wird danach doch noch fertiggestellt', chmodSkip, async () => {
   const { engine, job, data } = await slowJob('ro-kurz', 'kurz.bin');
   try {
     const t0 = Date.now();
@@ -381,7 +487,7 @@ test('H7: Ordner kurz (3 s) schreibgeschützt → Datei wird danach doch noch fe
   }
 });
 
-test('H7: Ordner dauerhaft schreibgeschützt → Job endet mit „failed“ statt zu hängen', async () => {
+test('H7: Ordner dauerhaft schreibgeschützt → Job endet mit „failed“ statt zu hängen', chmodSkip, async () => {
   process.env.NEOBINZ_TEST_FAST = '1'; // 5 Wiederholungen nach 0,2 … 3,2 s statt 2 … 32 s
   const { engine, job } = await slowJob('ro-dauer', 'dauer.bin');
   try {

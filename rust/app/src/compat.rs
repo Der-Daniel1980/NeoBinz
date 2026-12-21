@@ -42,7 +42,7 @@ fn work_err(e: nb_nntp::Error) -> WorkErr {
         return WorkErr::Article { msg: e.to_string() };
     }
     let code = e.code();
-    WorkErr::Conn { msg: e.to_string(), code: (code != 0).then_some(code), limit: e.is_limit() }
+    WorkErr::Conn { msg: e.to_string(), code: (code != 0).then_some(code), limit: e.is_limit(), rejected: e.is_rejected() }
 }
 
 impl Conn {

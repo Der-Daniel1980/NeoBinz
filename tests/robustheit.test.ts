@@ -34,6 +34,8 @@ const hasPar2 = existsSync(PAR2) || spawnSync(PAR2, ['-V']).status === 0;
 const SEVENZIP = process.env.NEOBINZ_TEST_7Z ?? (process.platform === 'win32' ? 'C:\\Program Files\\7-Zip\\7z.exe' : '7z');
 const has7z = existsSync(SEVENZIP) || spawnSync(SEVENZIP, []).status === 0;
 const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+/** Schreibschutz per chmod wirkt nicht als root und nicht bei Ordnern unter Windows. */
+const noChmod = isRoot || process.platform === 'win32';
 
 const mocks: Array<{ close(): Promise<void> }> = [];
 const readOnly: string[] = [];
@@ -206,7 +208,7 @@ describe('H2: writeJsonAtomic', () => {
     assert.deepEqual(readdirSync(d).filter((n) => n.endsWith('.tmp')), []);
     assert.deepEqual(JSON.parse(readFileSync(p, 'utf8')), { n: 1 });
   });
-  test('schreibgeschützter Ordner: Fehler, keine .tmp', { skip: isRoot && 'als root wirkt chmod nicht' }, async () => {
+  test('schreibgeschützter Ordner: Fehler, keine .tmp', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {
     const d = mkdtempSync(join(home, 'wja-'));
     const p = join(d, 'queue.json');
     await writeJsonAtomic(p, { n: 1 });
@@ -274,7 +276,7 @@ describe('A2: .bak statt fehlender/kaputter Datei', () => {
   });
 });
 
-test('H2: Datenordner schreibgeschützt, Pause, Rechte zurück → spätestens nach 10 s steht paused=true in queue.json', { skip: isRoot && 'als root wirkt chmod nicht' }, async () => {
+test('H2: Datenordner schreibgeschützt, Pause, Rechte zurück → spätestens nach 10 s steht paused=true in queue.json', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {
   const cfg = makeCfg('save', null);
   const data = join(home, 'save', 'data');
   const engine = new Engine(cfg);
@@ -400,7 +402,7 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(list[199].path, join(watch, 'test.nzb.wird-hinzugefuegt'));
   });
 
-  test('schreibgeschützter Ordner → nichts importiert, genau eine Warnung; Neustart importiert auch nichts', { skip: isRoot && 'als root wirkt chmod nicht' }, async () => {
+  test('schreibgeschützter Ordner → nichts importiert, genau eine Warnung; Neustart importiert auch nichts', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {
     const { engine, watch, make } = setup();
     chmodSync(watch, 0o555);
     readOnly.push(watch);
@@ -677,7 +679,7 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(engine.watchPending.length, 0);
   });
 
-  test('B10: Speicherfehler während der Übernahme → archiviert erst nach erfolgreichem Speichern', { skip: isRoot && 'als root wirkt chmod nicht' }, async () => {
+  test('B10: Speicherfehler während der Übernahme → archiviert erst nach erfolgreichem Speichern', { skip: noChmod && 'chmod wirkt hier nicht (root bzw. Windows)' }, async () => {
     const { engine, watch } = setup();
     const data = process.env.NEOBINZ_HOME!;
     chmodSync(data, 0o555);
@@ -829,7 +831,7 @@ describe('H1: überwachter Ordner – einmal und nur einmal', () => {
     assert.equal(logLines(again, /Auftrag fehlte nach Neustart/).length, 0);
   });
 
-  test('C4: beim Start werden *.neobinz-tmp-Dateien im überwachten Ordner gelöscht (keine Ordner, keine Symlinks)', async () => {
+  test('C4: beim Start werden *.neobinz-tmp-Dateien im überwachten Ordner gelöscht (keine Ordner, keine Symlinks)', { skip: process.platform === 'win32' && 'Symlinks brauchen unter Windows Adminrechte' }, async () => {
     const { engine, watch } = setup();
     writeFileSync(join(watch, 'test.nzb.hinzugefuegt.neobinz-tmp'), 'halb');
     writeFileSync(join(watch, '.0123456789ab.neobinz-tmp'), 'halb');

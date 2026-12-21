@@ -238,6 +238,35 @@ describe('runPostProcess mit Fake-7z', () => {
     });
   }
 
+  it('0.6.4: cleanupAll mit nicht fertiggestellter Datei → Download-Ordner samt par2 und .neobinz-part bleibt', async () => {
+    const { tools } = await fakeTools();
+    const archive = JSON.stringify({ files: { 'film.mkv': 'video' } });
+    const { job: j } = await job({ 'rel.7z': archive, 'rel.par2': 'x', 'rest.bin.neobinz-part': 'halb', 'rel.nfo': 'n' });
+    const r = await run({ ...j, unfinishedFiles: true }, { ...baseCfg, cleanupAll: true }, tools);
+    assert.equal(r.ok, true, r.message);
+    assert.deepEqual((await readdir(j.targetDir)).sort(), ['film.mkv', 'rel.nfo']);
+    assert.deepEqual((await readdir(j.dir)).sort(), ['rel.7z', 'rel.par2', 'rest.bin.neobinz-part'], 'nichts gelöscht');
+  });
+
+  it('0.6.4: fehlende Artikel ohne par2-Bestätigung → par2-Dateien und Archive bleiben (auch ohne cleanupAll)', async () => {
+    const { tools } = await fakeTools();
+    const archive = JSON.stringify({ files: { 'film.mkv': 'video' } });
+    const { job: j } = await job({ 'rel.7z': archive, 'rel.par2': 'x' });
+    const r = await run({ ...j, missingArticles: true }, { ...baseCfg, par2: false, cleanupAll: false }, tools);
+    assert.equal(r.ok, true, r.message);
+    assert.equal(r.par2Verified, false);
+    assert.deepEqual((await readdir(j.dir)).sort(), ['rel.7z', 'rel.par2']);
+  });
+
+  it('0.6.4: fehlende Artikel, Download-Ordner nach dem Verschieben leer → wird trotzdem entfernt', async () => {
+    const { tools } = await fakeTools();
+    const { job: j } = await job({ 'film.mkv': 'video' });
+    const r = await run({ ...j, missingArticles: true, verifiedFiles: [] }, { ...baseCfg, par2: false, cleanupAll: true }, tools);
+    assert.equal(r.ok, true, r.message);
+    assert.equal(await readFile(join(j.targetDir, 'film.mkv'), 'utf8'), 'video');
+    assert.equal(existsSync(j.dir), false, 'leerer Ordner entfernt');
+  });
+
   it('cleanupAll: bei Fehler bleibt alles liegen', async () => {
     const { tools } = await fakeTools();
     const { job: j } = await job({ 'kaputt.rar': 'kein json', 'rel.nfo': 'n' });

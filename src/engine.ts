@@ -49,6 +49,14 @@ const COMPLETE_RETRIES = 5;
 const serverDownMs = () => (testFast() ? 3_000 : 30 * 60_000);
 /** … wenn zugleich ein anderer Server so kürzlich erfolgreich geantwortet hat. */
 const otherOkMs = () => (testFast() ? 3_000 : 5 * 60_000);
+/** Liegt der letzte Fehler so lange zurück (länger als die größte Sperre), beginnt eine neue Fehlerserie. */
+const seriesGapMs = () => (testFast() ? 8_000 : 10 * 60_000);
+/** Lehnt ein Server Abrufe so lange ab (Kontingent, Konto), übernehmen andere Server – ohne 30 min Wartezeit. */
+const rejectDownMs = () => (testFast() ? 3_000 : 2 * 60_000);
+/** Ausfall nach erneutem Fehler in der Probezeit: Dauer verdoppelt, höchstens so lange. */
+const MAX_DOWN_MS = 4 * 60 * 60_000;
+/** Limit-Meldungen ohne eine einzige offene Verbindung: so lange still abwarten, danach als Serverfehler. */
+const limitGraceMs = () => (testFast() ? 3_000 : 5 * 60_000);
 /** Abbruch vor der Statuszeile zählt als Artikelfehler, wenn derselbe Server so kürzlich auf BODY antwortete. */
 const RECENT_BODY_MS = 60_000;
 /**
@@ -277,6 +285,13 @@ interface ServerRuntime {
   lastBodyOk: number;           // letzte BODY-Antwort 222 oder 430
   failingSince: number;         // Beginn der laufenden Serie aus Verbindungs-/Anmeldefehlern (0 = keine)
   down: boolean;                // seit 30 min nicht nutzbar: zählt bei levelFor nicht mehr
+  downUntil: number;            // Ausfall endet hier: danach wird der Server wieder normal versucht
+  lastFailAt: number;           // letzter Verbindungs-/Serverfehler der laufenden Serie
+  downMs: number;               // Dauer des letzten Ausfalls (verdoppelt sich bei erneutem Fehler in der Probezeit)
+  probe: boolean;               // Ausfall gerade abgelaufen: der nächste Fehler setzt sofort wieder „ausgefallen“
+  rejectedSince: number;        // Beginn einer Serie von BODY-Ablehnungen (Kontingent, Konto; 0 = keine)
+  probeUntil: number;           // Ende der Probezeit nach Ablauf eines Ausfalls
+  limitSince: number;           // Beginn von Limit-Meldungen ohne eine einzige offene Verbindung (0 = keine)
   limitLogged: number;
   live: Set<NntpConnection>;    // angemeldete, offene Verbindungen
   usable: boolean;           // aktiviert und vollständig konfiguriert
@@ -437,11 +452,29 @@ export class Engine extends EventEmitter {
   // ---------------------------------------------------------------- Worker
   startWorkers(): void {
     const gen = ++this.gen;
-    this.servers = this.cfg.servers.slice(0, 32).map((cfg, i) => ({
-      cfg, bit: 1 << i, active: 0, errors: 0, lastError: null, blockedUntil: 0, backoffMs: 0, failLogged: false,
-      lastOk: 0, lastBodyOk: 0, failingSince: 0, down: false, limitLogged: 0, live: new Set(),
-      usable: cfg.enabled && !(cfg.username && !cfg.password),
-    }));
+    const old = this.servers;
+    this.servers = this.cfg.servers.slice(0, 32).map((cfg, i) => {
+      const srv: ServerRuntime = {
+        cfg, bit: 1 << i, active: 0, errors: 0, lastError: null, blockedUntil: 0, backoffMs: 0, failLogged: false,
+        lastOk: 0, lastBodyOk: 0, failingSince: 0, down: false, downUntil: 0, lastFailAt: 0, downMs: 0, probe: false,
+        rejectedSince: 0, probeUntil: 0, limitSince: 0, limitLogged: 0, live: new Set(),
+        usable: cfg.enabled && !(cfg.username && !cfg.password),
+      };
+      // Zustand desselben Servers (gleiche ID, gleicher Zugang) übernehmen: sonst vergisst eine Serveränderung,
+      // dass ein Server ausgefallen ist bzw. ein anderer eben noch lieferte – und ein Job hinge für immer.
+      const prev = old.find((o) => o.cfg.id === cfg.id && o.cfg.host === cfg.host && o.cfg.port === cfg.port);
+      if (prev && srv.usable) {
+        srv.lastOk = prev.lastOk;
+        srv.lastBodyOk = prev.lastBodyOk;
+        // Fehler- und Sperrzustand nur bei gleichem Zugang (sonst bliebe z. B. ein korrigiertes Passwort gesperrt)
+        const c = cfg, p = prev.cfg;
+        if (c.username === p.username && c.password === p.password && c.ssl === p.ssl && c.rejectUnauthorized === p.rejectUnauthorized) {
+          for (const k of ['errors', 'lastError', 'blockedUntil', 'backoffMs', 'failLogged', 'failingSince', 'down', 'downUntil',
+            'lastFailAt', 'downMs', 'probe', 'probeUntil', 'rejectedSince', 'limitSince', 'limitLogged'] as const) (srv as any)[k] = prev[k];
+        }
+      }
+      return srv;
+    });
     for (const srv of this.servers) {
       if (srv.cfg.enabled && !srv.usable) srv.lastError = 'Passwort fehlt – bitte unter Einstellungen → Server eintragen';
     }
@@ -476,9 +509,19 @@ export class Engine extends EventEmitter {
    * Verbindungs- bzw. Serverfehler (abgelehnt, DNS, TLS, Timeout bei Aufbau/Begrüßung/Anmeldung,
    * AUTHINFO 481/482/502): Server mit Backoff sperren. Eine Warnung pro Fehlerserie.
    */
-  serverFailed(srv: ServerRuntime, msg: string): void {
+  serverFailed(srv: ServerRuntime, msg: string, rejected = false): void {
     const now = Date.now();
+    // Einzelne Fehler mit langer Pause dazwischen (z. B. ein Backup-Server, der nur selten gebraucht wird)
+    // sind keine durchgehende Fehlerserie: neu beginnen statt den alten Beginn weiterzuführen.
+    if (srv.failingSince && now - srv.lastFailAt > seriesGapMs()) {
+      srv.failingSince = 0;
+      srv.rejectedSince = 0;
+      srv.backoffMs = 0;
+      srv.failLogged = false;
+    }
     if (!srv.failingSince) srv.failingSince = now;
+    if (rejected && !srv.rejectedSince) srv.rejectedSince = now;
+    srv.lastFailAt = now;
     this.checkServerDown(srv, now);
     if (now < srv.blockedUntil) return; // in dieser Serie schon von einer anderen Verbindung gesperrt
     srv.backoffMs = nextServerBackoff(srv.backoffMs);
@@ -495,23 +538,75 @@ export class Engine extends EventEmitter {
    * überspringen. Fallen alle aus, wird nur gewartet.
    */
   checkServerDown(srv: ServerRuntime, now = Date.now()): void {
-    if (srv.down || !srv.failingSince || now - srv.failingSince < serverDownMs()) return;
-    // Ein anderer aktivierter Server ohne eigene Fehlerserie hat kürzlich bzw. kurz vor Beginn dieser Serie geantwortet
-    // (sonst hinge ein Job, dessen Hauptserver schon alles andere geliefert hat und nun untätig ist).
+    if (srv.down || !srv.failingSince) return;
+    const others = this.servers.some((o) => o !== srv && o.usable && !o.down);
+    if (srv.probe && now >= srv.probeUntil) srv.probe = false; // Probezeit vorbei
+    if (srv.probe && this.otherAnswering(srv, now)) {
+      // erneuter Fehler direkt nach Ablauf des Ausfalls: gleich wieder überspringen, doppelt so lange
+      this.markDown(srv, now, Math.min(Math.max(srv.downMs, serverDownMs()) * 2, MAX_DOWN_MS),
+        `Server ${srv.cfg.name}: weiterhin nicht nutzbar – wird für fehlende Artikel übersprungen`);
+      return;
+    }
+    if (others && srv.rejectedSince && now - srv.rejectedSince >= rejectDownMs()) {
+      // Server antwortet, lehnt aber ab (Kontingent aufgebraucht, Konto abgelaufen): andere Server übernehmen
+      this.markDown(srv, now, serverDownMs(), `Server ${srv.cfg.name}: lehnt Abrufe ab – andere Server übernehmen`);
+      return;
+    }
+    if (now - srv.failingSince < serverDownMs()) return;
+    if (!this.otherAnswering(srv, now)) return;
+    this.markDown(srv, now, serverDownMs(), `Server ${srv.cfg.name}: seit 30 min nicht nutzbar – wird für fehlende Artikel übersprungen`); // fester Text, auch im Testmodus
+  }
+
+  /**
+   * Ein anderer aktivierter Server ohne eigene Fehlerserie hat kürzlich bzw. kurz vor Beginn der Serie von `srv`
+   * geantwortet (sonst hinge ein Job, dessen Hauptserver schon alles andere geliefert hat und nun untätig ist).
+   * Fällt die eigene Leitung aus, scheitern alle – dann wird kein Server übersprungen.
+   */
+  otherAnswering(srv: ServerRuntime, now: number): boolean {
     const recent = otherOkMs();
-    if (!this.servers.some((o) => o !== srv && o.usable && !o.down && !o.failingSince && o.lastBodyOk > 0
-      && (o.lastBodyOk >= now - recent || o.lastBodyOk >= srv.failingSince - recent))) return;
+    // (eine Fehlerserie ohne neuen Fehler seit `seriesGapMs` zählt als beendet)
+    return this.servers.some((o) => o !== srv && o.usable && !o.down && (!o.failingSince || now - o.lastFailAt > seriesGapMs()) && o.lastBodyOk > 0
+      && (o.lastBodyOk >= now - recent || o.lastBodyOk >= srv.failingSince - recent));
+  }
+
+  markDown(srv: ServerRuntime, now: number, ms: number, msg: string): void {
     srv.down = true;
-    this.log('warn', `Server ${srv.cfg.name}: seit 30 min nicht nutzbar – wird für fehlende Artikel übersprungen`); // fester Text, auch im Testmodus
+    srv.probe = false;
+    srv.downMs = ms;
+    srv.downUntil = now + ms;
+    this.log('warn', msg);
     this.failUnreachableSegments();
     this.wake();
+  }
+
+  /**
+   * Ausfall nach Ablauf aufheben (aus tick): der Server wird wieder für neue und fehlende Artikel
+   * versucht, mit frischer Fehlerserie. Sonst bliebe er bis zum Neustart übersprungen.
+   */
+  expireDown(now = Date.now()): void {
+    for (const srv of this.servers) {
+      if (!srv.down || now < srv.downUntil) continue;
+      srv.down = false;
+      srv.probe = true;
+      srv.probeUntil = now + seriesGapMs();
+      srv.failingSince = 0;
+      srv.rejectedSince = 0;
+      srv.backoffMs = 0;
+      srv.blockedUntil = 0;
+      srv.failLogged = false;
+      this.log('info', `Server ${srv.cfg.name}: wird wieder versucht`);
+      this.wake();
+    }
   }
 
   /** BODY-Antwort 222 oder 430: der Server antwortet (Fehlerserie und Ausfall enden ohne Meldung). */
   bodyAnswered(srv: ServerRuntime): void {
     srv.lastBodyOk = Date.now();
     srv.failingSince = 0;
+    srv.rejectedSince = 0;
     srv.down = false;
+    srv.probe = false;
+    srv.downMs = 0;
     this.serverOk(srv);
   }
 
@@ -570,7 +665,9 @@ export class Engine extends EventEmitter {
           await conn.connect();
           srv.lastOk = Date.now(); // Anmeldung klappt – Zugangsdaten sind richtig
           srv.live.add(conn);
-          if (srv.lastError) srv.lastError = null;
+          srv.limitSince = 0;
+          // während einer Fehlerserie (z. B. BODY 502 nach erfolgreicher Anmeldung) bleibt der Hinweis stehen
+          if (srv.lastError && !srv.failingSince) srv.lastError = null;
         }
         const job = task.job;
         conn.onBytes = (n) => { this.bytesWindow += n; job.bytesWindow += n; };
@@ -584,8 +681,8 @@ export class Engine extends EventEmitter {
           throw Object.assign(new Error(`Dekodierfehler: ${e?.message ?? e}`), { decode: true });
         }
         // CRC-Fehler bzw. fehlendes =yend: erst einen anderen zuständigen Server versuchen
-        if (part.crcOk === false && this.levelFor(task.f.tried[task.s] | srv.bit) !== Infinity) {
-          this.markNotFound(task, srv);
+        if (part.crcOk === false && (gen !== this.gen || this.levelFor(task.f.tried[task.s] | srv.bit) !== Infinity)) {
+          this.markNotFound(task, srv, gen);
           continue;
         }
         try {
@@ -599,7 +696,7 @@ export class Engine extends EventEmitter {
         if (e instanceof ArticleNotFoundError || e?.decode || (e instanceof NntpError && e.badId)) {
           // 430/423, nicht dekodierbar oder ungültige Message-ID: dieser Server hat den Artikel nicht
           if (e instanceof ArticleNotFoundError) this.bodyAnswered(srv);
-          this.markNotFound(task, srv);
+          this.markNotFound(task, srv, gen);
         } else if (e?.disk) {
           // Plattenfehler: Segment ohne Zählung zurück, Verbindung und Server nicht bestrafen
           this.releaseSegment(task);
@@ -612,7 +709,7 @@ export class Engine extends EventEmitter {
           f.softErrors[task.s]++;
           if (f.softErrors[task.s] >= MAX_SOFT_ERRORS) {
             f.softErrors[task.s] = 0;
-            this.markNotFound(task, srv);
+            this.markNotFound(task, srv, gen);
           } else {
             this.releaseSegment(task);
           }
@@ -626,7 +723,15 @@ export class Engine extends EventEmitter {
           const authFail = e instanceof NntpError && [481, 482, 502].includes((e as any).code);
           // Verbindungslimit: der Server meldet es so, oder andere Verbindungen laden gerade erfolgreich
           // (dann können die Zugangsdaten nicht falsch sein). Nur Verbindungen ohne Anmeldung warten, kein Fehlerhinweis.
-          const limit = e instanceof NntpError && (e.limit || (authFail && (srv.live.size > 0 || Date.now() - srv.lastOk < 5 * 60_000)));
+          // Ablehnung auf BODY (Kontingent, Konto) nach erfolgreicher Anmeldung ist kein Verbindungslimit
+          const rejected = e instanceof NntpError && e.rejected;
+          // Ein Limit gibt es nur, wenn der Server gerade Verbindungen zulässt: ohne eine einzige offene Verbindung
+          // (z. B. dauerhaft „400 service discontinued“) wäre es sonst eine Endlosschleife ohne Hinweis.
+          // Ohne offene Verbindung gilt ein Limit nur 5 min lang (z. B. nach einem Neustart zählt der Anbieter alte
+          // Sitzungen noch), danach als Serverfehler.
+          const limitHint = e instanceof NntpError && (e.limit || (authFail && !rejected));
+          if (limitHint && srv.live.size === 0 && !srv.limitSince) srv.limitSince = Date.now();
+          const limit = limitHint && (srv.live.size > 0 || Date.now() - srv.limitSince < limitGraceMs());
           if (limit) {
             if (Date.now() - srv.limitLogged > 5 * 60_000) {
               srv.limitLogged = Date.now();
@@ -637,7 +742,7 @@ export class Engine extends EventEmitter {
           } else {
             srv.errors++;
             srv.lastError = errMsg(e);
-            this.serverFailed(srv, srv.lastError);
+            this.serverFailed(srv, srv.lastError, rejected && !(e instanceof NntpError && e.limit));
           }
         }
       } finally {
@@ -664,6 +769,13 @@ export class Engine extends EventEmitter {
 
   pickTask(srv: ServerRuntime): Task | null {
     const primary = this.levelFor(0, srv);
+    // viele Retry-Einträge teilen dieselben tried-Bits: Ebene nur einmal je Bitmuster berechnen
+    const levels = new Map<number, number>();
+    const levelOf = (tried: number) => {
+      let l = levels.get(tried);
+      if (l === undefined) { l = this.levelFor(tried, srv); levels.set(tried, l); }
+      return l;
+    };
     for (const job of this.jobs) {
       if (job.paused || job.spaceBlocked || !job.spaceChecked || job.deleted || job.status === 'done' || job.status === 'failed' || this.isPostStatus(job.status)) continue;
       // 1. Retry-Liste (Segmente, die ein anderer Server nicht hatte)
@@ -671,7 +783,7 @@ export class Engine extends EventEmitter {
         const r = job.retry[i];
         const tried = r.f.tried[r.s];
         if (tried & srv.bit) continue;
-        if (this.levelFor(tried, srv) !== srv.cfg.priority) continue;
+        if (levelOf(tried) !== srv.cfg.priority) continue;
         job.retry.splice(i, 1);
         if (r.f.status[r.s] !== PENDING) { i--; continue; }
         return this.claim(job, r.f, r.s);
@@ -717,7 +829,10 @@ export class Engine extends EventEmitter {
     this.wake();
   }
 
-  markNotFound(t: Task, srv: ServerRuntime): void {
+  markNotFound(t: Task, srv: ServerRuntime, gen = this.gen): void {
+    // Worker einer alten Generation (Serverliste inzwischen geändert): das Bit gehört evtl. einem anderen
+    // Server – Segment ohne Zählung zurücklegen
+    if (gen !== this.gen) { this.releaseSegment(t); return; }
     const f = t.f;
     f.tried[t.s] |= srv.bit;
     if (this.levelFor(f.tried[t.s]) === Infinity) {
@@ -730,6 +845,8 @@ export class Engine extends EventEmitter {
   }
 
   requeueFailedForNewServers(job: Job): void {
+    // neu aufbauen statt anhängen: sonst wächst die Retry-Liste mit jeder Serveränderung um Duplikate
+    job.retry = [];
     for (const f of job.files) {
       if (f.finished) continue;
       for (let s = 0; s < f.status.length; s++) {
@@ -959,7 +1076,9 @@ export class Engine extends EventEmitter {
       await fs.mkdir(job.dir, { recursive: true });
       result = await runPostProcess(
         { id: job.id, name: job.name, dir: job.dir, targetDir: target, password: job.password,
-          verifiedFiles: job.files.filter((f) => f.md5ok && f.finalName).map((f) => f.finalName!) },
+          verifiedFiles: job.files.filter((f) => f.md5ok && f.finalName).map((f) => f.finalName!),
+          unfinishedFiles: job.files.some((f) => !!f.completeError),
+          missingArticles: job.files.some((f) => f.segFailed > 0 || f.crcErrors > 0) },
         this.cfg.post, this.tools,
         (m) => this.log('info', m, job),
         (s) => { job.status = stageMap[s] ?? 'postprocessing'; job.postPct = null; job.postDetail = null; },
@@ -1209,6 +1328,7 @@ export class Engine extends EventEmitter {
 
   // ---------------------------------------------------------------- Takt
   tick(): void {
+    this.expireDown();
     this.speedBps = this.bytesWindow;
     this.bytesWindow = 0;
     for (const j of this.jobs) {
