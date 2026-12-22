@@ -1,5 +1,4 @@
 // yEnc-Dekodierung auf mehreren CPU-Kernen (worker_threads).
-// Alt.Binz hatte nur einen Decoder-Thread; hier dekodiert ein Pool parallel.
 import { Worker } from 'node:worker_threads';
 import { availableParallelism } from 'node:os';
 import type { YencPart } from './types.ts';

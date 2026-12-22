@@ -1,6 +1,6 @@
 # Weiterentwickeln auf einem anderen Rechner
 
-Der ganze Code liegt im privaten GitHub-Repo `Der-Daniel1980/NeoBinz`. Hinweise für Claude Code stehen in
+Der ganze Code liegt im GitHub-Repo `Der-Daniel1980/NeoBinz`. Hinweise für Claude Code stehen in
 [`CLAUDE.md`](../CLAUDE.md) und werden dort automatisch gelesen.
 
 ## Linux (Debian, Ubuntu, Mint)

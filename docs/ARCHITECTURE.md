@@ -1,6 +1,6 @@
 # NeoBinz – Architektur und Modulverträge
 
-NeoBinz ist ein Usenet-NZB-Downloader (funktionaler Nachfolger von Alt.Binz) für
+NeoBinz ist ein Usenet-NZB-Downloader (inspiriert von Alt.Binz) für
 Windows und Linux. Laufzeit: **Node.js ≥ 22.18** mit eingebautem Type-Stripping –
 Quellcode ist TypeScript, wird aber ohne Build direkt mit `node src/main.ts` gestartet.
 

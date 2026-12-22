@@ -1,6 +1,6 @@
 # NeoBinz – Hinweise für Claude
 
-NeoBinz ist ein Neubau des Usenet-Newsreaders Alt.Binz: NZB laden, par2 prüfen/reparieren, entpacken,
+NeoBinz ist ein Usenet-NZB-Downloader, inspiriert von Alt.Binz: NZB laden, par2 prüfen/reparieren, entpacken,
 Indexer-Suche (Newznab, Treasure-Maps), NZB-Monkey über die SABnzbd-kompatible API, MCP-Zugang für KI.
 Oberfläche (`ui/`) ist eine Web-App im Edge/Chrome-App-Fenster (Port 6790), auf Deutsch (Englisch über `ui/i18n.js`).
 Einrichtung auf einem neuen Rechner: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
@@ -16,7 +16,7 @@ Einrichtung auf einem neuen Rechner: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
 ## Version und Releases
 - Version steht in `package.json` **und** `rust/Cargo.toml` (Workspace) – beide gleich, die Buildskripte prüfen das.
   Patch für Fehlerbehebungen, Minor für Funktionen. Jede veröffentlichte Änderung bekommt eine neue Version.
-- Pro Version zwei GitHub-Releases im privaten Repo `Der-Daniel1980/NeoBinz`:
+- Pro Version zwei GitHub-Releases im **öffentlichen** Repo `Der-Daniel1980/NeoBinz`:
   - Tag `vX.Y.Z` = Rust (als „Latest“): `NeoBinz-Setup-X.Y.Z.exe`, `neobinz_X.Y.Z_amd64.deb`, `neobinz-X.Y.Z-linux-x64.tar.gz`
   - Tag `vX.Y.Z-node` = Node (`--latest=false`): `NeoBinz-Node-Setup-…`, `neobinz-node_…deb`, `neobinz-node-…tar.gz`
   - Release-Texte auf Deutsch, die beiden Releases verweisen aufeinander.
@@ -39,6 +39,8 @@ parallele Builds sich nicht blockieren. Unter Windows laufen sie in WSL: `wsl -e
 (aus Git Bash mit `MSYS_NO_PATHCONV=1`). Die Release-Builds nutzen den Namen `rel`.
 
 ## Regeln
+- **Das Repo ist öffentlich:** Keine Namen, privaten Adressen, Zugangsdaten oder Screenshots mit echten Daten einchecken –
+  auch nicht in Commit-Texten und Releases. Was einmal hochgeladen ist, bleibt im Verlauf sichtbar.
 - **Geheimnisse:** Niemals echte Usenet-Passwörter, Indexer-API-Schlüssel oder Logins eintragen, ausgeben oder in
   Tests verwenden. Nur prüfen, ob sie vorhanden sind (Länge), nie den Wert. Die API maskiert sie (`********`).
   Tests sprechen nie echte Server oder treasure-maps.com an (Mock-NNTP, Mock-Indexer).

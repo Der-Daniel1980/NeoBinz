@@ -1,6 +1,6 @@
 # NeoBinz
 
-Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux** – Nachfolger-Idee von Alt.Binz.
+Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux**, inspiriert von Alt.Binz.
 
 - NZB ins Fenster ziehen → NeoBinz lädt, prüft, repariert (par2) und entpackt (RAR/7z/ZIP) automatisch.
 - Verschleierte (obfuskierte) Veröffentlichungen werden über par2 korrekt umbenannt.
@@ -9,7 +9,7 @@ Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux** – Nachfol
 - **Mehrkern-Nutzung:** yEnc-Dekodierung parallel auf mehreren Kernen, par2 mit allen Kernen (`-t`) und
   mehreren Dateien parallel (`-T`), 7-Zip mit `-mmt`. Nachbearbeitung läuft parallel zum nächsten Download.
 - Passwort aus NZB (`<meta type="password">`) oder aus dem Dateinamen (`Name{{passwort}}.nzb`).
-- Moderne TLS-Verbindung (rustls bzw. Node.js – kein veraltetes OpenSSL 1.0.2 wie bei Alt.Binz).
+- Moderne TLS-Verbindung (rustls bzw. Node.js).
 - **NZB-Monkey-Integration** über eine SABnzbd-kompatible Schnittstelle.
 
 ## Zwei Ausgaben: Rust (empfohlen) und Node
@@ -161,4 +161,3 @@ node tests/ui-mock-server.ts      # Oberfläche mit Beispieldaten auf Port 6799
 ```
 
 Architektur und Modulverträge: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-Befunde zum alten Alt.Binz: [docs/ALTBINZ-BEFUNDE.md](docs/ALTBINZ-BEFUNDE.md).
