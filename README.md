@@ -161,3 +161,8 @@ node tests/ui-mock-server.ts      # Oberfläche mit Beispieldaten auf Port 6799
 ```
 
 Architektur und Modulverträge: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Lizenz
+
+[MIT](LICENSE). Mitgelieferte Programme (par2, 7-Zip, NZB-Monkey, Node.js) und verwendete Bibliotheken haben eigene Lizenzen:
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
