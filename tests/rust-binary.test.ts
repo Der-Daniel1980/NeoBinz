@@ -1,4 +1,4 @@
-// Black-Box-Test der Rust-Ausgabe: startet das fertige Programm (NEOBINZ_BIN) gegen Mock-Usenet-Server
+// Black-Box-Test: startet das fertige Programm (NEOBINZ_BIN) gegen Mock-Usenet-Server
 // und prüft es nur über seine HTTP-API, die SABnzbd-API und die MCP-Schnittstelle.
 //   NEOBINZ_BIN=C:\…\neobinz.exe node --test tests/rust-binary.test.ts
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,9 @@ import { createServer } from 'node:net';
 import { request as httpRequest } from 'node:http';
 import { createInterface } from 'node:readline';
 
-const { defaultConfig, normalizeServer } = await import('../src/config.ts');
+const { defaultConfig, serverConfig } = await import('./helpers/config.ts');
+const { openSettings } = await import('./helpers/settings-file.ts');
+const { startMockIndexer } = await import('./helpers/mock-indexer.ts');
 const { startMockNntp } = await import('./helpers/mock-nntp.ts');
 const { makeTestRelease } = await import('./helpers/make-nzb.ts');
 const { startSwitchableProxy, startDroppingProxy } = await import('./helpers/rust-proxy.ts');
@@ -115,9 +117,7 @@ async function startApp(sub: string, servers: Array<{ port: number; priority: nu
   cfg.ui.openWindow = false;
   cfg.tools.par2 = hasPar2 ? PAR2 : '';
   cfg.tools.sevenZip = has7z ? SEVENZIP : '';
-  cfg.servers = servers.map((s, i) => normalizeServer({
-    name: `S${i}`, host: '127.0.0.1', port: s.port, ssl: false, connections: 4, priority: s.priority, username: 'u', password: 'p',
-  }));
+  cfg.servers = servers.map((s, i) => serverConfig({ name: `S${i}`, port: s.port, priority: s.priority }));
   tweak?.(cfg);
   writeFileSync(join(data, 'config.json'), JSON.stringify(cfg, null, 2));
   const partial = { base: `http://127.0.0.1:${port}`, data, port, apiKey: cfg.ui.apiKey, dirs: { inc: cfg.downloadDir, done: cfg.completeDir } };
@@ -280,7 +280,7 @@ test('Fortsetzen nach hartem Abbruch: setzt fort, Ergebnis vollständig', { skip
 test('HTTP: CSRF-Schutz, Host-Prüfung, Geheimnisse maskiert und SABnzbd-API', { skip }, async () => {
   const rel = makeTestRelease([{ name: 'klein.bin', data: randomBytes(50_000) }], { segmentSize: 100_000 });
   const app = await startApp('d', [], (c) => {
-    c.servers = [normalizeServer({ name: 'X', host: '127.0.0.1', port: 1, password: 'sehrgeheim', enabled: false })];
+    c.servers = [serverConfig({ name: 'X', port: 1, password: 'sehrgeheim', enabled: false })];
     c.indexers = [{ id: 'ix1', name: 'TM', type: 'treasuremaps', url: 'https://example.invalid', apiKey: 'schluessel42', enabled: false }];
   });
   try {
@@ -425,17 +425,16 @@ test('Aufräumen und „Dateien löschen“ (Rust)', { skip }, async () => {
   } finally { await stopApp(app); }
 });
 
-test('Einstellungen übertragen zwischen Rust und Node (verschlüsselt)', { skip }, async () => {
-  const { openSettingsFile } = await import('../src/settings-transfer.ts');
+test('Einstellungen übertragen: Dateiformat (verschlüsselt) und Dateien der früheren Node-Ausgabe', { skip }, async () => {
   const app = await startApp('transfer', [{ port: 1, priority: 0 }], (c) => { c.servers[0].password = 'rust-pw-1'; c.post.cleanupAll = true; });
   try {
     const file = await api(app, 'POST', '/api/settings/export', { sections: ['servers', 'post'], secrets: true, password: 'gemeinsam-123' });
     assert.equal(file.encrypted, true);
     assert.ok(!JSON.stringify(file).includes('rust-pw-1'));
-    const o = await openSettingsFile(file, 'gemeinsam-123');
-    assert.deepEqual(o.content?.sections, ['servers', 'post']);
-    assert.equal(o.content?.settings.servers[0].password, 'rust-pw-1', 'Node entschlüsselt die Rust-Datei');
-    assert.equal(o.content?.settings.post.cleanupAll, true);
+    const o = openSettings(file, 'gemeinsam-123');
+    assert.deepEqual(o?.sections, ['servers', 'post']);
+    assert.equal(o?.settings.servers[0].password, 'rust-pw-1');
+    assert.equal(o?.settings.post.cleanupAll, true);
     const bad = await fetch(`${app.base}/api/settings/import-preview`, { method: 'POST', headers: { 'X-NeoBinz': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ file, password: 'falsch-falsch' }) });
     assert.equal(bad.status, 400);
     const node = JSON.parse(readFileSync(new URL('./fixtures/settings-node.json', import.meta.url), 'utf8'));
@@ -1478,7 +1477,7 @@ test('0.6.3 C1: Quittung überlebt den Start, neue gleichnamige NZB → übernom
       const text = readFileSync(join(app2.data, 'queue.json'), 'utf8');
       const m = /"watchPending": \[\s*\{([^}]*)\}/.exec(text);
       assert.ok(m, text);
-      assert.deepEqual([...m![1].matchAll(/"(\w+)":/g)].map((x) => x[1]), ['path', 'size', 'mtime', 'jobId'], 'Feldreihenfolge wie Node');
+      assert.deepEqual([...m![1].matchAll(/"(\w+)":/g)].map((x) => x[1]), ['path', 'size', 'mtime', 'jobId'], 'Feldreihenfolge');
     } finally { chmodSync(watch, 0o755); }
     // neue gleichnamige NZB mit anderem Inhalt
     const other = makeTestRelease([{ name: 'n.bin', data: randomBytes(3000) }], { segmentSize: 100_000 }).nzbXml;
@@ -1604,7 +1603,7 @@ test('0.7.3 D1/D2/D4: Markierung nicht abfragbar (Ordner 0444) → Quittungen bl
     app = await startApp(sub, [], tweak);
     const first = app;
     const w = await waitFor('Warnung', async () => (await logLines(first)).find((l) => l.includes('watch-imported.json nicht gespeichert')), 20_000, first);
-    // D4: Fehlerursache in der Meldung, Text wie in Node
+    // D4: Fehlerursache in der Meldung, fester Text
     assert.match(w, /^warn Überwachter Ordner: watch-imported\.json nicht gespeichert \(.+\) – Quittungen bleiben in queue\.json\.$/);
     await waitFor('Quittungen gespeichert', async () => existsSync(join(first.data, 'queue.json')) && readQueue(first).watchPending?.length === n, 10_000, first);
     // D2: im Dauerfehler wird queue.json nicht bei jedem Durchgang (alle 5 s) neu geschrieben
@@ -1775,4 +1774,392 @@ test('0.7.3 E2: veralteter Nachweis und veraltete Quittung → neue x.nzb wird �
     assert.equal(savedNzbs(app), 1, 'kein Doppelimport');
     assert.equal(readQueue(app).watchPending.length, 0);
   } finally { await stopApp(app); }
+});
+
+// ====================================================================== Aus der früheren Node-Ausgabe übernommen
+
+const LINUX = 'Linux.Mint.22.x64-GRP';
+const IX_KEY = 'rest-geheim-1234567890';
+const IX_NZKEY = 'nz-geheim-0987654321';
+
+async function indexerApp(sub: string): Promise<{ app: App; ix: Awaited<ReturnType<typeof startMockIndexer>> }> {
+  const rel = makeTestRelease([{ name: 'datei.bin', data: randomBytes(20_000) }]);
+  const ix = await startMockIndexer(rel.nzbXml, IX_KEY, IX_NZKEY);
+  mocks.push(ix);
+  const app = await startApp(sub, [], (c) => {
+    c.indexers = [
+      { id: 'rest', name: 'Mein Indexer', type: 'treasuremaps', url: ix.rest.url, apiKey: IX_KEY, enabled: true },
+      { id: 'nz', name: 'NZ', type: 'newznab', url: ix.newznab.url, apiKey: IX_NZKEY, enabled: true },
+    ];
+  });
+  return { app, ix };
+}
+const post = (app: App, path: string, body: unknown) => fetch(app.base + path, { method: 'POST', headers: { 'X-NeoBinz': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+test('Indexer: Suche und „Laden“ über die HTTP-API – Links und Schlüssel bleiben im Dienst', { skip }, async () => {
+  const { app, ix } = await indexerApp('ix-http');
+  try {
+    const r = await api(app, 'GET', '/api/search?q=Linux%20ISO');
+    assert.deepEqual(r.errors, []);
+    assert.deepEqual(r.items.map((x: any) => x.guid).sort(), ['g1', 'g2', 'nz1']);
+    assert.ok(r.items.every((x: any) => x.downloadUrl === null), 'keine Download-Links an die Oberfläche');
+    assert.ok(!JSON.stringify(r).includes('geheim'), 'keine Schlüssel in der Antwort');
+    const s = ix.rest.seen.at(-1)!;
+    assert.equal(s.key, IX_KEY, 'Schlüssel im Header');
+    assert.ok(!s.url.includes(IX_KEY), 'nicht in der Adresse');
+
+    // REST: Weiterleitung auf eine andere Herkunft, der Schlüssel geht nicht mit
+    assert.equal((await post(app, '/api/search/grab', { indexerId: 'rest', guid: 'g1', title: LINUX, paused: true })).status, 200);
+    assert.deepEqual(ix.cdn.seen, [{ url: '/nzb/g1.nzb?token=einmalig', key: undefined }]);
+    // Newznab: Link mit Schlüssel kommt aus dem Dienst, ein mitgeschickter wird ignoriert
+    assert.equal((await post(app, '/api/search/grab', { indexerId: 'nz', guid: 'nz1', title: 'Newznab.Release-GRP', paused: true, link: `${ix.cdn.url}/fremd` })).status, 200);
+    assert.equal(ix.newznab.seen.at(-1)!.url, `/dl/nz1?apikey=${IX_NZKEY}`);
+    assert.equal(ix.cdn.seen.length, 1, 'fremder Link nicht abgerufen');
+    const q = (await api(app, 'GET', '/api/state')).queue;
+    assert.deepEqual(q.map((j: any) => [j.name, j.status]), [[LINUX, 'paused'], ['Newznab.Release-GRP', 'paused']]);
+
+    assert.equal((await post(app, '/api/search/grab', { indexerId: 'rest', guid: 'g2', title: 'x' })).status, 502, 'NZB fehlt beim Indexer');
+    assert.equal((await fetch(`${app.base}/api/search?q=`, { headers: { 'X-NeoBinz': '1' } })).status, 400);
+    assert.equal((await fetch(`${app.base}/api/search?q=x`)).status, 403, 'ohne Kopfzeile X-NeoBinz');
+    assert.ok(!(await logLines(app)).join('\n').includes('geheim'), 'keine Schlüssel im Protokoll');
+  } finally { await stopApp(app); }
+});
+
+test('Indexer: Test mit maskiertem Schlüssel nutzt den gespeicherten, ein neuer ersetzt ihn', { skip }, async () => {
+  const { app, ix } = await indexerApp('ix-key');
+  const onDisk = () => JSON.parse(readFileSync(join(app.data, 'config.json'), 'utf8')).indexers[0].apiKey;
+  try {
+    const cfg = await api(app, 'GET', '/api/config');
+    assert.ok(!JSON.stringify(cfg).includes('geheim'));
+    assert.match(cfg.indexers[0].apiKey, /^\u2022+$/);
+    const t = await api(app, 'POST', '/api/indexers/test', cfg.indexers[0]);
+    assert.equal(t.ok, true, t.message);
+    assert.match(t.message, /angemeldet als tester/);
+    assert.ok(!JSON.stringify(await api(app, 'PUT', '/api/config', cfg)).includes('geheim'));
+    assert.equal(onDisk(), IX_KEY, 'maskiert zurückgeschickt → Schlüssel bleibt');
+    cfg.indexers[0].apiKey = 'neu-123';
+    await api(app, 'PUT', '/api/config', cfg);
+    assert.equal(onDisk(), 'neu-123');
+    assert.equal((await api(app, 'POST', '/api/indexers/test', cfg.indexers[0])).ok, false, 'Indexer kennt den neuen Schlüssel noch nicht');
+    ix.key = 'neu-123';
+    assert.equal((await api(app, 'POST', '/api/indexers/test', cfg.indexers[0])).ok, true);
+  } finally { await stopApp(app); }
+});
+
+/** `--mcp` gegen die laufende Instanz; jede Zeile auf stdout muss JSON sein. */
+function mcpClient(app: App) {
+  const p = spawn(BIN, ['--mcp', '--data', app.data, '--port', String(app.port)], { stdio: ['pipe', 'pipe', 'pipe'] });
+  procs.push(p);
+  const replies: any[] = [];
+  createInterface({ input: p.stdout! }).on('line', (l) => replies.push(JSON.parse(l)));
+  const reply = async (what: string, match: (m: any) => boolean) => {
+    const t0 = Date.now();
+    while (!replies.some(match)) { if (Date.now() - t0 > 15_000) throw new Error(`keine Antwort: ${what}`); await sleep(20); }
+    return replies.find(match);
+  };
+  let id = 0;
+  return {
+    raw: (s: string) => p.stdin!.write(s + '\n'),
+    reply,
+    tool: async (name: string, args: unknown = {}): Promise<{ text: string; isError: boolean }> => {
+      const n = ++id;
+      p.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id: n, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+      const r = await reply(name, (m) => m.id === n);
+      return { text: r.result.content[0].text, isError: !!r.result.isError };
+    },
+    close: async () => { const e = new Promise((r) => p.once('exit', r)); p.stdin!.end(); await e; },
+  };
+}
+
+test('MCP: Suche mit Nummern, Laden per Nummer, bekannte Titel markiert', { skip }, async () => {
+  const { app } = await indexerApp('mcp-suche');
+  const m = mcpClient(app);
+  try {
+    const early = await m.tool('download', { numbers: [1] });
+    assert.equal(early.isError, true);
+    assert.match(early.text, /erst „search“/);
+
+    const s = await m.tool('search', { query: 'linux' });
+    assert.equal(s.isError, false, s.text);
+    assert.match(s.text, /^3 von \d+ Treffern/);
+    assert.match(s.text, /Geschuetzt\.Release-GRP\n.*evtl\. Passwort/);
+    assert.doesNotMatch(s.text, /schon in der Warteschlange|geheim/);
+    const nr = Number(new RegExp(`^(\\d+)\\. ${LINUX.replaceAll('.', '\\.')}$`, 'm').exec(s.text)?.[1]);
+    assert.ok(nr >= 1, s.text);
+
+    const d = await m.tool('download', { numbers: [nr, 7], paused: true });
+    const [job] = (await api(app, 'GET', '/api/state')).queue;
+    assert.equal(job.name, LINUX);
+    assert.equal(job.status, 'paused');
+    assert.ok(d.text.includes(`Nr. ${nr}: „${LINUX}“`) && d.text.includes(job.id), d.text);
+    assert.match(d.text, /Nr\. 7: gibt es in der letzten Suche nicht \(1–3\)/);
+    assert.match((await m.tool('search', { query: 'linux' })).text, new RegExp(`${LINUX.replaceAll('.', '\\.')}\\n.*schon in der Warteschlange`));
+
+    m.raw('kein json');
+    const bad = await m.reply('Fehler zu ungültigem JSON', (x) => x.error?.code === -32700);
+    assert.equal(bad.id, null);
+  } finally { await m.close(); await stopApp(app); }
+});
+
+test('MCP: Status, Job per Namensteil, Limit, Verlauf und Protokoll', { skip }, async () => {
+  const srv = await startMockNntp({ articles: new Map(), username: 'u', password: 'p' });
+  mocks.push(srv);
+  const app = await startApp('mcp-jobs', [{ port: srv.port, priority: 0 }]);
+  const m = mcpClient(app);
+  try {
+    // ein fehlgeschlagener Job (Server hat keinen Artikel) für Verlauf und Protokoll
+    await addNzb(app, WATCH_NZB, 'Fehlt.Alles.nzb');
+    await waitHistory(app);
+    await m.tool('pause');
+    assert.equal((await api(app, 'GET', '/api/state')).paused, true);
+    const a = await addNzb(app, WATCH_NZB, 'Mein.Film.2026.nzb');
+    const b = (await api(app, 'POST', '/api/add?name=Anderes.Release.nzb&password=archiv-pw-1', undefined, Buffer.from(WATCH_NZB))).ids[0];
+    const job = async (id: string) => (await api(app, 'GET', '/api/state')).queue.find((j: any) => j.id === id);
+    assert.equal((await job(b)).password, 'archiv-pw-1');
+
+    const st = await m.tool('status');
+    assert.match(st.text, /PAUSIERT/);
+    assert.ok(st.text.includes('Mein.Film.2026') && st.text.includes(a), st.text);
+    assert.ok(!st.text.includes('archiv-pw-1'), 'Archiv-Passwort wird nicht ausgegeben');
+
+    assert.equal((await m.tool('pause', { job: 'anderes' })).isError, false);
+    assert.equal((await job(b)).status, 'paused');
+    assert.notEqual((await job(a)).status, 'paused');
+    const amb = await m.tool('pause', { job: 'e' });
+    assert.equal(amb.isError, true);
+    assert.match(amb.text, /mehrdeutig/);
+
+    await m.tool('set_speed_limit', { mb_per_s: 2.5 });
+    assert.equal((await api(app, 'GET', '/api/state')).speedLimitBps, 2_621_440);
+    assert.equal((await m.tool('remove_job', { job: a, delete_files: true })).isError, false);
+    assert.equal(await job(a), undefined);
+
+    assert.match((await m.tool('history')).text, /Fehlt\.Alles[\s\S]*FEHLGESCHLAGEN/);
+    const all = (await m.tool('log', { lines: 500 })).text.split('\n');
+    const problems = (await m.tool('log', { lines: 500, problems_only: true })).text.split('\n');
+    assert.ok(problems.length < all.length);
+    assert.ok(problems.every((l) => / (WARN|ERROR) /.test(l)), problems.join('\n'));
+  } finally { await m.close(); await stopApp(app); }
+});
+
+/** Dateien mit einem gemeinsamen par2-Satz `<set>.par2`. */
+function withPar2(set: string, files: Array<{ name: string; data: Buffer }>): Array<{ name: string; data: Buffer }> {
+  const src = mkdtempSync(join(home, 'src-'));
+  for (const f of files) writeFileSync(join(src, f.name), f.data);
+  const r = spawnSync(PAR2, ['c', '-q', '-q', '-r10', '-n1', '-s65536', `${set}.par2`, ...files.map((f) => f.name)], { cwd: src });
+  assert.equal(r.status, 0, 'par2 create');
+  return [...files, ...readdirSync(src).filter((n) => n.endsWith('.par2')).map((n) => ({ name: n, data: readFileSync(join(src, n)) }))];
+}
+const skipPar2 = skip || (!hasPar2 && 'par2 fehlt');
+
+/** Startet mit Resten eines früheren Versuchs im Ordner `inc/<folder>` und wartet auf das Ergebnis. */
+async function adoptRun(sub: string, name: string, folder: string, files: Array<{ name: string; data: Buffer }>, rest: Array<{ name: string; data: Buffer | string }>, tweak?: (c: any) => void) {
+  const rel = makeTestRelease(files, { segmentSize: 50_000, obfuscate: true });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(srv);
+  const old = join(home, sub, 'inc', folder);
+  mkdirSync(old, { recursive: true });
+  for (const f of rest) writeFileSync(join(old, f.name), f.data);
+  const app = await startApp(sub, [{ port: srv.port, priority: 0 }], tweak);
+  await addNzb(app, rel.nzbXml, `${name}.nzb`);
+  const [h] = await waitHistory(app);
+  assert.equal(h.status, 'done', await detail(app, h));
+  return { app, h, old, srv, articles: rel.articles.size };
+}
+
+test('Übernahme: vorhandene Datei per MD5 bestätigt, beschädigte neu geladen', { skip: skipPar2 }, async () => {
+  const a = randomBytes(600_000), b = randomBytes(600_000);
+  const files = withPar2('teil', [{ name: 'teil.part1.bin', data: a }, { name: 'teil.part2.bin', data: b }]);
+  const broken = Buffer.from(b);
+  broken[300_000] ^= 0xff;
+  const { app, h, old, srv, articles } = await adoptRun('adopt', 'Uebernahme', 'Uebernahme.altesid', files,
+    [{ name: 'teil.part1.bin', data: a }, { name: 'teil.part2.bin', data: broken }, files.find((f) => f.name === 'teil.par2')!]);
+  try {
+    assert.ok(readFileSync(join(h.path, 'teil.part1.bin')).equals(a));
+    assert.ok(readFileSync(join(h.path, 'teil.part2.bin')).equals(b));
+    const log = h.log.join('\n');
+    assert.match(log, /teil\.part1\.bin: schon vorhanden/);
+    assert.doesNotMatch(log, /teil\.part2\.bin: schon vorhanden/);
+    assert.doesNotMatch(log, /zweite Prüfung übersprungen/, 'neu geladene Datei → par2 muss laufen');
+    // teil.part1.bin hat 12 Artikel, davon wird nur der erste geladen
+    assert.ok(srv.stats.bodyRequests <= articles - 11, `${srv.stats.bodyRequests} von ${articles} Artikeln geladen`);
+    assert.ok(!existsSync(join(old, 'teil.part1.bin')), 'übernommene Datei verschoben');
+    assert.ok(readFileSync(join(old, 'teil.part2.bin')).equals(broken), 'beschädigte Datei bleibt liegen');
+  } finally { await stopApp(app); }
+});
+
+test('Übernahme: alles schon da → nur Kennungen geladen, par2 läuft nicht, alter Ordner <Name>.<12 Hex> weg', { skip: skipPar2 }, async () => {
+  const a = randomBytes(400_000), b = randomBytes(400_000);
+  const files = withPar2('voll', [{ name: 'voll.part1.bin', data: a }, { name: 'voll.part2.bin', data: b }]);
+  const { app, h, old, srv, articles } = await adoptRun('adopt-all', 'Komplett', 'Komplett.0123456789ab', files, files.filter((f) => !f.name.includes('.vol')));
+  try {
+    assert.ok(readFileSync(join(h.path, 'voll.part1.bin')).equals(a));
+    assert.ok(readFileSync(join(h.path, 'voll.part2.bin')).equals(b));
+    assert.match(h.log.join('\n'), /zweite Prüfung übersprungen/);
+    assert.ok(!h.log.some((l: string) => l.includes('[par2]')), h.log.join('\n'));
+    assert.ok(srv.stats.bodyRequests <= articles - 14, `${srv.stats.bodyRequests} von ${articles} Artikeln geladen`);
+    await sleep(400);
+    assert.equal((await api(app, 'GET', '/api/state')).history.length, 1, 'nur einmal nachbearbeitet');
+    assert.ok(!existsSync(old));
+  } finally { await stopApp(app); }
+});
+
+for (const cleanupAll of [true, false]) {
+  test(`Übernahme aus fremdem Ordner (alles aufräumen ${cleanupAll ? 'an' : 'aus'}): nur die übernommene Datei wandert`, { skip: skipPar2 }, async () => {
+    const film = randomBytes(250_000);
+    const files = withPar2('set', [{ name: 'film.mkv', data: film }]);
+    const { app, h, old } = await adoptRun(`adopt-fremd-${cleanupAll}`, 'Film', 'Film', files,
+      [...files.filter((f) => !f.name.includes('.vol')), { name: 'privat.txt', data: 'meins' }, { name: '0000.neobinz-part', data: 'rest' }],
+      (c) => { c.post.cleanupAll = cleanupAll; c.post.deletePar2 = true; });
+    try {
+      assert.match(h.log.join('\n'), /film\.mkv: schon vorhanden/);
+      assert.ok(readFileSync(join(h.path, 'film.mkv')).equals(film));
+      assert.deepEqual(readdirSync(old).sort(), ['0000.neobinz-part', 'privat.txt', 'set.par2'], 'in fremden Ordnern wird nichts gelöscht');
+    } finally { await stopApp(app); }
+  });
+}
+
+test('Speicherplatz: zu wenig frei → Job wartet, läuft bei genug Platz weiter oder mit „Trotzdem laden“', { skip }, async () => {
+  const dataA = randomBytes(400_000), dataB = randomBytes(300_000);
+  const relA = makeTestRelease([{ name: 'a.bin', data: dataA }], { segmentSize: 50_000 });
+  const relB = makeTestRelease([{ name: 'b.bin', data: dataB }], { segmentSize: 50_000 });
+  const srv = await startMockNntp({ articles: new Map([...relA.articles, ...relB.articles]), username: 'u', password: 'p' });
+  mocks.push(srv);
+  const app = await startApp('platz', [{ port: srv.port, priority: 0 }]);
+  const reserve = async (mb: number) => { const c = await api(app, 'GET', '/api/config'); c.minFreeSpaceMB = mb; await api(app, 'PUT', '/api/config', c); };
+  const job = async (id: string) => (await api(app, 'GET', '/api/state')).queue.find((j: any) => j.id === id);
+  try {
+    await reserve(10_000_000); // rund 9,5 TB – mehr, als auf dem Testrechner frei ist
+    const a = await addNzb(app, relA.nzbXml, 'Platz.A.nzb');
+    const v = await waitFor('Job blockiert', async () => { const j = await job(a); return j?.spaceBlocked && j; }, 5000, app);
+    assert.match(v.spaceNote, /Nicht genug Speicherplatz \(benötigt ca\. .+, frei .+ auf /);
+    await sleep(1000);
+    assert.equal(srv.stats.bodyRequests, 0, 'kein Artikel geladen, solange der Platz fehlt');
+
+    await reserve(0);
+    const [ha] = await waitHistory(app);
+    assert.equal(ha.status, 'done', await detail(app, ha));
+    assert.ok(readFileSync(join(ha.path, 'a.bin')).equals(dataA));
+
+    await reserve(10_000_000);
+    const b = await addNzb(app, relB.nzbXml, 'Platz.B.nzb');
+    await waitFor('Job blockiert', async () => (await job(b))?.spaceBlocked, 5000, app);
+    await api(app, 'POST', `/api/jobs/${b}/ignore-space`);
+    await api(app, 'POST', '/api/resume'); // die laufende Prüfung kann die Warteschlange inzwischen angehalten haben
+    const hb = (await waitHistory(app, 2)).find((x) => x.name === 'Platz.B');
+    assert.equal(hb.status, 'done', await detail(app, hb));
+    assert.ok(readFileSync(join(hb.path, 'b.bin')).equals(dataB));
+  } finally { await stopApp(app); }
+});
+
+test('H3: CRC-Fehler ohne weiteren Server → Teil übernommen und gezählt, kein zweiter Versuch', { skip }, async () => {
+  const rel = makeTestRelease([{ name: 'crc.bin', data: randomBytes(200_000) }], { segmentSize: 50_000 });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', corruptIds: new Set([[...rel.articles.keys()][0]]) });
+  mocks.push(srv);
+  const app = await startApp('crc-allein', [{ port: srv.port, priority: 0 }]);
+  try {
+    await addNzb(app, rel.nzbXml, 'Nur Ein Server.nzb');
+    const [h] = await waitHistory(app);
+    assert.equal(h.status, 'failed', h.message);
+    assert.match(h.message, /unvollständig: 1 Artikel fehlen bzw\. fehlerhaft/);
+    assert.equal(srv.stats.bodyRequests, rel.articles.size);
+  } finally { await stopApp(app); }
+});
+
+test('H5: andere Serverliste nach dem Neustart → schon versuchte Artikel werden neu verteilt', { skip }, async () => {
+  const data = randomBytes(300_000);
+  const rel = makeTestRelease([{ name: 'ids.bin', data }], { segmentSize: 50_000 });
+  const partial = new Map(rel.articles);
+  partial.delete([...rel.articles.keys()][1]);
+  const a = await startMockNntp({ articles: partial, username: 'u', password: 'p' });
+  const c = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(a, c);
+  // ohne Testmodus: der tote Server B gilt lange als „kommt wieder“, der Artikel bleibt offen
+  const app = await startApp('server-ids', [{ port: a.port, priority: 0 }, { port: await freePort(), priority: 1 }], (x) => { x.servers[0].id = 'srvA'; x.servers[1].id = 'srvB'; }, false);
+  await addNzb(app, rel.nzbXml, 'Server Ids.nzb');
+  await waitFor('ein Artikel offen', async () => (await api(app, 'GET', '/api/state')).queue[0]?.files[0].segmentsDone === rel.articles.size - 1, 20_000, app);
+  await waitFor('A nach dem fehlenden Artikel gefragt', async () => a.stats.bodyRequests >= rel.articles.size, 10_000, app);
+  await stopApp(app);
+  assert.deepEqual(readQueue(app).serverIds, ['srvA', 'srvB']);
+
+  // Neue Liste: C (hat alles) an Platz 0. Ohne Zurücksetzen hieße Bit 0 jetzt „C hat ihn nicht“.
+  const file = join(app.data, 'config.json');
+  const cfg = JSON.parse(readFileSync(file, 'utf8'));
+  cfg.servers = [serverConfig({ id: 'srvC', name: 'C', port: c.port }), cfg.servers[0]];
+  writeFileSync(file, JSON.stringify(cfg));
+  const app2 = await restartApp(app);
+  try {
+    const [h] = await waitHistory(app2);
+    assert.equal(h.status, 'done', await detail(app2, h));
+    assert.ok(readFileSync(join(h.path, 'ids.bin')).equals(data));
+  } finally { await stopApp(app2); }
+});
+
+test('A1: ungültige Message-ID → Artikel fehlt sofort, Verbindung bleibt, Server nicht gesperrt', { skip }, async () => {
+  const rel = makeTestRelease([{ name: 'id.bin', data: randomBytes(200_000) }], { segmentSize: 50_000 });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p' });
+  mocks.push(srv);
+  const app = await startApp('kaputte-id', [{ port: srv.port, priority: 0 }], (c) => { c.servers[0].connections = 1; });
+  try {
+    await addNzb(app, rel.nzbXml.replace(/(<segment [^>]*>)/, '$1bad '), 'Kaputte Id.nzb');
+    const [h] = await waitHistory(app, 1, 20_000);
+    assert.equal(h.status, 'failed', h.message);
+    assert.match(h.message, /unvollständig: 1 Artikel fehlen bzw\. fehlerhaft/);
+    assert.equal(srv.stats.connections, 1, 'Verbindung blieb erhalten');
+    assert.equal(srv.stats.bodyRequests, rel.articles.size - 1, 'ungültige ID wird nicht gesendet');
+    const [s] = (await api(app, 'GET', '/api/state')).servers;
+    assert.deepEqual([s.errors, s.lastError], [0, null]);
+    assert.ok(!(await logLines(app)).some((l) => l.includes('neuer Versuch in')));
+  } finally { await stopApp(app); }
+});
+
+test('Löschen während des Ladens → Ordner wird nicht wieder angelegt', { skip }, async () => {
+  const rel = makeTestRelease(Array.from({ length: 30 }, (_, i) => ({ name: `f${i}.bin`, data: randomBytes(3000) })), { segmentSize: 1000 });
+  const srv = await startMockNntp({ articles: rel.articles, username: 'u', password: 'p', latencyMs: 3 });
+  mocks.push(srv);
+  const app = await startApp('loeschen', [{ port: srv.port, priority: 0 }], (c) => { c.servers[0].connections = 20; });
+  try {
+    for (let i = 0; i < 25; i++) {
+      const before = srv.stats.bodyRequests;
+      const id = await addNzb(app, rel.nzbXml, `Weg.${i}.nzb`);
+      while (srv.stats.bodyRequests <= before + i % 5) await sleep(1);
+      await api(app, 'DELETE', `/api/jobs/${id}?files=1`);
+    }
+    await sleep(1000);
+    const st = await api(app, 'GET', '/api/state');
+    assert.deepEqual([st.queue.length, st.history.length], [0, 0]);
+    assert.deepEqual(readdirSync(app.dirs.inc), []);
+  } finally { await stopApp(app); }
+});
+
+test('0.6.3 B1a: neue x.nzb neben der Markierung einer offenen Übernahme → beide übernommen, ohne Meldung', { skip }, async () => {
+  const { app, watch, jobId } = await crashAfterSave('b1a');
+  dropNzb(watch, 'test.nzb', tinyNzb(1));
+  const app2 = { ...app, proc: launch(app) };
+  try {
+    await waitPing(app2.base);
+    await waitFor('zweites Archiv', async () => existsSync(join(watch, 'test.nzb.hinzugefuegt.1')), 20_000, app2);
+    assert.deepEqual(readdirSync(watch).sort(), ['test.nzb.hinzugefuegt', 'test.nzb.hinzugefuegt.1']);
+    const q = (await api(app2, 'GET', '/api/state')).queue;
+    assert.equal(q.length, 2);
+    assert.equal(q[0].id, jobId);
+    assert.deepEqual(await watchLog(app2), []);
+  } finally { await stopApp(app2); }
+});
+
+test('0.6.3 B2: Quittung ohne jobId (0.6.2) → archiviert, kein erneuter Import', { skip }, async () => {
+  const { app, watch } = await crashAfterSave('b2-alt');
+  const q = readQueue(app);
+  delete q.watchPending[0].jobId;
+  q.jobs = [];
+  writeFileSync(join(app.data, 'queue.json'), JSON.stringify(q));
+  rmSync(join(app.data, 'queue.json.bak'), { force: true });
+  const app2 = { ...app, proc: launch(app) };
+  try {
+    await waitPing(app2.base);
+    await waitFor('Archiviert', async () => existsSync(join(watch, 'test.nzb.hinzugefuegt')), 15_000, app2);
+    await sleep(6000);
+    assert.equal((await api(app2, 'GET', '/api/state')).queue.length, 0);
+    assert.deepEqual(readdirSync(watch), ['test.nzb.hinzugefuegt']);
+  } finally { await stopApp(app2); }
 });

@@ -26,12 +26,12 @@ test('0.7.5: Lizenztexte passen zu rust/Cargo.lock (sonst rust/tools/licenses.py
   for (const f of ['rust/licenses/bibliotheken.txt', 'rust/licenses/rust-standardbibliothek.html']) assert.doesNotMatch(read(f), /\/home\/|C:\\Users/, `${f} enthält lokale Pfade`);
 });
 
-test('0.7.5: alle vier Pakete enthalten die Lizenzen, die Deinstallation entfernt sie', () => {
-  for (const f of ['build/build-windows-rust.ps1', 'build/build-windows.ps1', 'build/linux/build-linux-rust.sh', 'build/linux/build-linux.sh']) {
+test('0.7.5: alle Pakete enthalten die Lizenzen, die Deinstallation entfernt sie', () => {
+  for (const f of ['build/build-windows-rust.ps1', 'build/linux/build-linux-rust.sh']) {
     const s = read(f);
     assert.match(s, /LICENSE\.txt/, f);
     assert.match(s, /THIRD-PARTY-LICENSES\.md/, f);
-    if (f.includes('rust')) assert.match(s, /bibliotheken\.txt.*rust-standardbibliothek\.html/, f);
+    assert.match(s, /bibliotheken\.txt.*rust-standardbibliothek\.html/, f);
   }
   const setup = read('build/windows/Setup.cs');
   assert.equal(setup.match(/new\[\] \{ "app", "runtime", "tools",[^}]*"licenses" \}/g)?.length, 2);

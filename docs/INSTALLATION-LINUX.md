@@ -17,8 +17,8 @@ installiert ist, auch als Flatpak. Sonst öffnet sie sich als Tab im Standardbro
 
 ## 1. Herunterladen
 
-Auf der [Release-Seite von NeoBinz](https://github.com/Der-Daniel1980/NeoBinz/releases) den neuesten Eintrag **ohne**
-„-node“ im Namen öffnen. Er ist als *Latest* markiert. Unter **Assets** herunterladen:
+Auf der [Release-Seite von NeoBinz](https://github.com/Der-Daniel1980/NeoBinz/releases) den Eintrag öffnen,
+der als *Latest* markiert ist. Unter **Assets** herunterladen:
 
 - `neobinz-X.Y.Z-linux-x64.tar.gz`, das **Archiv**. Es passt für jedes System.
 - `neobinz_X.Y.Z_amd64.deb`, das **Paket** nur für Debian, Ubuntu und Mint.

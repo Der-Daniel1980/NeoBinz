@@ -5,33 +5,33 @@ Indexer-Suche (Newznab, REST-API), NZB-Monkey über die SABnzbd-kompatible API, 
 Oberfläche (`ui/`) ist eine Web-App im Edge/Chrome-App-Fenster (Port 6790), auf Deutsch (Englisch über `ui/i18n.js`).
 Einrichtung auf einem neuen Rechner: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
 
-## Zwei Ausgaben, eine Oberfläche
-- **Rust** (`rust/`, Cargo-Workspace mit Crates `nb-*` und App `neobinz`) – die Hauptausgabe, eine einzige Programmdatei.
-- **Node** (`src/`, Node ≥ 22.18 mit Type-Stripping, keine npm-Abhängigkeiten) – Referenz und Alternative.
-  Das Node-Verhalten und die Node-Tests sind die Spezifikation für Rust (`rust/PORTING.md`).
-- **Jede Funktion kommt in beide Ausgaben**, mit Tests in beiden. `ui/` ist gemeinsam (Rust bettet es per include_dir ein).
-- Gleiche HTTP-API, gleicher Datenordner (Windows `%APPDATA%\NeoBinz`, Linux `~/.config/neobinz` bzw. `$XDG_CONFIG_HOME`):
+## Aufbau
+- **Rust** (`rust/`, Cargo-Workspace mit Crates `nb-*` und App `neobinz`): eine einzige Programmdatei, `ui/` per include_dir eingebettet.
+  Aufbau, Regeln und HTTP-API: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- **Tests:** Rust-Tests in den Crates; `tests/*.test.ts` prüfen das fertige Programm von außen (Node ≥ 22.18, ohne npm-Pakete).
+  Jede Funktion und jeder behobene Fehler bekommt einen Test.
+- Die Node-Ausgabe (`src/`) wurde nach 0.7.5 eingestellt; letzter Stand im Tag `v0.7.5-node`. Der Umstieg muss weiter
+  klappen: `Setup.cs` entfernt die alten Ordner `app` und `runtime`, das `.deb` heißt bei beiden `neobinz`.
+- Datenordner (Windows `%APPDATA%\NeoBinz`, Linux `~/.config/neobinz` bzw. `$XDG_CONFIG_HOME`):
   `config.json`, `queue.json`, `history.json`, `neobinz.log`, `fenster/` (Browserprofil des App-Fensters).
 
 ## Version und Releases
 - Version steht in `package.json` **und** `rust/Cargo.toml` (Workspace) – beide gleich, die Buildskripte prüfen das.
   Patch für Fehlerbehebungen, Minor für Funktionen. Jede veröffentlichte Änderung bekommt eine neue Version.
-- Pro Version zwei GitHub-Releases im **öffentlichen** Repo `Der-Daniel1980/NeoBinz`:
-  - Tag `vX.Y.Z` = Rust (als „Latest“): `NeoBinz-Setup-X.Y.Z.exe`, `neobinz_X.Y.Z_amd64.deb`, `neobinz-X.Y.Z-linux-x64.tar.gz`
-  - Tag `vX.Y.Z-node` = Node (`--latest=false`): `NeoBinz-Node-Setup-…`, `neobinz-node_…deb`, `neobinz-node-…tar.gz`
-  - Release-Texte auf Deutsch, die beiden Releases verweisen aufeinander.
+- Pro Version ein GitHub-Release im **öffentlichen** Repo `Der-Daniel1980/NeoBinz`, Tag `vX.Y.Z` („Latest“), Text auf Deutsch, mit
+  `NeoBinz-Setup-X.Y.Z.exe`, `neobinz_X.Y.Z_amd64.deb`, `neobinz-X.Y.Z-linux-x64.tar.gz`. Alte Releases `v…-node` bleiben online.
 - Commits mit der GitHub-noreply-Adresse des Repo-Besitzers (im Repo als `user.email` gesetzt), nie mit einer privaten Adresse.
 
 ## Befehle
 | Zweck | Befehl |
 |---|---|
-| Node-Tests | `node --test "tests/*.test.ts"` |
+| Tests ohne Programm (Oberfläche, Skripte, Lizenzen, Version) | `node --test "tests/*.test.ts"` |
 | Rust-Tests (Linux) | `rust/tools/cargo.sh dev test --workspace` |
 | Rust-Lint | `rust/tools/cargo.sh dev clippy --workspace --all-targets` |
 | Rust für Windows bauen / testen | `rust/tools/cargo-win.sh dev build …` / `… test …` (Tests: WSL oder wine) |
 | Black-Box-Test eines fertigen Programms | `NEOBINZ_BIN=<Pfad zu neobinz(.exe)> node --test tests/rust-binary.test.ts` |
-| Linux-Pakete Rust / Node | `sh build/linux/build-linux-rust.sh` / `sh build/linux/build-linux.sh --download` |
-| Windows-Installer Rust / Node (nur unter Windows) | `build\build-windows-rust.ps1` / `build\build-windows.ps1` |
+| Linux-Pakete | `sh build/linux/build-linux-rust.sh` |
+| Windows-Installer (nur unter Windows) | `build\build-windows-rust.ps1` |
 | UI-Attrappe ohne Server | `node tests/ui-mock-server.ts` (Port 6799) |
 
 `cargo.sh`/`cargo-win.sh` nehmen als erstes Argument einen Namen für den Build-Ordner (`~/nbt-<NAME>`), damit
@@ -64,11 +64,11 @@ parallele Builds sich nicht blockieren. Unter Windows laufen sie in WSL: `wsl -e
 - **Windows-Installer nur unter Windows bauen** (`csc.exe`), nie mit Mono: Die Setups von 0.7.2 und 0.7.3 liefen unter Wine, stürzten
   auf echtem Windows aber sofort ab (`String.Trim(char)` fehlt im .NET Framework). Vor jedem Release muss
   `build\windows\check-setup.ps1 <Setup.exe>` fehlerfrei sein (die Buildskripte rufen es auf).
-- PowerShell 5.1 braucht für `.ps1` mit Umlauten ein UTF-8-BOM. `.gitattributes` erzwingt LF außer für `.ps1/.cmd/.vbs`.
+- PowerShell 5.1 braucht für `.ps1` mit Umlauten ein UTF-8-BOM. `.gitattributes` erzwingt LF außer für `.ps1`.
 - `/mnt/c` in WSL hat keine Unix-Rechte: Pakete werden in einem `mktemp`-Ordner zusammengestellt.
 - Das App-Fenster nutzt ein eigenes Browserprofil (`fenster/`). Edge lädt dort sonst Hunderte MB Komponenten;
   deshalb `--disable-component-update`, `--disable-background-networking` und Aufräumen vor dem Start
-  (`rust/app/src/platform.rs`, `src/window.ts`).
+  (`rust/app/src/platform.rs`).
 - Einzelinstanz über `neobinz.lock` (PID) im Datenordner plus `/api/ping`; ein zweiter Start übergibt die NZB
   und holt das Fenster nach vorne. `POST /api/shutdown` beendet sauber (der Installer nutzt das).
-- MCP: `neobinz --mcp` (Rust) bzw. `node src/main.ts --mcp` spricht stdio-MCP und nutzt die laufende Instanz.
+- MCP: `neobinz --mcp` spricht stdio-MCP und nutzt die laufende Instanz.

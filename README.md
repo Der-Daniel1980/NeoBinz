@@ -9,21 +9,25 @@ Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux**, inspiriert
 - **Mehrkern-Nutzung:** yEnc-Dekodierung parallel auf mehreren Kernen, par2 mit allen Kernen (`-t`) und
   mehreren Dateien parallel (`-T`), 7-Zip mit `-mmt`. Nachbearbeitung läuft parallel zum nächsten Download.
 - Passwort aus NZB (`<meta type="password">`) oder aus dem Dateinamen (`Name{{passwort}}.nzb`).
-- Moderne TLS-Verbindung (rustls bzw. Node.js).
+- Moderne TLS-Verbindung (rustls).
 - **NZB-Monkey-Integration** über eine SABnzbd-kompatible Schnittstelle.
 
-## Zwei Ausgaben: Rust (empfohlen) und Node
+NeoBinz ist ein **Rust-Programm**: eine einzige ausführbare Datei, schneller Start, wenig Speicher.
 
-Ab Version 0.4.0 gibt es NeoBinz als **Rust-Programm**: eine einzige ausführbare Datei, keine
-Node-Laufzeit, schneller Start und wenig Speicher. Oberfläche, Bedienung, HTTP-API, NZB-Monkey-
-und KI-Schnittstelle sind identisch; beide Ausgaben nutzen denselben Datenordner (Einstellungen,
-Warteschlange und Verlauf werden übernommen). Die Installationspakete ab 0.4.0 enthalten die
-Rust-Ausgabe; der Node-Quelltext unter `src/` bleibt als Referenz und für Entwicklung erhalten.
-Quelltext der Rust-Ausgabe: [`rust/`](rust/) (Cargo-Workspace).
+## Umstieg von der Node-Ausgabe
+
+Bis Version 0.7.5 gab es zusätzlich eine Node-Ausgabe (Releases mit „-node“ im Namen). Sie wird nicht mehr
+weiterentwickelt; die alten Releases bleiben online. Zum Umstieg einfach das aktuelle Paket installieren:
+
+- **Windows:** `NeoBinz-Setup-<Version>.exe` ersetzt die Node-Ausgabe.
+- **Linux:** `.deb` bzw. `install.sh` ebenso, je nachdem, womit die Node-Ausgabe installiert wurde.
+- Einstellungen, Warteschlange, Verlauf und Statistik liegen im selben Ordner und werden übernommen.
+- Nur wer den KI-Zugriff (MCP) eingerichtet hat, muss ihn einmal neu eintragen: Der Befehl startet jetzt NeoBinz selbst
+  statt `node`, siehe [KI-Zugriff](#ki-zugriff-mcp).
 
 ## Installation
 
-**Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; par2 (mehrkernfähig), 7-Zip und NZB-Monkey sind enthalten. Eine vorhandene Installation (auch die Node-Ausgabe) wird ersetzt, Einstellungen und Warteschlange bleiben. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
+**Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; par2 (mehrkernfähig), 7-Zip und NZB-Monkey sind enthalten. Eine vorhandene Installation wird ersetzt, Einstellungen und Warteschlange bleiben. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
 Beim ersten Start übernimmt NeoBinz vorhandene **Alt.Binz-Einstellungen** (Ordner, Nachbearbeitung, Server – ohne Passwörter). Die Passwörter trägst du unter *Einstellungen → Server* selbst ein.
 Der Reiter *Statistik* zeigt die geladene Datenmenge insgesamt und je Monat (gespeichert in `stats.json` im Datenordner; bleibt bei Updates erhalten).
 
@@ -34,24 +38,19 @@ Unter *Einstellungen → Sichern & Übertragen* lassen sich die Einstellungen al
 - Debian/Ubuntu/Mint: `sudo apt install ./neobinz_<Version>_amd64.deb` (installiert nach `/opt/neobinz`, zieht par2 und 7-Zip als Empfehlung mit)
 - andere Distributionen: `tar xzf neobinz-<Version>-linux-x64.tar.gz && ./neobinz-<Version>-linux-x64/install.sh` (ohne root nach `~/.local`; par2/7-Zip über die Paketverwaltung, `rpm-ostree` oder Homebrew installieren – das Skript nennt den passenden Befehl). Chrome, Chromium, Edge und Brave werden auch als Flatpak für das App-Fenster erkannt.
 
-**Pakete selbst bauen (Rust):** Windows: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1` → `dist\NeoBinz-Setup-<Version>.exe`. Linux (auch in WSL): `sh build/linux/build-linux-rust.sh` → `.deb` und `.tar.gz` in `dist/`. Beide bauen über die Rust-Werkzeugkette in WSL (`rust/tools/cargo.sh`, `cargo-win.sh`; Linker zig, glibc ≥ 2.28).
-**Node-Ausgabe:** `build\build-windows.ps1` → `dist\NeoBinz-Node-Setup-<Version>.exe` bzw. `build/linux/build-linux.sh --download` → `neobinz-node_<Version>_amd64.deb` und `neobinz-node-<Version>-linux-x64.tar.gz` (mit mitgelieferter Node-Laufzeit). Die Node-Pakete erscheinen als eigenes Release (Tag `v<Version>-node`) und ersetzen bei der Installation ebenfalls eine vorhandene NeoBinz-Installation.
+**Pakete selbst bauen:** Windows: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1` → `dist\NeoBinz-Setup-<Version>.exe`. Linux (auch in WSL): `sh build/linux/build-linux-rust.sh` → `.deb` und `.tar.gz` in `dist/`. Beide bauen über die Rust-Werkzeugkette in WSL (`rust/tools/cargo.sh`, `cargo-win.sh`; Linker zig, glibc ≥ 2.28).
 
 ## Voraussetzungen
 
 | | Windows | Linux (Debian/Ubuntu) |
 |---|---|---|
-| Node.js ≥ 22.18 | <https://nodejs.org> (LTS) | `sudo apt install nodejs` bzw. NodeSource |
-| par2 (Reparatur) | liegt bei: `tools/par2/par2.exe` (par2cmdline-turbo) | `sudo apt install par2` (besser: par2cmdline-turbo) |
-| 7-Zip (Entpacken) | <https://7-zip.org> installieren | `sudo apt install 7zip` (oder `p7zip-full`) |
+| par2 (Reparatur) | im Installer enthalten (par2cmdline-turbo) | `sudo apt install par2` (besser: par2cmdline-turbo) |
+| 7-Zip (Entpacken) | im Installer enthalten | `sudo apt install 7zip` (oder `p7zip-full`) |
 | unrar (optional) | nicht nötig, 7-Zip kann RAR | `sudo apt install unrar` |
-
-NeoBinz hat **keine npm-Abhängigkeiten** – kein `npm install` nötig.
 
 ## Starten
 
-**Windows:** Doppelklick auf `bin\neobinz-open.vbs` (ohne Konsolenfenster) oder `bin\neobinz.cmd`.
-**Linux:** `bin/neobinz.sh`
+**Windows:** Startmenü → NeoBinz. **Linux:** Anwendungsmenü → NeoBinz oder im Terminal `neobinz`.
 
 Es öffnet sich ein App-Fenster (Edge/Chrome/Chromium im App-Modus, sonst der Standardbrowser).
 Die Oberfläche läuft unter <http://127.0.0.1:6790>.
@@ -118,9 +117,8 @@ Geschwindigkeitslimit. Der Assistent sieht keine Passwörter oder API-Schlüssel
 
 Den fertigen Einrichtungsbefehl zeigt *Einstellungen → Integration → KI-Zugriff* (mit Kopieren-Knopf):
 
-- Claude Code (Rust-Ausgabe): `claude mcp add --scope user neobinz -- "<Programmordner>\NeoBinz.exe" --mcp`
+- Claude Code: `claude mcp add --scope user neobinz -- "<Programmordner>\NeoBinz.exe" --mcp`
 - Claude Desktop und andere Clients: `{"mcpServers":{"neobinz":{"command":"…/NeoBinz.exe","args":["--mcp"]}}}`
-- Node-Ausgabe: `<node> <Programmordner>/app/src/main.ts --mcp`
 
 Läuft NeoBinz gerade nicht, startet die Schnittstelle es im Hintergrund (ohne Fenster).
 
@@ -153,16 +151,18 @@ Läuft NeoBinz gerade nicht, startet die Schnittstelle es im Hintergrund (ohne F
 ## Entwicklung
 
 ```
-node --test "tests/*.test.ts"     # Node-Ausgabe, inkl. End-to-End mit Mock-Usenet-Server
-wsl -e bash rust/tools/cargo.sh dev test --workspace       # Rust, Linux
-wsl -e bash rust/tools/cargo-win.sh dev test --workspace   # Rust, als Windows-Programme
-$env:NEOBINZ_BIN="…\neobinz.exe"; node --test tests/rust-binary.test.ts   # Black-Box-Test des Rust-Programms
-node tests/ui-mock-server.ts      # Oberfläche mit Beispieldaten auf Port 6799
+wsl -e bash rust/tools/cargo.sh dev test --workspace       # Rust-Tests, Linux
+wsl -e bash rust/tools/cargo-win.sh dev test --workspace   # Rust-Tests, als Windows-Programme
+$env:NEOBINZ_BIN="…\NeoBinz.exe"; node --test "tests/*.test.ts"   # fertiges Programm gegen Mock-Server prüfen
+node tests/ui-mock-server.ts                               # Oberfläche mit Beispieldaten auf Port 6799
 ```
 
-Architektur und Modulverträge: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Node.js (ab 22.18) wird nur für die Tests in `tests/` gebraucht, nicht für NeoBinz selbst.
+Einrichtung eines Entwicklungsrechners: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
+
+Architektur und HTTP-API: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Lizenz
 
-[MIT](LICENSE). Mitgelieferte Programme (par2, 7-Zip, NZB-Monkey, Node.js) und verwendete Bibliotheken haben eigene Lizenzen:
+[MIT](LICENSE). Mitgelieferte Programme (par2, 7-Zip, NZB-Monkey) und verwendete Bibliotheken haben eigene Lizenzen:
 [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

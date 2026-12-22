@@ -1,4 +1,5 @@
-// Packt die PNG-Größen aus build/icon/ in eine Windows-ICO-Datei (PNG-komprimierte Einträge).
+// Packt die PNG-Größen aus build/icon/ in rust/app/windows/neobinz.ico (PNG-komprimierte Einträge).
+// Nur nötig, wenn sich das Symbol ändert: node build/make-ico.mjs
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +25,6 @@ sizes.forEach((n, i) => {
   dir.writeUInt32LE(offset, o + 12);
   offset += pngs[i].length;
 });
-const out = join(here, 'neobinz.ico');
+const out = join(here, '..', 'rust', 'app', 'windows', 'neobinz.ico');
 writeFileSync(out, Buffer.concat([header, dir, ...pngs]));
 console.log(`ICO geschrieben: ${out}`);

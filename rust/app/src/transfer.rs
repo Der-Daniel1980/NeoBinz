@@ -1,5 +1,5 @@
 //! Einstellungen exportieren und importieren – als Datei, wahlweise verschlüsselt.
-//! Gleiches Dateiformat wie die Node-Ausgabe (`src/settings-transfer.ts`), Version 1:
+//! Dateiformat Version 1 (auch die frühere Node-Ausgabe schrieb es):
 //!   { format: "neobinz-settings", version: 1, app, exportedAt, encrypted: false, content }
 //!   { format: "neobinz-settings", version: 1, app, exportedAt, encrypted: true,
 //!     kdf: { name: "pbkdf2-sha256", iterations, salt }, cipher: "aes-256-gcm", nonce, data }
@@ -481,24 +481,12 @@ mod tests {
         assert_eq!(r.config.tools.par2, "");
     }
 
-    /// Datei der Node-Ausgabe (Beispiel, tests/fixtures/settings-node.json) lässt sich öffnen.
+    /// Datei der früheren Node-Ausgabe (Beispiel, tests/fixtures/settings-node.json) lässt sich öffnen.
     #[test]
     fn opens_node_file() {
         let raw = include_str!("../../../tests/fixtures/settings-node.json");
         let f: Value = serde_json::from_str(raw).unwrap();
         let r = apply_import(&default_config(), &f, "test-passwort-123", &json!(["servers"]), &fake()).unwrap();
         assert_eq!(r.config.servers[0].password, "node-geheim");
-    }
-
-    /// Erzeugt tests/fixtures/settings-rust.json für den Gegentest der Node-Ausgabe:
-    /// `cargo test -p neobinz write_rust_fixture -- --ignored`
-    #[test]
-    #[ignore]
-    fn write_rust_fixture() {
-        let mut c = default_config();
-        c.servers = vec![normalize_server(&json!({ "id": "r1", "name": "Rust-Test", "host": "news.example.net", "username": "rust", "password": "rust-geheim" }))];
-        let f = export_settings(&c, None, &all(), true, "test-passwort-123", "rust", "2026-12-19T00:00:00Z").unwrap();
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/settings-rust.json");
-        std::fs::write(p, serde_json::to_string_pretty(&f).unwrap() + "\n").unwrap();
     }
 }

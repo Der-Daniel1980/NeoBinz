@@ -1,6 +1,5 @@
 //! Download-Statistik: geladene Datenmenge und Anzahl Downloads je Monat (Datei `stats.json` im Datenordner).
 //! Der Datenordner bleibt bei Updates erhalten; Export/Import nimmt die Statistik als eigenen Bereich mit.
-//! Spezifikation: `src/stats.ts` (Node) und `tests/stats.test.ts`.
 
 use chrono::{Datelike, Local, TimeZone};
 use serde::Serialize;

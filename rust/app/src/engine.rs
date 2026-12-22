@@ -3533,14 +3533,32 @@ impl Engine {
         Ok(())
     }
 
-    /// Nach erfolgreichem Abschluss: Ordner früherer Versuche, aus denen Dateien übernommen wurden,
-    /// entfernen – nur wenn sie danach leer sind (`remove_dir`, nichts wird gelöscht).
-    async fn cleanup_adopt_leftovers(&self, _jid: &str, adopt: &[PathBuf], job_dir: &Path) {
+    /// Nach erfolgreichem Abschluss: Ordner früherer Versuche, aus denen Dateien übernommen wurden, entfernen.
+    /// Eigene Auftragsordner (`Name.<12 Hex>` mit genau diesem Namen) auch dann, wenn nur noch par2-Dateien und
+    /// `.neobinz-part`-Reste darin liegen; fremde Ordner nur, wenn sie leer sind.
+    async fn cleanup_adopt_leftovers(&self, jid: &str, adopt: &[PathBuf], job_dir: &Path) {
+        let (used, name) = self.with(|st| {
+            (
+                st.jobs.iter().filter(|j| j.id != jid).map(|j| path_key(&j.dir)).collect::<Vec<_>>(),
+                st.history.iter().find(|h| h.id == jid).map(|h| h.name.clone()).unwrap_or_default(),
+            )
+        });
         for d in adopt {
-            if path_key(d) == path_key(job_dir) {
+            if path_key(d) == path_key(job_dir) || used.contains(&path_key(d)) {
                 continue;
             }
-            let _ = std::fs::remove_dir(d);
+            let own = is_same_job_dir(d, job_dir);
+            let d2 = d.clone();
+            let n = tokio::task::spawn_blocking(move || {
+                let n = if own { remove_par2_leftovers(&d2) } else { 0 };
+                let _ = std::fs::remove_dir(&d2);
+                n
+            })
+            .await
+            .unwrap_or(0);
+            if n > 0 {
+                self.log("info", format!("[{name}] Reste des früheren Versuchs entfernt ({n} par2-Dateien in {})", d.display()));
+            }
         }
     }
 
@@ -4545,6 +4563,27 @@ fn strip_job_suffix(name: &str) -> &str {
     }
 }
 
+/// Ist `d` ein NeoBinz-Auftragsordner „<X>.<12 Hex>“ mit demselben X wie `job_dir`?
+fn is_same_job_dir(d: &Path, job_dir: &Path) -> bool {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let (a, b) = (name(d), name(job_dir));
+    strip_job_suffix(&a).len() < a.len() && strip_job_suffix(&a) == strip_job_suffix(&b)
+}
+
+/// Löscht die Dateien in `d`, wenn dort nur noch par2-Dateien und `.neobinz-part`-Reste liegen, und gibt ihre
+/// Anzahl zurück. Liegt irgendetwas anderes darin (auch ein Ordner oder Link), bleibt alles unverändert.
+fn remove_par2_leftovers(d: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(d).and_then(|rd| rd.collect::<std::io::Result<Vec<_>>>()) else { return 0 };
+    let leftover = |e: &std::fs::DirEntry| {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        e.file_type().is_ok_and(|t| t.is_file()) && (n.ends_with(".neobinz-part") || n.ends_with(".par2") || compat::is_par2_file(&e.path()))
+    };
+    if !entries.iter().all(leftover) {
+        return 0;
+    }
+    entries.iter().filter(|e| std::fs::remove_file(e.path()).is_ok()).count()
+}
+
 /// Kommt ein Ordner (Name klein geschrieben) als früherer Versuch des Jobs `lname` in Frage?
 /// NeoBinz-Ordner „<X>.<12 Hex>“ nur, wenn X genau der Jobname (bzw. sein gekürzter Ordnername `lbase`)
 /// ist – sonst gehört er zu einem anderen Auftrag. Fremde Ordner (z. B. Alt.Binz): „Jobname“ oder „Jobname.…“.
@@ -4559,6 +4598,29 @@ fn is_adopt_candidate(n: &str, lname: &str, lbase: &str) -> bool {
 
 #[cfg(test)]
 mod job_suffix_tests {
+    #[test]
+    fn par2_reste_frueherer_versuche() {
+        use super::{is_same_job_dir as same, remove_par2_leftovers as clean};
+        use std::path::Path;
+        let job = Path::new("/inc/Film.aaaaaaaaaaaa");
+        assert!(same(Path::new("/inc/film.0123456789ab"), job));
+        assert!(!same(Path::new("/inc/Film"), job), "fremder Ordner");
+        assert!(!same(Path::new("/inc/Film.2023.0123456789ab"), job), "anderer Auftrag");
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        std::fs::write(d.join("a.PAR2"), "x").unwrap();
+        std::fs::write(d.join("0000.neobinz-part"), "x").unwrap();
+        std::fs::write(d.join("film.mkv"), "x").unwrap();
+        assert_eq!(clean(d), 0);
+        assert_eq!(std::fs::read_dir(d).unwrap().count(), 3, "andere Datei → nichts gelöscht");
+        std::fs::remove_file(d.join("film.mkv")).unwrap();
+        std::fs::create_dir(d.join("sub")).unwrap();
+        assert_eq!(clean(d), 0, "Unterordner → nichts gelöscht");
+        std::fs::remove_dir(d.join("sub")).unwrap();
+        assert_eq!(clean(d), 2);
+        assert_eq!(std::fs::read_dir(d).unwrap().count(), 0);
+    }
+
     #[test]
     fn adopt_kandidaten() {
         use super::is_adopt_candidate as c;

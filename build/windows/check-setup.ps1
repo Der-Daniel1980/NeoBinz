@@ -1,5 +1,5 @@
-﻿# Prüft fertige Windows-Installer: Löst jede Methode, die Setup.exe, die eingebettete Uninstall.exe und .NET-Programme
-# aus payload.zip aufrufen, im .NET Framework auf. Führt nichts davon aus. Findet Setups, die mit Mono oder neuerem
+﻿# Prüft fertige Windows-Installer: Löst jede Methode, die Setup.exe und die eingebettete Uninstall.exe
+# aufrufen, im .NET Framework auf. Führt nichts davon aus. Findet Setups, die mit Mono oder neuerem
 # .NET kompiliert wurden und auf echtem Windows mit MissingMethodException abstürzen (0.7.2 und 0.7.3).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File build\windows\check-setup.ps1 dist\NeoBinz-Setup-X.Y.Z.exe
 param([Parameter(Mandatory = $true, ValueFromRemainingArguments = $true)][string[]]$Path)
@@ -36,11 +36,7 @@ foreach ($p in $Path) {
   $pay = $setup.GetManifestResourceStream('payload.zip')
   if (-not $pay) { Write-Host '  payload.zip fehlt im Setup'; $good = $false; continue }
   $zip = New-Object IO.Compression.ZipArchive $pay
-  # Node-Ausgabe: der Starter NeoBinz.exe ist ebenfalls C#; die Rust-Ausgabe ist kein .NET-Programm
   $exe = $zip.Entries | Where-Object { $_.FullName -eq 'NeoBinz.exe' }
   if (-not $exe) { Write-Host '  NeoBinz.exe fehlt in payload.zip'; $good = $false; continue }
-  $s = $exe.Open(); $bytes = Read-AllBytes $s; $s.Dispose()
-  $asm = $null; try { $asm = [Reflection.Assembly]::Load($bytes) } catch { }
-  if ($asm) { if (-not (Test-Module $asm 'NeoBinz.exe')) { $good = $false } } else { Write-Host '  NeoBinz.exe: kein .NET-Programm (Rust)' }
 }
-if (-not $good) { throw 'Das Setup läuft unter Windows nicht. Unter Windows mit csc.exe neu bauen (build\build-windows*.ps1).' }
+if (-not $good) { throw 'Das Setup läuft unter Windows nicht. Unter Windows mit csc.exe neu bauen (build\build-windows-rust.ps1).' }

@@ -1,4 +1,4 @@
-﻿# Baut dist\NeoBinz-Setup-<Version>.exe aus der Rust-Ausgabe (eine einzige neobinz.exe, keine Node-Laufzeit).
+﻿# Baut dist\NeoBinz-Setup-<Version>.exe (eine einzige neobinz.exe).
 # Benötigt: WSL mit Rust-Werkzeugkette (rust\tools\cargo-win.sh), .NET Framework 4.x (csc.exe, in Windows enthalten),
 # optional 7-Zip und nzb-monkey-go (werden mitgeliefert).
 $ErrorActionPreference = 'Stop'
@@ -12,7 +12,7 @@ $win = Join-Path $PSScriptRoot 'windows'
 $out = Join-Path $root 'dist\win-rust'
 $stage = Join-Path $out 'stage'
 
-Write-Host "NeoBinz $version (Rust) – Windows-Installer wird gebaut"
+Write-Host "NeoBinz $version – Windows-Installer wird gebaut"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
@@ -25,7 +25,7 @@ if ($LASTEXITCODE -ne 0) { throw 'cargo build fehlgeschlagen' }
 $exe = Join-Path $stage 'NeoBinz.exe'
 $built = (& $exe --version | Out-String).Trim()
 if ($built -ne $version) { throw "neobinz.exe meldet Version '$built', erwartet $version" }
-$ico = Join-Path $PSScriptRoot 'neobinz.ico'
+$ico = Join-Path $root 'rust\app\windows\neobinz.ico'
 
 # 2. Werkzeuge: par2 (par2cmdline-turbo, mehrkernfähig) und 7-Zip – neben neobinz.exe in tools\
 New-Item -ItemType Directory -Force (Join-Path $stage 'tools\par2'), (Join-Path $stage 'tools\7zip') | Out-Null

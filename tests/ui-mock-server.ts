@@ -3,8 +3,8 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { exportSettings, previewImport, applyImport } from '../src/settings-transfer.ts';
-import type { Config, FileView, HistoryView, JobView, LogEntry, ServerConfig, StateView } from '../src/types.ts';
+import { openSettings, sealSettings } from './helpers/settings-file.ts';
+import type { Config, FileView, HistoryView, JobView, LogEntry, ServerConfig, StateView } from './helpers/api-types.ts';
 
 const PORT = Number(process.env.PORT || 6799);
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
@@ -217,13 +217,26 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   if (method === 'POST' && p.startsWith('/api/settings/')) {
     const b: any = json() ?? {};
     try {
-      if (p === '/api/settings/export') return send(res, 200, await exportSettings(config, { sections: b.sections, secrets: !!b.secrets, password: b.password || '', app: 'mock' }));
-      if (p === '/api/settings/import-preview') return send(res, 200, await previewImport(b.file, b.password || ''));
-      if (p === '/api/settings/import') {
-        const r = await applyImport(config, b.file, b.password || '', b.sections, { isDir: () => true, isFile: () => true });
-        config = r.config; return send(res, 200, { ok: true, applied: r.applied, notes: r.notes, config });
+      if (p === '/api/settings/export') {
+        const c: any = config;
+        const keys: Record<string, string[]> = { folders: ['downloadDir', 'completeDir', 'watchDir', 'minFreeSpaceMB'], post: ['post', 'speedLimitBps'] };
+        const settings = Object.fromEntries(b.sections.flatMap((s: string) => keys[s] ?? [s]).filter((k: string) => k in c).map((k: string) => [k, c[k]]));
+        return send(res, 200, sealSettings({ sections: b.sections, secrets: !!b.secrets, settings }, b.password || '', 'mock'));
       }
-    } catch (e: any) { return send(res, e?.status ?? 500, { error: e?.message ?? String(e) }); }
+      const o = openSettings(b.file, b.password || '');
+      const s = o?.settings ?? {};
+      if (p === '/api/settings/import-preview') {
+        return send(res, 200, {
+          encrypted: b.file.encrypted, needPassword: !o, app: b.file.app, exportedAt: b.file.exportedAt, sections: o?.sections ?? [], secrets: !!o?.secrets,
+          counts: { servers: s.servers?.length ?? 0, indexers: s.indexers?.length ?? 0 }, warnings: s.post?.script ? [`Enthält ein Skript nach Abschluss: ${s.post.script}`] : [],
+        });
+      }
+      if (p === '/api/settings/import') {
+        if (!o) throw new Error('Die Datei ist verschlüsselt – bitte Passwort eingeben');
+        config = { ...config, ...s };
+        return send(res, 200, { ok: true, applied: b.sections, notes: b.sections.map((x: string) => `Bereich „${x}“ übernommen`), config });
+      }
+    } catch (e: any) { return send(res, 400, { error: e?.message ?? String(e) }); }
   }
   if (method === 'POST' && p === '/api/servers/test') {
     const s = json() as ServerConfig;

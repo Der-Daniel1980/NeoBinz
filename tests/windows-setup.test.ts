@@ -9,7 +9,7 @@ const charOverload = /\.(?:Trim|TrimStart|TrimEnd|Split|Contains|StartsWith|Ends
 
 test('0.7.4: C#-Quellen des Installers nutzen nur Methoden, die es im .NET Framework gibt', () => {
   const files = readdirSync(dir).filter((f) => f.endsWith('.cs'));
-  assert.ok(files.includes('Setup.cs') && files.includes('Launcher.cs'));
+  assert.ok(files.includes('Setup.cs'));
   for (const f of files) {
     readFileSync(new URL(f, dir), 'utf8').split('\n').forEach((line, i) => {
       assert.ok(!charOverload.test(line), `${f}:${i + 1}: ${line.trim()} – stattdessen new[] { '…' } bzw. eine Zeichenkette übergeben`);

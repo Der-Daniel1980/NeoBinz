@@ -1,4 +1,4 @@
-// install.sh / uninstall.sh der Linux-Pakete (Rust und Node): Port der laufenden Instanz aus dem
+// install.sh / uninstall.sh der Linux-Pakete : Port der laufenden Instanz aus dem
 // "ui"-Objekt der config.json lesen (nicht den NNTP-Port des ersten Servers) und nach /api/shutdown
 // warten, bis sie nicht mehr antwortet. Geprüft wird der eingebettete Shell-Ausschnitt selbst.
 import { test, after } from 'node:test';
@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 
-const scripts = ['../build/linux/build-linux-rust.sh', '../build/linux/build-linux.sh'].map((p) => readFileSync(new URL(p, import.meta.url), 'utf8'));
+const script = readFileSync(new URL('../build/linux/build-linux-rust.sh', import.meta.url), 'utf8');
 const hasSh = spawnSync('sh', ['-c', 'exit 0']).status === 0;
 const hasCurl = spawnSync('curl', ['--version']).status === 0;
 const skip = process.platform === 'win32' || !hasSh ? 'kein POSIX-sh' : false;
@@ -25,8 +25,8 @@ function blocks(text: string, tag: string): string[] {
   return out;
 }
 
-const portBlocks = scripts.flatMap((s) => blocks(s, 'neobinz-port'));
-const stopBlocks = scripts.flatMap((s) => blocks(s, 'neobinz-stop'));
+const portBlocks = blocks(script, 'neobinz-port');
+const stopBlocks = blocks(script, 'neobinz-stop');
 
 // Ein falsches python3 vor dem PATH erzwingt den awk-Weg
 const fakeBin = join(home, 'fakebin');
@@ -55,11 +55,11 @@ const pretty = (uiPort: number) => JSON.stringify({
 }, null, 2);
 
 test('alle install-/uninstall-Teile enthalten denselben Ausschnitt', { skip }, () => {
-  assert.equal(portBlocks.length, 4, 'je Skript install.sh + uninstall.sh');
-  assert.equal(stopBlocks.length, 4);
+  assert.equal(portBlocks.length, 2, 'install.sh + uninstall.sh');
+  assert.equal(stopBlocks.length, 2);
   for (const b of portBlocks) assert.equal(b, portBlocks[0]);
   for (const b of stopBlocks) assert.equal(b, stopBlocks[0]);
-  for (const s of scripts) assert.ok(!/sed -n 's\/\.\*"port"/.test(s), 'alte sed-Erkennung entfernt');
+  assert.ok(!/sed -n 's\/\.\*"port"/.test(script), 'alte sed-Erkennung entfernt');
 });
 
 for (const mode of ['python', 'awk'] as const) {

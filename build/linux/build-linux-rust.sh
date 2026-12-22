@@ -1,5 +1,5 @@
 #!/bin/sh
-# Baut die Linux-Pakete der Rust-Ausgabe (x86_64, eine einzige Programmdatei, keine Node-Laufzeit):
+# Baut die Linux-Pakete (x86_64, eine einzige Programmdatei):
 #   dist/neobinz_<Version>_amd64.deb            – Debian/Ubuntu/Mint (apt install ./neobinz_…deb)
 #   dist/neobinz-<Version>-linux-x64.tar.gz     – alle anderen Distributionen (./install.sh, ohne root)
 # Läuft in WSL/Linux. Benötigt: Rust-Werkzeugkette (rust/tools/cargo.sh, glibc 2.28 über zig), tar, dpkg-deb.
@@ -16,7 +16,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/neobinz-build.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT"
 
-echo "NeoBinz $VERSION (Rust) – Linux-Pakete werden gebaut"
+echo "NeoBinz $VERSION – Linux-Pakete werden gebaut"
 bash "$ROOT/rust/tools/cargo.sh" rel build --release -p neobinz
 BUILT="$HOME/nbt-rel/release/neobinz"
 [ "$("$BUILT" --version)" = "$VERSION" ] || { echo "neobinz meldet eine andere Version" >&2; exit 1; }
