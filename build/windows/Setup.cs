@@ -159,8 +159,8 @@ static class Setup
         StopRunning(log);
         string dir = Path.GetFullPath(o.Dir);
         Directory.CreateDirectory(dir);
-        // alte Programmdateien ersetzen (Benutzerdaten liegen in %APPDATA%\NeoBinz und bleiben)
-        foreach (string sub in new[] { "app", "runtime", "tools", "licenses" })
+        // alte Programmdateien ersetzen (nzbmonkey wurde bis 0.7.6 mitgeliefert, jetzt sucht NeoBinz selbst; Benutzerdaten liegen in %APPDATA%\NeoBinz und bleiben)
+        foreach (string sub in new[] { "app", "runtime", "tools", "nzbmonkey", "licenses" })
         {
             string p = Path.Combine(dir, sub);
             if (Directory.Exists(p)) { log("Entferne alte Version: " + sub); DeleteDirRetry(p); }
@@ -199,7 +199,7 @@ static class Setup
         if (o.Desktop) CreateShortcut(DesktopLink, exe, "", dir, "NeoBinz – Usenet-Downloader");
 
         if (o.Assoc) { log("Verknüpfe .nzb-Dateien mit NeoBinz …"); RegisterNzb(exe, log); }
-        if (o.Nzblnk && File.Exists(Path.Combine(dir, "nzbmonkey", "nzb-monkey-go.exe"))) { log("Verknüpfe NZB-Monkey-Links (nzblnk:) …"); RegisterNzblnk(exe); }
+        if (o.Nzblnk) { log("Verknüpfe NZB-Links (nzblnk:) …"); RegisterNzblnk(exe); }
 
         using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
         {
@@ -271,7 +271,7 @@ static class Setup
         }
         using (var k = Registry.CurrentUser.CreateSubKey(NzblnkKey))
         {
-            k.SetValue("", "URL:NZB-Monkey-Link (NeoBinz)");
+            k.SetValue("", "URL:NZB-Link (NeoBinz)");
             k.SetValue("URL Protocol", "");
         }
         using (var k = Registry.CurrentUser.CreateSubKey(NzblnkKey + @"\DefaultIcon")) k.SetValue("", "\"" + exe + "\",0");
@@ -459,7 +459,7 @@ class SetupForm : Form
         };
         desktop.Text = "Verknüpfung auf dem Desktop"; desktop.Checked = o.Desktop; desktop.SetBounds(20, 162, 500, 24);
         assoc.Text = "NZB-Dateien (.nzb) per Doppelklick mit NeoBinz öffnen"; assoc.Checked = o.Assoc; assoc.SetBounds(20, 188, 500, 24);
-        nzblnk.Text = "NZB-Monkey-Links (nzblnk:) direkt in NeoBinz laden"; nzblnk.Checked = o.Nzblnk; nzblnk.SetBounds(20, 214, 500, 24);
+        nzblnk.Text = "NZB-Links (nzblnk:) aus dem Browser mit NeoBinz öffnen"; nzblnk.Checked = o.Nzblnk; nzblnk.SetBounds(20, 214, 500, 24);
         autostart.Text = "Mit Windows starten (lädt im Hintergrund weiter)"; autostart.Checked = o.Autostart; autostart.SetBounds(20, 240, 500, 24);
         start.Text = "NeoBinz nach der Installation starten"; start.Checked = o.Start; start.SetBounds(20, 266, 500, 24);
         bar.SetBounds(20, 306, 520, 14); bar.Style = ProgressBarStyle.Marquee; bar.Visible = false;
@@ -490,7 +490,7 @@ class SetupForm : Form
                     status.Text = "Fertig.";
                     MessageBox.Show(this, "NeoBinz wurde installiert.\n\nDu findest es im Startmenü" + (opts.Desktop ? " und auf dem Desktop" : "") + ".\n" +
                         (opts.Assoc ? "NZB-Dateien öffnen sich jetzt per Doppelklick in NeoBinz.\n" : "") +
-                        (opts.Nzblnk ? "NZB-Monkey-Links (nzblnk:) landen direkt in NeoBinz.\n" : "") +
+                        (opts.Nzblnk ? "NZB-Links (nzblnk:) öffnen sich jetzt in NeoBinz.\n" : "") +
                         "\nDeinstallieren: Windows-Einstellungen → Apps → NeoBinz.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     Close();
                 }));

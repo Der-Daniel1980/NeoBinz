@@ -1,7 +1,7 @@
 # NeoBinz – Hinweise für Claude
 
 NeoBinz ist ein Usenet-NZB-Downloader, inspiriert von Alt.Binz: NZB laden, par2 prüfen/reparieren, entpacken,
-Indexer-Suche (Newznab, REST-API), NZB-Monkey über die SABnzbd-kompatible API, MCP-Zugang für KI.
+Indexer-Suche (Newznab, REST-API), Suche zu `nzblnk:`-Links (aus nzb-monkey-go übertragen), SABnzbd-kompatible API, MCP-Zugang für KI.
 Oberfläche (`ui/`) ist eine Web-App im Edge/Chrome-App-Fenster (Port 6790), auf Deutsch (Englisch über `ui/i18n.js`).
 Einrichtung auf einem neuen Rechner: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
 
@@ -29,7 +29,7 @@ Einrichtung auf einem neuen Rechner: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
 | Rust-Tests (Linux) | `rust/tools/cargo.sh dev test --workspace` |
 | Rust-Lint | `rust/tools/cargo.sh dev clippy --workspace --all-targets` |
 | Rust für Windows bauen / testen | `rust/tools/cargo-win.sh dev build …` / `… test …` (Tests: WSL oder wine) |
-| Black-Box-Test eines fertigen Programms | `NEOBINZ_BIN=<Pfad zu neobinz(.exe)> node --test tests/rust-binary.test.ts` |
+| Black-Box-Test eines fertigen Programms | `NEOBINZ_BIN=<Pfad zu neobinz(.exe)> node --test tests/rust-binary.test.ts tests/nzblnk.test.ts` |
 | Linux-Pakete | `sh build/linux/build-linux-rust.sh` |
 | Windows-Installer (nur unter Windows) | `build\build-windows-rust.ps1` |
 | UI-Attrappe ohne Server | `node tests/ui-mock-server.ts` (Port 6799) |

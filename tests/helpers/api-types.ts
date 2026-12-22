@@ -43,7 +43,7 @@ export interface UiConfig {
   language: 'de' | 'en';
   host: string;      // Standard 127.0.0.1
   port: number;      // Standard 6790
-  apiKey: string;    // für SABnzbd-kompatible API (NZB-Monkey)
+  apiKey: string;    // für SABnzbd-kompatible API (andere Programme)
   openWindow: boolean; // beim Start App-Fenster öffnen
 }
 
@@ -57,6 +57,7 @@ export interface Config {
   minFreeSpaceMB: number;
   post: PostConfig;
   tools: ToolPaths;
+  nzblnk: { nzbindex: boolean; nzbking: boolean; binsearch: boolean; direct: boolean }; // Quellen für NZB-Links
   ui: UiConfig;
 }
 

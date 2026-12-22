@@ -1,6 +1,6 @@
 ﻿# Baut dist\NeoBinz-Setup-<Version>.exe (eine einzige neobinz.exe).
 # Benötigt: WSL mit Rust-Werkzeugkette (rust\tools\cargo-win.sh), .NET Framework 4.x (csc.exe, in Windows enthalten),
-# optional 7-Zip und nzb-monkey-go (werden mitgeliefert).
+# optional 7-Zip (wird mitgeliefert).
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
@@ -35,22 +35,13 @@ if (Test-Path (Join-Path $sevenZip '7z.exe')) {
   Copy-Item (Join-Path $sevenZip '7z.exe'), (Join-Path $sevenZip '7z.dll'), (Join-Path $sevenZip 'License.txt') (Join-Path $stage 'tools\7zip')
 } else { Write-Warning '7-Zip nicht gefunden – Installer enthält kein 7-Zip.' }
 
-# 3. NZB-Monkey (nzb-monkey-go, MIT)
-$monkeySrc = $env:NEOBINZ_NZBMONKEY_EXE
-if (-not $monkeySrc) { $monkeySrc = Join-Path $env:ProgramFiles 'NZBMonkey\nzb-monkey-go.exe' }
-if (Test-Path $monkeySrc) {
-  $mk = Join-Path $stage 'nzbmonkey'
-  New-Item -ItemType Directory -Force $mk | Out-Null
-  Copy-Item $monkeySrc (Join-Path $mk 'nzb-monkey-go.exe')
-  Copy-Item (Join-Path $win 'nzbmonkey\config.default.txt'), (Join-Path $win 'nzbmonkey\LICENSE.txt') $mk
-} else { Write-Warning "nzb-monkey-go.exe nicht gefunden ($monkeySrc) – Installer enthält keinen NZB-Monkey." }
+# 3. Anleitung und Lizenzen: NeoBinz (MIT), Übersicht der fremden Teile und Lizenztexte der einkompilierten Teile
 Copy-Item (Join-Path $root 'README.md') $stage
-# Lizenzen: NeoBinz (MIT), Übersicht der fremden Teile und Lizenztexte der einkompilierten Bibliotheken
 $lic = Join-Path $stage 'licenses'
 New-Item -ItemType Directory -Force $lic | Out-Null
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $lic 'LICENSE.txt')
 Copy-Item (Join-Path $root 'THIRD-PARTY-LICENSES.md') $lic
-Copy-Item (Join-Path $root 'rust\licenses\bibliotheken.txt'), (Join-Path $root 'rust\licenses\rust-standardbibliothek.html') $lic
+Copy-Item (Join-Path $root 'rust\licenses\bibliotheken.txt'), (Join-Path $root 'rust\licenses\rust-standardbibliothek.html'), (Join-Path $root 'rust\licenses\nzb-monkey-go.txt') $lic
 
 # 4. Versionsnummer in die C#-Quellen und das Manifest übernehmen
 $v4 = (($version -split '[^0-9]+' | Where-Object { $_ -ne '' }) + @('0','0','0','0'))[0..3] -join '.'

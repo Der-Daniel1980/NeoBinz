@@ -58,6 +58,7 @@ let config: Config = {
   speedLimitBps: 0, minFreeSpaceMB: 1024,
   post: { par2: true, extract: true, deleteArchives: true, deletePar2: true, cleanupAll: false, stripRootFolder: true, script: '' },
   tools: { par2: '', sevenZip: '', unrar: '' },
+  nzblnk: { nzbindex: true, nzbking: true, binsearch: true, direct: true },
   ui: { language: 'de', host: '127.0.0.1', port: 6790, apiKey: 'mockapikey0123456789abcdef', openWindow: true },
 };
 let tools = { par2: 'C:\\tools\\par2.exe' as string | null, sevenZip: 'C:\\Program Files\\7-Zip\\7z.exe' as string | null, unrar: null as string | null };
@@ -65,6 +66,24 @@ let paused = false;
 
 const logs: LogEntry[] = [];
 const sseClients = new Set<http.ServerResponse>();
+function broadcast(event: string, data: unknown) { for (const c of sseClients) c.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); }
+
+/** Gespielte Suche zu einem NZB-Link: „fehlt“ im Titel endet erfolglos, sonst findet die Direktsuche etwas. */
+interface LinkView { id: string; title: string; status: string; step: string; percent: number | null; sources: { name: string; text: string; ok: boolean }[]; message: string; added: number }
+let links: LinkView[] = [];
+function startLink(link: string) {
+  const title = new URLSearchParams(link.slice(link.indexOf('?') + 1)).get('t') || 'Ohne Titel';
+  const l: LinkView = { id: Math.random().toString(16).slice(2, 14), title, status: 'searching', step: 'NZBIndex wird durchsucht …', percent: null, sources: [], message: '', added: Date.now() };
+  links = [...links, l];
+  const steps = [
+    () => { l.sources.push({ name: 'NZBIndex', text: 'antwortet mit HTTP 503', ok: false }); l.step = 'NZBKing wird durchsucht …'; },
+    () => { l.sources.push({ name: 'NZBKing', text: 'nichts gefunden', ok: true }); l.step = 'Direktsuche in alt.binaries.test'; l.percent = 0; },
+    () => { l.percent = 35; }, () => { l.percent = 80; },
+    () => { l.percent = null; if (title.includes('fehlt')) { l.status = 'failed'; l.message = 'Keine NZB gefunden – NZBIndex: antwortet mit HTTP 503'; } else { l.status = 'done'; l.message = 'Direktsuche (vollständig, 12 Dateien)'; } },
+  ];
+  steps.forEach((f, i) => setTimeout(() => { f(); broadcast('nzblnk', { links }); }, 1200 * (i + 1)));
+  broadcast('nzblnk', { links });
+}
 function log(level: LogEntry['level'], msg: string) {
   const e = { time: Date.now(), level, msg };
   logs.push(e); if (logs.length > 500) logs.shift();
@@ -245,8 +264,15 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   }
   if (method === 'POST' && p === '/api/tools/rescan') { tools = { ...tools, unrar: tools.unrar }; return send(res, 200, tools); }
   if (method === 'POST' && p === '/api/integration/nzb-handler') return send(res, 200, { message: '.nzb-Dateien werden jetzt mit NeoBinz geöffnet.' });
-  if (method === 'GET' && p === '/api/integration/nzbmonkey') return send(res, 200, { configPath: 'C:\\Tools\\NZBMonkey\\config.txt' });
-  if (method === 'POST' && p === '/api/integration/nzbmonkey') return send(res, 200, { message: `NZB-Monkey eingerichtet (${json().configPath}).` });
+  if (method === 'GET' && p === '/api/nzblnk') return send(res, 200, { links });
+  if (method === 'POST' && p === '/api/nzblnk') { startLink(String(json().link)); return send(res, 200, { id: links.at(-1)!.id }); }
+  if (p.startsWith('/api/nzblnk/')) {
+    const id = p.split('/')[3], l = links.find((x) => x.id === id);
+    if (!l) return send(res, 404, { error: 'Suche nicht gefunden' });
+    links = links.filter((x) => x !== l);
+    if (method === 'POST') startLink(`nzblnk:?t=${encodeURIComponent(l.title)}`); else broadcast('nzblnk', { links });
+    return send(res, 200, { ok: true });
+  }
   if (method === 'POST' && p === '/api/open-folder') return send(res, 200, { ok: true });
   if (method === 'GET' && p === '/api/_calls') return send(res, 200, calls);
   return send(res, 404, { error: `Unbekannter Endpunkt: ${method} ${p}` });

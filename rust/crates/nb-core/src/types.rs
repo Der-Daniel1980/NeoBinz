@@ -112,6 +112,23 @@ pub struct IndexerConfig {
     pub enabled: bool,
 }
 
+/// Quellen für die Suche zu nzblnk:-Links
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NzblnkConfig {
+    pub nzbindex: bool,
+    pub nzbking: bool,
+    pub binsearch: bool,
+    /// Direktsuche auf dem eigenen Usenet-Server, wenn die Suchseiten nichts finden
+    pub direct: bool,
+}
+
+impl Default for NzblnkConfig {
+    fn default() -> Self {
+        Self { nzbindex: true, nzbking: true, binsearch: true, direct: true }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
@@ -129,6 +146,8 @@ pub struct Config {
     pub min_free_space_mb: u64,
     pub post: PostConfig,
     pub tools: ToolPaths,
+    #[serde(default)]
+    pub nzblnk: NzblnkConfig,
     pub ui: UiConfig,
 }
 

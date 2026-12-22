@@ -10,7 +10,8 @@ Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux**, inspiriert
   mehreren Dateien parallel (`-T`), 7-Zip mit `-mmt`. Nachbearbeitung läuft parallel zum nächsten Download.
 - Passwort aus NZB (`<meta type="password">`) oder aus dem Dateinamen (`Name{{passwort}}.nzb`).
 - Moderne TLS-Verbindung (rustls).
-- **NZB-Monkey-Integration** über eine SABnzbd-kompatible Schnittstelle.
+- **NZB-Links (`nzblnk:`)** direkt im Programm: NeoBinz sucht die passende NZB selbst, ein extra NZB-Monkey ist nicht nötig.
+- SABnzbd-kompatible Schnittstelle für andere Programme.
 
 NeoBinz ist ein **Rust-Programm**: eine einzige ausführbare Datei, schneller Start, wenig Speicher.
 
@@ -27,7 +28,7 @@ weiterentwickelt; die alten Releases bleiben online. Zum Umstieg einfach das akt
 
 ## Installation
 
-**Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; par2 (mehrkernfähig), 7-Zip und NZB-Monkey sind enthalten. Eine vorhandene Installation wird ersetzt, Einstellungen und Warteschlange bleiben. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
+**Windows:** `NeoBinz-Setup-<Version>.exe` starten → „Installieren“. Keine Administratorrechte nötig; par2 (mehrkernfähig) und 7-Zip sind enthalten. Eine vorhandene Installation wird ersetzt, Einstellungen und Warteschlange bleiben. Der Installer legt Startmenü-/Desktop-Verknüpfung an und verknüpft auf Wunsch `.nzb`-Dateien und `nzblnk:`-Links mit NeoBinz. Deinstallieren über *Einstellungen → Apps → NeoBinz* (Einstellungen und Downloads bleiben auf Wunsch erhalten).
 Beim ersten Start übernimmt NeoBinz vorhandene **Alt.Binz-Einstellungen** (Ordner, Nachbearbeitung, Server – ohne Passwörter). Die Passwörter trägst du unter *Einstellungen → Server* selbst ein.
 Der Reiter *Statistik* zeigt die geladene Datenmenge insgesamt und je Monat (gespeichert in `stats.json` im Datenordner; bleibt bei Updates erhalten).
 
@@ -58,7 +59,8 @@ Die Oberfläche läuft unter <http://127.0.0.1:6790>.
 ```
 neobinz [datei.nzb ...]       NZBs hinzufügen (an laufende Instanz)
 neobinz --no-window           ohne Fenster starten (z.B. Linux-Server, dann per Browser bedienen)
-neobinz --register            .nzb-Dateien mit NeoBinz verknüpfen
+neobinz --nzblnk <link>       NZB zu einem nzblnk:-Link suchen und laden
+neobinz --register            .nzb-Dateien und nzblnk:-Links mit NeoBinz verknüpfen
 neobinz --data <ordner>       anderer Datenordner
 neobinz --port <port>         anderer Port
 ```
@@ -68,32 +70,34 @@ Erster Start: **Einstellungen → Server → Server hinzufügen**, Zugangsdaten 
 
 ## .nzb-Dateien per Doppelklick öffnen
 
-Einstellungen → Integration → „.nzb-Dateien mit NeoBinz öffnen“ (oder `neobinz --register`).
+Einstellungen → Integration → „.nzb-Dateien und nzblnk:-Links mit NeoBinz öffnen“ (oder `neobinz --register`).
 - Windows: Registrierung unter `HKCU\Software\Classes` (ohne Adminrechte). Hat Windows schon ein anderes
   Standardprogramm gespeichert: Rechtsklick auf eine .nzb → „Öffnen mit“ → NeoBinz → „Immer“.
 - Linux: `~/.local/share/applications/neobinz.desktop` + `xdg-mime`.
 
-## NZB-Monkey (nzblnk:-Links)
+## NZB-Links (nzblnk:)
 
-[nzb-monkey-go](https://github.com/Tensai75/nzb-monkey-go) löst `nzblnk:`-Links auf (sucht die NZB bei
-NZBIndex, NZBKing, Binsearch …) und schickt sie an NeoBinz. NeoBinz spricht dafür die SABnzbd-API.
+Ein Klick auf einen `nzblnk:`-Link öffnet NeoBinz und startet die Suche. Von Hand geht es über
+**Link hinzufügen**. NeoBinz fragt der Reihe nach, bis eine vollständige NZB gefunden ist:
 
-**Windows-Installer:** nzb-monkey-go (MIT-Lizenz) ist enthalten und fertig eingerichtet. Der Installer verknüpft
-`nzblnk:`-Links mit NeoBinz; ein Klick startet NeoBinz bei Bedarf im Hintergrund und übergibt den Link an den
-mitgelieferten NZB-Monkey, der die NZB samt Passwort direkt in die Warteschlange schickt. Port und API-Key hält NeoBinz
-selbst aktuell. Ein vorher installierter NZB-Monkey bleibt unangetastet; seine `nzblnk:`-Verknüpfung wird beim
-Deinstallieren von NeoBinz wiederhergestellt.
+1. **NZBIndex**, **NZBKing** und **Binsearch**
+2. **Direktsuche** auf dem eigenen Usenet-Server: Sie liest die Artikelübersichten der im Link genannten Gruppe rund um
+   das Upload-Datum und baut die NZB selbst zusammen. Der Link muss dafür Gruppe und Datum enthalten.
 
-**Linux / ohne Installer:**
+Gefundene NZBs landen mit Titel und Passwort aus dem Link in der Warteschlange. Ist nichts vollständig, nimmt NeoBinz
+das beste Ergebnis mit höchstens einer fehlenden Datei und 1 % fehlenden Segmenten; sonst steht der Grund im Fenster.
 
-1. nzb-monkey-go herunterladen und einmal starten (legt `config.txt` an), dann `nzb-monkey-go --register`.
-2. In NeoBinz: Einstellungen → Integration → **„NZB-Monkey automatisch einrichten“**.
-   Das setzt in der NZB-Monkey-Konfiguration `target = "SABNZBD"` und Host/Port/API-Key (Backup als `.bak`).
-3. Ab jetzt: Klick auf einen `nzblnk:`-Link → NZB-Monkey sucht die NZB → sie erscheint sofort in NeoBinz,
-   inkl. Passwort.
+- Jede Quelle lässt sich unter *Einstellungen → NZB-Links* abschalten.
+- Die Suchseiten erfahren den Suchbegriff und die eigene IP-Adresse.
+- Die Direktsuche nutzt nur Hauptserver, keine Backup-Server. Sie kann einige Minuten dauern und viele MB kosten. Solange
+  sie läuft, leiht sie sich Verbindungen von laufenden Downloads (höchstens die Hälfte).
+- Verknüpfen: Der Windows-Installer und die Linux-Pakete erledigen das; sonst *Einstellungen → Integration* oder
+  `neobinz --register`. War unter Windows vorher ein anderes Programm (z. B. NZB Monkey) mit den Links verknüpft, stellt
+  die Deinstallation von NeoBinz das wieder her.
 
-Manuell: in der NZB-Monkey-Konfiguration unter `[SABNZBD]` `host = "127.0.0.1"`, `port = 6790`,
-`nzbkey = "<API-Key aus NeoBinz-Einstellungen>"`, `compression = "none"`.
+Die Suche ist aus [nzb-monkey-go](https://github.com/Tensai75/nzb-monkey-go) (MIT-Lizenz) nach Rust übertragen. Nicht
+übernommen sind Easynews und die Übergabe an andere Downloader. Wer lieber den eigenen NZB Monkey benutzt, trägt dort
+als Ziel `SABNZBD` und die Angaben aus *Einstellungen → Integration → Andere Programme anbinden* ein.
 
 ## Suche über Indexer (Newznab, REST-API)
 
@@ -164,5 +168,5 @@ Architektur und HTTP-API: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Lizenz
 
-[MIT](LICENSE). Mitgelieferte Programme (par2, 7-Zip, NZB-Monkey) und verwendete Bibliotheken haben eigene Lizenzen:
+[MIT](LICENSE). Mitgelieferte Programme (par2, 7-Zip), übertragener Quelltext (nzb-monkey-go) und verwendete Bibliotheken haben eigene Lizenzen:
 [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

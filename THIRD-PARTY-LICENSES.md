@@ -10,11 +10,17 @@ Eigenständige Programme, die NeoBinz als getrennte Prozesse startet:
 |---|---|---|---|
 | par2cmdline-turbo 1.1.1 (`tools/par2/par2.exe`) | Repo, Windows-Setups | GPL-2.0-or-later, Text: [tools/par2/COPYING](tools/par2/COPYING) | <https://github.com/animetosho/par2cmdline-turbo> |
 | 7-Zip (`7z.exe`, `7z.dll`) | Windows-Setups | LGPL-2.1-or-later, Teile BSD-2-Clause/BSD-3-Clause und mit unRAR-Einschränkung; Text im Setup: `tools\7zip\License.txt` | <https://www.7-zip.org> |
-| nzb-monkey-go | Windows-Setups | MIT, © 2023 Tensai, Text: [build/windows/nzbmonkey/LICENSE.txt](build/windows/nzbmonkey/LICENSE.txt) | <https://github.com/Tensai75/nzb-monkey-go> |
 
-Die Linux-Pakete enthalten par2, 7-Zip und nzb-monkey-go nicht; sie kommen dort aus der Paketverwaltung bzw. vom Hersteller.
+Die Linux-Pakete enthalten par2 und 7-Zip nicht; sie kommen dort aus der Paketverwaltung bzw. vom Hersteller.
 
 Einschränkung aus der unRAR-Lizenz: Der unRAR-Quelltext darf nicht benutzt werden, um ein RAR-kompatibles Packprogramm zu entwickeln.
+
+## Übertragener Quelltext
+
+Die Suche zu `nzblnk:`-Links (`rust/crates/nb-nzblnk`) ist eine Übertragung nach Rust aus
+[nzb-monkey-go](https://github.com/Tensai75/nzb-monkey-go), [nntpDirectSearch](https://github.com/Tensai75/nntpDirectSearch),
+[nzbparser](https://github.com/Tensai75/nzbparser) und [subjectparser](https://github.com/Tensai75/subjectparser):
+MIT, © 2023 Tensai, © 2026 Tensai75, Text: [rust/licenses/nzb-monkey-go.txt](rust/licenses/nzb-monkey-go.txt).
 
 ## Rust-Bibliotheken
 

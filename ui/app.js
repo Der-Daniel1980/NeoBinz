@@ -135,7 +135,7 @@ const S = {
   config: null,       // Config (gespeicherte Fassung)
   draft: null,        // Config (Bearbeitungsfassung)
   dirty: false,
-  nzbmonkeyPath: null,
+  links: [],          // Suchen zu NZB-Links
   logs: [],
   tab: 'downloads',
   expanded: new Set(),
@@ -562,10 +562,14 @@ fileInput.addEventListener('click', (ev) => ev.stopPropagation());
 fileInput.addEventListener('change', async () => { const fs = [...fileInput.files]; fileInput.value = ''; await addFiles(fs); });
 $('#linkBtn').addEventListener('click', async (ev) => {
   ev.stopPropagation();
-  const url = h('input', { type: 'url', placeholder: 'https://…', required: true });
+  const url = h('input', { type: 'url', placeholder: t('link.ph'), required: true });
   const nm = h('input', { type: 'text', placeholder: t('link.name') });
   const ok = await dialog({ title: t('link.title'), ok: t('link.add'), body: [h('label', { class: 'field' }, h('span', { class: 'lbl' }, t('link.url')), url), h('label', { class: 'field' }, h('span', { class: 'lbl' }, t('link.nameLbl')), nm)] });
   if (!ok || !url.value.trim()) return;
+  if (/^nzblnk:/i.test(url.value.trim())) {
+    if (await act('POST', '/api/nzblnk', { link: url.value.trim() })) setTab('downloads');
+    return;
+  }
   const body = { url: url.value.trim() };
   if (nm.value.trim()) body.name = nm.value.trim();
   const r = await act('POST', '/api/addurl', body);
@@ -926,8 +930,6 @@ function renderSettings(force) {
     requestAnimationFrame(() => document.querySelector('.server:last-of-type input')?.focus());
   } }, `+ ${t('srv.add')}`);
   // Integration
-  const mkPathI = bindInput(S, 'nzbmonkeyPath', { ph: t('mk.pathPh'), after: () => markDirty(false) });
-  const mkMsg = h('p', { class: 'testres', role: 'status' }, S.integrationMsg.mk || '');
   const handlerMsg = h('p', { class: 'testres', role: 'status' }, S.integrationMsg.handler || '');
   const ui = d.ui;
   const copyBtn = (val) => h('button', { class: 'btn', type: 'button', onclick: async () => { try { await navigator.clipboard.writeText(String(val)); toast(t('copied'), 'ok'); } catch { toast(t('log.copyFail'), 'error'); } } }, t('copy'));
@@ -949,6 +951,10 @@ function renderSettings(force) {
     section('servers', t('set.servers'), t('set.serversHint'), serverList, addSrv),
     section('indexers', t('set.indexers'), t('set.indexersHint'), h('div', {}, ...(d.indexers ||= []).map((x, i) => indexerCard(x, i))),
       h('button', { class: 'btn', type: 'button', onclick: () => addIndexer() }, `+ ${t('ix.add')}`)),
+    section('nzblnk', t('set.nzblnk'), t('set.nzblnkHint'),
+      bindCheck(d.nzblnk ||= {}, 'nzbindex', 'NZBIndex'), bindCheck(d.nzblnk, 'nzbking', 'NZBKing'), bindCheck(d.nzblnk, 'binsearch', 'Binsearch'),
+      bindCheck(d.nzblnk, 'direct', t('nl.direct')),
+      h('p', { class: 'hint' }, t('nl.directHint'))),
     section('folders', t('set.folders'), t('set.foldersHint'),
       h('div', { class: 'grid' },
         field(t('dir.download'), bindInput(d, 'downloadDir', { ph: 'C:\\Downloads\\NeoBinz\\temp' }), 'wide'),
@@ -991,24 +997,14 @@ function renderSettings(force) {
         }
       } }, t('ab.import'))),
       h('ul', { id: 'abResult', class: 'hint' }),
-      h('h3', { style: 'margin-top:1.2rem' }, 'NZB-Monkey'),
-      h('p', { class: 'hint' }, t('mk.explain')),
-      S.nzbmonkeyBundled ? h('p', { class: 'testres ok' }, t('mk.bundled')) : h('p', { class: 'hint' }, S.nzbmonkeyDetected ? `${t('mk.detected')}: ${S.nzbmonkeyDetected}` : t('mk.notDetected')),
-      field(t('mk.path'), mkPathI, 'wide'),
-      h('div', { style: 'margin-top:.6rem' }, h('button', { class: 'btn btn-primary', type: 'button', onclick: async () => {
-        const p = (S.nzbmonkeyPath || '').trim();
-        if (!p) { mkMsg.textContent = t('mk.needPath'); mkMsg.className = 'testres err'; return; }
-        if (S.dirty) { const ok = await saveConfig(true); if (!ok) return; }
-        const r = await act('POST', '/api/integration/nzbmonkey', { configPath: p });
-        if (r) { S.integrationMsg.mk = r.message || t('done'); mkMsg.textContent = S.integrationMsg.mk; mkMsg.className = 'testres ok'; toast(S.integrationMsg.mk, 'ok'); }
-      } }, t('mk.setup')), mkMsg),
       h('details', { class: 'fold' }, h('summary', {}, t('ai.title')),
       h('p', { class: 'hint' }, t('ai.explain')),
       S.mcp ? h('div', {},
         field(t('ai.claudeCode'), h('div', { class: 'inline' }, h('input', { type: 'text', value: S.mcp.claudeCode, readonly: true, class: 'mono' }), copyBtn(S.mcp.claudeCode)), 'wide'),
         field(t('ai.desktop'), h('div', { class: 'inline' }, h('textarea', { rows: 6, readonly: true, class: 'mono' }, S.mcp.desktopJson), copyBtn(S.mcp.desktopJson)), 'wide'),
         h('p', { class: 'hint' }, t('ai.tools'))) : null),
-      h('details', { class: 'fold' }, h('summary', {}, t('mk.manual')),
+      h('details', { class: 'fold' }, h('summary', {}, t('sab.title')),
+      h('p', { class: 'hint' }, t('sab.explain')),
       h('div', { class: 'grid' },
         field('Host', h('div', { class: 'inline' }, h('input', { type: 'text', value: host, readonly: true }), copyBtn(host))),
         field('Port', h('div', { class: 'inline' }, h('input', { type: 'text', value: String(ui.port ?? ''), readonly: true }), copyBtn(ui.port))),
@@ -1312,8 +1308,6 @@ async function loadConfig() {
   }
   const mcp = await act('GET', '/api/integration/mcp');
   if (mcp) { S.mcp = mcp; if (S.tab === 'settings') renderSettings(true); }
-  const mk = await act('GET', '/api/integration/nzbmonkey');
-  if (mk) { S.nzbmonkeyBundled = !!mk.bundled; S.nzbmonkeyDetected = mk.configPath || null; if (!S.nzbmonkeyPath && mk.configPath) S.nzbmonkeyPath = mk.configPath; if (S.tab === 'settings') renderSettings(true); }
 }
 
 // ---------------------------------------------------------------- Sprache anwenden
@@ -1348,7 +1342,55 @@ function renderServerNotices() {
       h('span', {}, `„${j.name}“: ${j.spaceNote}`),
       h('button', { class: 'btn btn-small', type: 'button', onclick: () => setTab('settings') }, t('tab.settings')))));
 }
+// Suchen zu NZB-Links (nzblnk:)
+const linkEntries = new Map();
+function linkCard() {
+  const title = h('strong', { class: 'job-name' });
+  const status = h('p', { class: 'ls-status' });
+  const bar = h('div', { class: 'bar' });
+  const progress = h('div', { class: 'progress' }, bar);
+  const sources = h('ul', { class: 'hint ls-sources' });
+  const buttons = h('div', { class: 'inline' });
+  const el = h('div', { class: 'card linksearch' }, h('div', { class: 'ls-head' }, title, buttons), status, progress, sources);
+  let key = '';
+  return { el, update(l) {
+    const busy = l.status === 'searching';
+    setText(title, l.title);
+    setText(status, busy ? l.step : l.status === 'done' ? t('nl.done', { src: l.message }) : l.message);
+    el.classList.toggle('err', l.status === 'failed');
+    el.classList.toggle('ok', l.status === 'done');
+    progress.hidden = !busy;
+    progress.classList.toggle('indeterminate', l.percent == null);
+    bar.style.width = `${l.percent ?? 0}%`;
+    const k = JSON.stringify([l.status, l.sources, getLang()]);
+    if (k === key) return;
+    key = k;
+    sources.hidden = !l.sources.length;
+    sources.replaceChildren(...l.sources.map((s) => h('li', {}, `${s.name}: ${s.text}`)));
+    const b = (label, fn) => h('button', { class: 'btn btn-small', type: 'button', onclick: fn }, label);
+    const del = () => act('DELETE', `/api/nzblnk/${l.id}`);
+    buttons.replaceChildren(...(busy ? [b(t('nl.cancel'), del)]
+      : l.status === 'failed' ? [b(t('nl.retry'), () => act('POST', `/api/nzblnk/${l.id}/retry`)), b(t('nl.dismiss'), del)]
+        : [b(t('nl.dismiss'), del)]));
+  } };
+}
+function onLinks(links) {
+  if (!Array.isArray(links)) return;
+  // Ergebnis auch melden, wenn gerade ein anderer Reiter offen ist
+  for (const l of links) {
+    const old = S.links.find((x) => x.id === l.id);
+    if (old?.status !== 'searching' || l.status === 'searching' || S.tab === 'downloads') continue;
+    if (l.status === 'done') toast(`${l.title}: ${t('nl.done', { src: l.message })}`, 'ok');
+    else toast(`${l.title}: ${l.message}`, 'error');
+  }
+  S.links = links;
+  renderLinks();
+}
+function renderLinks() { syncList($('#linkSearches'), linkEntries, S.links, (l) => l.id, linkCard); }
+async function loadLinks() { onLinks((await act('GET', '/api/nzblnk'))?.links); }
+
 function renderAll() {
+  renderLinks();
   renderServerNotices();
   renderSearch();
   renderTopbar();
@@ -1374,7 +1416,8 @@ function connectEvents() {
   if (S.quitting) return;
   if (es) es.close();
   es = new EventSource(new URLSearchParams(location.search).get('app') === '1' ? '/api/events?app=1' : '/api/events');
-  es.addEventListener('open', () => { const was = S.connected; setConnected(true); if (!was && S.state) { loadLog(); loadConfig(); } });
+  es.addEventListener('open', () => { const was = S.connected; setConnected(true); loadLinks(); if (!was && S.state) { loadLog(); loadConfig(); } });
+  es.addEventListener('nzblnk', (ev) => { try { onLinks(JSON.parse(ev.data).links); } catch { /* ignorieren */ } });
   es.addEventListener('state', (ev) => { try { onState(JSON.parse(ev.data)); setConnected(true); } catch { /* ignorieren */ } });
   // NeoBinz wird beendet (z. B. Update): App-Fenster schließen; ein normaler Tab bleibt offen und verbindet sich neu
   es.addEventListener('bye', () => { es.close(); setConnected(false); setTimeout(() => window.close(), 300); clearTimeout(retryTimer); retryTimer = setTimeout(connectEvents, 3000); });

@@ -61,6 +61,7 @@ pub fn pick_settings(cfg: &Config, stats: Option<&Value>, sections: &[&str], sec
     }
     if has("indexers") {
         out.insert("indexers".into(), blank(&c["indexers"], "apiKey"));
+        out.insert("nzblnk".into(), c["nzblnk"].clone());
     }
     if has("folders") {
         for k in ["downloadDir", "completeDir", "watchDir", "minFreeSpaceMB"] {
@@ -313,6 +314,10 @@ pub fn apply_import(cur: &Config, file: &Value, password: &str, wanted: &Value, 
             notes.push(format!("{} Indexer übernommen", out.len()) + &if no_key > 0 { format!(" – bei {no_key} fehlt der API-Schlüssel") } else { String::new() });
             base["indexers"] = Value::Array(out);
         }
+    // Quellen für NZB-Links (fehlen in Dateien vor 0.8.0)
+    if has("indexers") && st["nzblnk"].is_object() {
+        base["nzblnk"] = st["nzblnk"].clone();
+    }
     if has("folders") {
         for (k, label) in [("downloadDir", "Download-Ordner"), ("completeDir", "Fertig-Ordner"), ("watchDir", "Überwachungsordner")] {
             let Some(v) = st[k].as_str() else { continue };
@@ -438,6 +443,18 @@ mod tests {
         assert_eq!(r.stats.map(|s| s.to_value()), Some(stats));
         assert!(r.notes.join(" ").contains("Statistik übernommen (1 Monat)"));
         assert!(apply_import(&cfg(), &f, "", &json!(["post"]), &FsCheck::default()).unwrap().stats.is_none());
+    }
+
+    #[test]
+    fn link_sources_travel_with_the_indexers() {
+        let mut src = cfg();
+        src.nzblnk.nzbking = false;
+        let mut f = export_settings(&src, None, &json!(["indexers"]), false, "", "0.8.0", "t").unwrap();
+        let import = |f: &Value, s: &str| apply_import(&default_config(), f, "", &json!([s]), &FsCheck::default()).unwrap().config.nzblnk;
+        assert_eq!(import(&f, "indexers"), src.nzblnk);
+        // Dateien vor 0.8.0 kennen die Quellen nicht
+        f["content"]["settings"].as_object_mut().unwrap().remove("nzblnk");
+        assert_eq!(import(&f, "indexers"), default_config().nzblnk);
     }
 
     #[test]

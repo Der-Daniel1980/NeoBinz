@@ -324,6 +324,16 @@ dialog::backdrop { background: rgba(10, 14, 22, .5); }
 .notices { display: grid; gap: .5rem; margin-bottom: 1rem; }
 .notice { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .7rem 1rem; border-radius: 12px; background: var(--warn-soft); color: var(--warn); font-weight: 500; }
 
+/* Suche zu einem NZB-Link */
+.linksearch { padding: .8rem 1rem; margin: 0; }
+.linksearch .ls-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.linksearch .ls-head .inline { flex: none; }
+.linksearch strong { overflow-wrap: anywhere; min-width: 0; }
+.linksearch .ls-status { margin: .3rem 0 0; }
+.linksearch.err .ls-status { color: var(--err); }
+.linksearch.ok .ls-status { color: var(--ok); }
+.linksearch .ls-sources { margin: .4rem 0 0; padding-left: 1.2rem; }
+
 /* Nachbearbeitung: eigene Farbe; ohne Prozentangabe ein laufender Streifen */
 .job.st-verifying .progress > .bar, .job.st-repairing .progress > .bar,
 .job.st-extracting .progress > .bar, .job.st-postprocessing .progress > .bar { background: var(--warn); }

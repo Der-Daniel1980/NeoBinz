@@ -13,7 +13,7 @@ use nb_core::config::{data_dir, write_json_atomic};
 use nb_core::util::{format_bytes, new_id, now_ms, redact_secrets, sanitize_filename, truncate_utf8, TokenBucket};
 use nb_core::{Config, FoundTools, NzbDocument, NzbFile, PostResult, PostStage, ServerConfig};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -271,6 +271,8 @@ struct State {
     history: Vec<HistoryView>,
     logs: VecDeque<LogEntry>,
     servers: Vec<ServerRuntime>,
+    /// an die Direktsuche verliehene Verbindungen (Server-ID → Anzahl); so viele Arbeiter setzen aus
+    lent: HashMap<String, u32>,
     paused: bool,
     pause_reason: Option<String>,
     running: bool,
@@ -530,6 +532,10 @@ fn drive_root(dir: &str) -> String {
 
 // ======================================================================= State (synchron)
 impl State {
+    /// Hat der Arbeiter `slot` seine Verbindung gerade verliehen?
+    fn benched(&self, si: usize, slot: u32) -> bool {
+        self.servers.get(si).is_some_and(|s| self.lent.get(&s.cfg.id).is_some_and(|n| slot >= s.cfg.connections.saturating_sub(*n)))
+    }
     fn wake(&mut self) {
         self.fx.push(Fx::Wake);
     }
@@ -1336,6 +1342,22 @@ struct QueueFile {
 }
 
 // ======================================================================= Engine (asynchron)
+/// Ausgeliehene Verbindungen (siehe `Engine::lend_connections`).
+pub struct Lease {
+    engine: Engine,
+    server_id: String,
+    pub count: u32,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.engine.with(|st| {
+            st.lent.remove(&self.server_id);
+            st.wake();
+        });
+    }
+}
+
 impl Engine {
     pub fn new(cfg: Config, app_dir: PathBuf) -> Self {
         let (events, _) = broadcast::channel(1024);
@@ -1348,6 +1370,7 @@ impl Engine {
                 history: vec![],
                 logs: VecDeque::new(),
                 servers: vec![],
+                lent: HashMap::new(),
                 paused: false,
                 pause_reason: None,
                 running: false,
@@ -1656,7 +1679,7 @@ impl Engine {
                 tokio::spawn(async move {
                     // gestaffelt verbinden, um den Server nicht zu fluten
                     tokio::time::sleep(Duration::from_millis(c as u64 * 50)).await;
-                    me.run_worker(si, epoch).await;
+                    me.run_worker(si, epoch, c).await;
                 });
             }
         }
@@ -1667,7 +1690,7 @@ impl Engine {
         st.running && st.epoch == epoch
     }
 
-    async fn run_worker(&self, si: usize, epoch: u64) {
+    async fn run_worker(&self, si: usize, epoch: u64, slot: u32) {
         let mut conn: Option<compat::Conn> = None;
         let mut idle_since = now_ms();
         let mut rng_state = (si as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_ms() as u64;
@@ -1679,6 +1702,19 @@ impl Engine {
         };
         while self.alive(epoch) {
             let has_conn = conn.as_ref().is_some_and(|c| c.connected());
+            // Verbindung an die Direktsuche verliehen: abmelden und warten
+            if self.with(|st| st.epoch == epoch && st.benched(si, slot)) {
+                if let Some(c) = conn.take() {
+                    self.with(|st| {
+                        if let Some(s) = st.srv(si, epoch) {
+                            s.live = s.live.saturating_sub(1)
+                        }
+                    });
+                    c.quit().await;
+                }
+                self.wait_for_work(1000).await;
+                continue;
+            }
             let (blocked, task, srv_cfg) = self.with(|st| {
                 if st.epoch != epoch || si >= st.servers.len() {
                     return (true, None, None);
@@ -2347,7 +2383,29 @@ impl Engine {
         }
     }
 
-    // ------------------------------------------------------------ Jobs hinzufüepoch
+    /// Leiht Verbindungen eines Servers für die Direktsuche aus: alle, wenn dort gerade nichts geladen wird, sonst die
+    /// Hälfte (höchstens `max`). Wartet kurz, bis die Downloads sie freigegeben haben. Zurück gehen sie beim Drop.
+    pub async fn lend_connections(&self, server_id: &str, max: u32) -> Lease {
+        let count = self.with(|st| {
+            let Some(s) = st.servers.iter().find(|s| s.cfg.id == server_id) else { return 1 };
+            let all = s.cfg.connections;
+            let n = if s.active > 0 { all / 2 } else { all }.clamp(1, max.max(1));
+            st.lent.insert(server_id.to_string(), n);
+            st.wake();
+            n
+        });
+        let lease = Lease { engine: self.clone(), server_id: server_id.to_string(), count };
+        for _ in 0..50 {
+            let free = self.with(|st| st.servers.iter().find(|s| s.cfg.id == server_id).is_none_or(|s| s.live + count <= s.cfg.connections));
+            if free {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        lease
+    }
+
+    // ------------------------------------------------------------ Jobs hinzufügen
     pub async fn add_nzb(&self, xml: &str, file_name: &str, password: Option<String>, category: Option<String>, name: Option<String>, paused: bool) -> AResult<String> {
         self.enqueue(xml, file_name, password, category, name, paused, None).await
     }

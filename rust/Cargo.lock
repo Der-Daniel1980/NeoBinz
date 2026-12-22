@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "nb-core"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "hex",
  "rand",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "nb-indexer"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "futures-util",
  "nb-core",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "nb-integration"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "nb-core",
  "regex",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "nb-nntp"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "nb-nzb"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "crc32fast",
  "memchr",
@@ -785,8 +785,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nb-nzblnk"
+version = "0.8.0"
+dependencies = [
+ "chrono",
+ "nb-core",
+ "nb-nntp",
+ "nb-nzb",
+ "regex",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "nb-par2"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "hex",
  "md-5",
@@ -801,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "nb-post"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "libc",
  "md-5",
@@ -819,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "neobinz"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -834,6 +852,7 @@ dependencies = [
  "nb-integration",
  "nb-nntp",
  "nb-nzb",
+ "nb-nzblnk",
  "nb-par2",
  "nb-post",
  "percent-encoding",

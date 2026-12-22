@@ -37,11 +37,13 @@ after(async () => {
   try { rmSync(home, { recursive: true, force: true }); } catch { /* Windows hält evtl. noch Dateien */ }
 });
 
-// Ports für NeoBinz und Weiterleiter nur aus 7100–7149 (nie 6790; 7150–7199 gehört install-port.test.ts), reihum
-let nextPort = 7100 + Math.floor(Math.random() * 50);
+// Ports für NeoBinz und Weiterleiter nur aus 7100–7149 (nie 6790; 7150–7199 gehört install-port.test.ts), reihum.
+// NEOBINZ_TEST_PORT0 verschiebt den Bereich, damit zwei Teilläufe (--test-name-pattern) gleichzeitig laufen können.
+const PORT0 = Number(process.env.NEOBINZ_TEST_PORT0) || 7100;
+let nextPort = Math.floor(Math.random() * 50);
 async function freePort(): Promise<number> {
   for (let i = 0; i < 50; i++) {
-    const p = 7100 + ((nextPort++ - 7100) % 50);
+    const p = PORT0 + (nextPort++ % 50);
     const ok = await new Promise<boolean>((res) => {
       const s = createServer();
       s.once('error', () => res(false));
@@ -49,7 +51,7 @@ async function freePort(): Promise<number> {
     });
     if (ok) return p;
   }
-  throw new Error('kein freier Port zwischen 7100 und 7149');
+  throw new Error(`kein freier Port ab ${PORT0}`);
 }
 const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
 /** Schreibschutz per chmod wirkt nicht als root und nicht bei Ordnern unter Windows. */

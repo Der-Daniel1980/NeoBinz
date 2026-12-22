@@ -68,6 +68,7 @@ pub fn default_config() -> Config {
             script: String::new(),
         },
         tools: ToolPaths::default(),
+        nzblnk: NzblnkConfig::default(),
         ui: UiConfig {
             language: "de".into(),
             host: "127.0.0.1".into(),
@@ -197,6 +198,7 @@ pub fn normalize_config(input: &Value, base: &Config) -> Config {
     let g = |k: &str| c.get(k);
     let post = g("post").unwrap_or(&Value::Null);
     let tools = g("tools").unwrap_or(&Value::Null);
+    let nzblnk = g("nzblnk").unwrap_or(&Value::Null);
     let ui = g("ui").unwrap_or(&Value::Null);
     let non_empty = |v: String, d: &str| if v.is_empty() { d.to_string() } else { v };
     Config {
@@ -226,6 +228,12 @@ pub fn normalize_config(input: &Value, base: &Config) -> Config {
             par2: s_or(tools.get("par2"), &base.tools.par2),
             seven_zip: s_or(tools.get("sevenZip"), &base.tools.seven_zip),
             unrar: s_or(tools.get("unrar"), &base.tools.unrar),
+        },
+        nzblnk: NzblnkConfig {
+            nzbindex: b_or(nzblnk.get("nzbindex"), base.nzblnk.nzbindex),
+            nzbking: b_or(nzblnk.get("nzbking"), base.nzblnk.nzbking),
+            binsearch: b_or(nzblnk.get("binsearch"), base.nzblnk.binsearch),
+            direct: b_or(nzblnk.get("direct"), base.nzblnk.direct),
         },
         ui: UiConfig {
             language: match ui.get("language").and_then(Value::as_str) {

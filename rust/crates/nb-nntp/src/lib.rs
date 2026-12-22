@@ -196,6 +196,15 @@ pub struct TestServerResult {
     pub latency_ms: u64,
 }
 
+/// Artikelbereich einer Gruppe (Antwort auf GROUP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupInfo {
+    /// ungefähre Anzahl der Artikel
+    pub count: u64,
+    pub first: u64,
+    pub last: u64,
+}
+
 /// Rückruf für empfangene Bytes (Geschwindigkeitsanzeige).
 pub type OnBytes = Arc<dyn Fn(usize) + Send + Sync>;
 
@@ -203,6 +212,8 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const READ_CHUNK: usize = 64 * 1024;
 const INITIAL_BUF: usize = 128 * 1024;
 const MAX_STATUS_LINE: usize = 65_536;
+/// Längste angenommene Zeile einer Artikel-Übersicht
+const MAX_OVERVIEW_LINE: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Hilfen
@@ -453,6 +464,30 @@ impl Session<'_> {
                     line_start = avail.last() == Some(&b'\n');
                     w.start = w.end;
                 }
+            }
+        }
+    }
+
+    /// Mehrzeilige Antwort zeilenweise lesen (ohne CRLF, Dot-Stuffing entfernt), ohne sie ganz zu puffern.
+    async fn read_lines(&mut self, on_line: &mut (dyn FnMut(&[u8]) + Send)) -> std::result::Result<(), NntpError> {
+        loop {
+            let w = &mut *self.wire;
+            let avail = &w.buf[w.start..w.end];
+            let Some(k) = memchr(b'\n', avail) else {
+                if avail.len() > MAX_OVERVIEW_LINE {
+                    return Err(NntpError::new(0, "Ungültige Serverantwort (Zeile zu lang)"));
+                }
+                self.fill().await?;
+                continue;
+            };
+            let line = avail[..k].strip_suffix(b"\r").unwrap_or(&avail[..k]);
+            let end = line == b".";
+            if !end {
+                on_line(if line.starts_with(b"..") { &line[1..] } else { line });
+            }
+            w.start += k + 1;
+            if end {
+                return Ok(());
             }
         }
     }
@@ -747,6 +782,90 @@ impl NntpConnection {
         Err(OpError::Soft(Error::Nntp(
             NntpError::new(code, format!("Unerwartete Serverantwort auf BODY ({code} {text})")).for_article(),
         )))
+    }
+
+    /// Kommando mit Nachmeldung, falls der Server erst jetzt eine Anmeldung verlangt (480).
+    async fn command_auth(&self, s: &mut Session<'_>, cmd: &str) -> std::result::Result<Response, OpError> {
+        let r = s.command(cmd).await.map_err(OpError::Fatal)?;
+        if r.code != 480 || self.opts.username.is_empty() {
+            return Ok(r);
+        }
+        authenticate(s, &self.opts).await?;
+        s.command(cmd).await.map_err(OpError::Fatal)
+    }
+
+    /// Wählt eine Gruppe (GROUP). 411 = Gruppe gibt es auf dem Server nicht.
+    pub async fn group(&self, name: &str) -> Result<GroupInfo> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::Nntp(NntpError::new(411, "Ungültiger Gruppenname")));
+        }
+        let mut guard = self.wire.lock().await;
+        let mut rx = self.close_tx.subscribe();
+        let Some(wire) = guard.as_mut().filter(|_| self.connected()) else {
+            return Err(not_connected());
+        };
+        let mut s = self.session(wire);
+        let cmd = format!("GROUP {name}");
+        let res = tokio::select! {
+            biased;
+            _ = rx.changed() => Err(OpError::Fatal(closed_error())),
+            r = self.command_auth(&mut s, &cmd) => r,
+        };
+        let r = self.settle(&mut guard, res)?;
+        if r.code == 211 {
+            let mut n = r.text.split_whitespace().map(|x| x.parse::<u64>().ok());
+            if let (Some(Some(count)), Some(Some(first)), Some(Some(last))) = (n.next(), n.next(), n.next()) {
+                return Ok(GroupInfo { count, first, last });
+            }
+        }
+        let message = if r.code == 411 {
+            format!("Die Gruppe {name} gibt es auf dem Server nicht")
+        } else {
+            format!("Unerwartete Serverantwort auf GROUP ({} {})", r.code, r.text)
+        };
+        Err(Error::Nntp(NntpError::new(r.code, message)))
+    }
+
+    /// Artikel-Übersichten der gewählten Gruppe (XOVER, ersatzweise OVER), Zeile für Zeile.
+    /// Gibt es im Bereich keine Artikel, kommt keine Zeile.
+    pub async fn overview(&self, first: u64, last: u64, mut on_line: impl FnMut(&[u8]) + Send) -> Result<()> {
+        let mut guard = self.wire.lock().await;
+        let mut rx = self.close_tx.subscribe();
+        let Some(wire) = guard.as_mut().filter(|_| self.connected()) else {
+            return Err(not_connected());
+        };
+        let res = tokio::select! {
+            biased;
+            _ = rx.changed() => Err(OpError::Fatal(closed_error())),
+            r = self.overview_inner(wire, first, last, &mut on_line) => r,
+        };
+        self.settle(&mut guard, res)
+    }
+
+    async fn overview_inner(&self, wire: &mut Wire, first: u64, last: u64, on_line: &mut (dyn FnMut(&[u8]) + Send)) -> std::result::Result<(), OpError> {
+        let mut s = self.session(wire);
+        let mut r = self.command_auth(&mut s, &format!("XOVER {first}-{last}")).await?;
+        if matches!(r.code, 500 | 501 | 503) {
+            r = self.command_auth(&mut s, &format!("OVER {first}-{last}")).await?;
+        }
+        match r.code {
+            224 => s.read_lines(on_line).await.map_err(OpError::Fatal),
+            // keine Artikel in diesem Bereich
+            420 | 423 => Ok(()),
+            c => Err(OpError::Soft(Error::Nntp(NntpError {
+                limit: is_server_rejection(c) && is_body_connection_limit(&r.text),
+                ..NntpError::new(c, format!("Unerwartete Serverantwort auf XOVER ({c} {})", r.text))
+            }))),
+        }
+    }
+
+    /// Ergebnis eines Vorgangs übernehmen; ein fataler Fehler schließt die Verbindung.
+    fn settle<T>(&self, slot: &mut Option<Wire>, res: std::result::Result<T, OpError>) -> Result<T> {
+        if matches!(res, Err(OpError::Fatal(_))) {
+            *slot = None;
+            self.connected.store(false, Ordering::SeqCst);
+        }
+        res.map_err(Error::from)
     }
 
     /// Meldet sich mit QUIT ab (Fehler werden ignoriert) und schließt die Verbindung.

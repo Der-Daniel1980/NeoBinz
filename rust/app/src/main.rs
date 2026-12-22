@@ -4,7 +4,7 @@
 //   neobinz --no-window        ohne Fenster (Server/Headless, z. B. Linux-Server)
 //   neobinz --register         .nzb-Dateien mit NeoBinz verknüpfen
 //   neobinz --mcp              MCP-Server (stdio) für KI-Assistenten wie Claude
-//   neobinz --nzblnk <link>    nzblnk:-Link über den mitgelieferten NZB-Monkey (Windows)
+//   neobinz --nzblnk <link>    NZB zu einem nzblnk:-Link suchen und laden
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod compat;
@@ -12,6 +12,7 @@ mod engine;
 mod http;
 mod lock;
 mod mcp;
+mod nzblnk;
 mod platform;
 mod server;
 mod stats;
@@ -43,7 +44,7 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
     }
 }
 
-/// Programmordner: dort liegen tools\ und nzbmonkey\ (Windows-Installation) bzw. /opt/neobinz.
+/// Programmordner: dort liegt tools\ (Windows-Installation) bzw. /opt/neobinz.
 fn app_dir() -> PathBuf {
     exe_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
@@ -94,9 +95,15 @@ async fn send_files(cfg: &Config, files: &[PathBuf]) {
     }
 }
 
-/// Es läuft schon eine Instanz: Dateien übergeben und das vorhandene Fenster nach vorne holen –
+/// Es läuft schon eine Instanz: Dateien und Link übergeben und das vorhandene Fenster nach vorne holen –
 /// ein neues Fenster gibt es nur, wenn keins offen ist.
-async fn hand_over(cfg: &Config, files: &[PathBuf], no_window: bool) {
+async fn hand_over(cfg: &Config, files: &[PathBuf], link: Option<&str>, no_window: bool) {
+    if let Some(l) = link
+        && let Err(e) = send_link(cfg, l).await
+    {
+        link_failed(&e, no_window);
+        std::process::exit(1);
+    }
     if !files.is_empty() {
         send_files(cfg, files).await;
     }
@@ -118,43 +125,28 @@ fn port_opt(v: &Option<String>) -> Option<u16> {
     v.as_deref().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p > 0)
 }
 
-/// nzblnk:-Link → NeoBinz (falls nötig im Hintergrund) starten, dann mitgelieferten NZB-Monkey aufrufen.
-async fn handle_nzblnk(cfg: &Config, link: &str) -> i32 {
-    let dir = app_dir().join("nzbmonkey");
-    let exe = dir.join(if cfg!(windows) { "nzb-monkey-go.exe" } else { "nzb-monkey-go" });
-    if !exe.is_file() {
-        platform::message_box("Der mitgelieferte NZB-Monkey fehlt. Bitte NeoBinz neu installieren.");
-        return 1;
+/// Übergibt einen nzblnk:-Link an die laufende Instanz.
+async fn send_link(cfg: &Config, link: &str) -> Result<(), String> {
+    let c = http::local_client(Duration::from_secs(15));
+    let r = c
+        .post(format!("{}/api/nzblnk", base_url(cfg)))
+        .header("X-NeoBinz", "1")
+        .json(&serde_json::json!({ "link": link }))
+        .send()
+        .await
+        .map_err(|e| format!("NeoBinz antwortet nicht: {}", e.without_url()))?;
+    if r.status().is_success() {
+        return Ok(());
     }
-    if !ping(cfg).await {
-        let _ = platform::spawn_detached(exe_path(), &["--no-window".into()]);
-        for _ in 0..60 {
-            if ping(cfg).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        if !ping(cfg).await {
-            platform::message_box("NeoBinz konnte nicht gestartet werden – der NZB-Monkey-Link wurde nicht verarbeitet.");
-            return 1;
-        }
-    }
-    // NZB-Monkey im eigenen Konsolenfenster (zeigt Suche und Ergebnis, schließt sich selbst)
-    let mut c = std::process::Command::new(&exe);
-    c.arg("--config").arg(dir.join("config.txt")).arg(link).current_dir(&dir);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        c.creation_flags(CREATE_NEW_CONSOLE);
-    }
-    match c.spawn() {
-        Ok(_) => 0,
-        Err(e) => {
-            platform::message_box(&format!("NZB-Monkey konnte nicht gestartet werden:\n{e}"));
-            1
-        }
-    }
+    let code = r.status().as_u16();
+    let e = r.json::<serde_json::Value>().await.ok().and_then(|j| j.get("error").and_then(|e| e.as_str()).map(str::to_string));
+    Err(e.unwrap_or_else(|| format!("HTTP {code}")))
+}
+
+/// Meldung zu einem Link, der nicht verarbeitet werden konnte.
+fn link_failed(msg: &str, no_window: bool) {
+    let text = format!("Der NZB-Link konnte nicht verarbeitet werden:\n{msg}");
+    if no_window { eprintln!("{text}") } else { platform::message_box(&text) }
 }
 
 /// Protokoll zusätzlich in Datei (für Fehlersuche, max. ~5 MB mit einer Vorgängerdatei).
@@ -188,7 +180,7 @@ fn spawn_log_file(engine: &Engine) {
 
 fn help() -> String {
     format!(
-        "NeoBinz {VERSION}\n\nneobinz [datei.nzb ...] [--no-window] [--register] [--mcp] [--data <ordner>] [--port <port>]\n"
+        "NeoBinz {VERSION}\n\nneobinz [datei.nzb ...] [--no-window] [--nzblnk <link>] [--register] [--mcp] [--data <ordner>] [--port <port>]\n"
     )
 }
 
@@ -218,7 +210,8 @@ fn main() {
     };
     let data_opt = opt("--data");
     let port = opt("--port");
-    let nzblnk = opt("--nzblnk");
+    // auch ohne „--nzblnk“: ein nzblnk:-Link steht direkt als Argument da
+    let nzblnk = opt("--nzblnk").or_else(|| argv.iter().find(|a| a.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("nzblnk:"))).cloned());
     if let Some(d) = &data_opt {
         let abs = std::path::absolute(d).unwrap_or_else(|_| PathBuf::from(d));
         // SAFETY: vor dem Start weiterer Threads
@@ -278,8 +271,9 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
         cfg.ui.port = p;
     }
 
-    if let Some(link) = nzblnk {
-        std::process::exit(handle_nzblnk(&cfg, &link).await);
+    if let Some(Err(e)) = nzblnk.as_deref().map(nb_nzblnk::parse_link) {
+        link_failed(&e.to_string(), no_window);
+        std::process::exit(1);
     }
     if has("--register") {
         match compat::register_nzb_handler(&exe_path()).await {
@@ -294,14 +288,14 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
 
     // Einzelinstanz: läuft schon eine? Dann nur Dateien übergeben / Fenster zeigen.
     if ping(&cfg).await {
-        hand_over(&cfg, &files, no_window).await;
+        hand_over(&cfg, &files, nzblnk.as_deref(), no_window).await;
         return;
     }
     // Sperrdatei: verhindert, dass zwei Instanzen gleichzeitig dieselbe Warteschlange laden
     let _lock = match lock::acquire(|| ping(&cfg)).await {
         Some(l) => l,
         None => {
-            hand_over(&cfg, &files, no_window).await;
+            hand_over(&cfg, &files, nzblnk.as_deref(), no_window).await;
             return;
         }
     };
@@ -312,7 +306,7 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
         Err(e) => {
             if e.kind() == std::io::ErrorKind::AddrInUse && ping(&cfg).await {
                 // Zwei Starts gleichzeitig: die andere Instanz hat gewonnen
-                hand_over(&cfg, &files, no_window).await;
+                hand_over(&cfg, &files, nzblnk.as_deref(), no_window).await;
                 return;
             }
             let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -338,8 +332,7 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
     for l in &import_summary {
         engine.log("info", format!("Alt.Binz-Import: {l}"));
     }
-    server::sync_monkey(&engine, &app_dir(), &cfg).await;
-    let ctx = server::Ctx::new(engine.clone(), exe_path(), app_dir());
+    let ctx = server::Ctx::new(engine.clone(), exe_path());
     server::spawn_event_bridge(ctx.clone());
     let app = server::router(ctx.clone());
 
@@ -355,6 +348,13 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
             }
             Err(e) => eprintln!("{}: {e}", f.display()),
         }
+    }
+    if let Some(l) = &nzblnk
+        && let Err(e) = nzblnk::start(&ctx, l)
+    {
+        engine.log("error", format!("NZB-Link: {}", e.msg));
+        // nicht hier warten: das Meldungsfenster hält den Aufrufer an, bis es geschlossen wird
+        std::thread::spawn(move || link_failed(&e.msg, no_window));
     }
     if !no_window && cfg.ui.open_window {
         platform::open_window(&url, &data_dir().join("fenster"));

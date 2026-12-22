@@ -31,12 +31,14 @@ export interface MockNntpOptions {
   dropOnBodyIds?: Set<string>;
   /** Auf jedes BODY mit dieser Zeile antworten (z. B. „502 Download quota exceeded“) statt den Artikel zu liefern. */
   bodyReply?: string;
+  /** Gruppen für GROUP/XOVER: Artikelnummer → Übersichtszeile ohne Nummer und Zeilenende. */
+  groups?: Map<string, Map<number, string>>;
 }
 
 export interface MockNntp {
   port: number;
   close(): Promise<void>;
-  stats: { bodyRequests: number; connections: number; authAttempts: number; limitRejects: number };
+  stats: { bodyRequests: number; connections: number; authAttempts: number; limitRejects: number; overviews: number };
   /** Die (veränderbaren) Optionen des Servers. */
   opts: MockNntpOptions;
   /** Lauschen beenden und offene Verbindungen trennen: neue Verbindungen werden abgelehnt (ECONNREFUSED). */
@@ -82,7 +84,7 @@ export function dotStuff(raw: Buffer): Buffer {
 }
 
 export async function startMockNntp(opts: MockNntpOptions): Promise<MockNntp> {
-  const stats = { bodyRequests: 0, connections: 0, authAttempts: 0, limitRejects: 0 };
+  const stats = { bodyRequests: 0, connections: 0, authAttempts: 0, limitRejects: 0, overviews: 0 };
   let authedCount = 0;
   const sockets = new Set<net.Socket>();
   const needAuth = opts.username !== undefined;
@@ -98,6 +100,7 @@ export async function startMockNntp(opts: MockNntpOptions): Promise<MockNntp> {
     let dropped = false;
     let authed = !needAuth;
     let pendingUser: string | null = null;
+    let group: Map<number, string> | undefined;
     let buf = '';
     let chain: Promise<void> = Promise.resolve();
 
@@ -152,6 +155,21 @@ export async function startMockNntp(opts: MockNntpOptions): Promise<MockNntp> {
         await write(`222 0 <${id}> body follows\r\n`);
         await write(dotStuff(opts.corruptIds?.has(id) ? corruptArticle(art) : art));
         await write('.\r\n');
+      } else if (upper.startsWith('GROUP ')) {
+        if (!authed) { await write('480 Authentication required\r\n'); return; }
+        const name = line.slice(6).trim();
+        group = opts.groups?.get(name);
+        if (!group) { await write('411 No such group\r\n'); return; }
+        const nums = [...group.keys()];
+        await write(`211 ${nums.length} ${nums[0]} ${nums.at(-1)} ${name}\r\n`);
+      } else if (upper.startsWith('XOVER ')) {
+        if (!group) { await write('412 No group selected\r\n'); return; }
+        stats.overviews++;
+        if (opts.latencyMs) await sleep(opts.latencyMs);
+        const [a, b] = line.slice(6).split('-').map(Number);
+        let out = '224 Overview follows\r\n';
+        for (let n = a; n <= b; n++) { const l = group.get(n); if (l) out += `${n}\t${l}\r\n`; }
+        await write(out + '.\r\n');
       } else if (upper === 'QUIT') {
         await write('205 Bye\r\n');
         sock.end();

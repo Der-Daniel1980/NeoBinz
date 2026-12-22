@@ -28,7 +28,7 @@ cp "$BUILT" "$APPROOT/neobinz"
 cp "$ROOT/README.md" "$APPROOT/"
 mkdir -p "$APPROOT/licenses"
 cp "$ROOT/LICENSE" "$APPROOT/licenses/LICENSE.txt"
-cp "$ROOT/THIRD-PARTY-LICENSES.md" "$ROOT/rust/licenses/bibliotheken.txt" "$ROOT/rust/licenses/rust-standardbibliothek.html" "$APPROOT/licenses/"
+cp "$ROOT/THIRD-PARTY-LICENSES.md" "$ROOT/rust/licenses/bibliotheken.txt" "$ROOT/rust/licenses/rust-standardbibliothek.html" "$ROOT/rust/licenses/nzb-monkey-go.txt" "$APPROOT/licenses/"
 cp "$ROOT/build/icon/icon-256.png" "$APPROOT/neobinz.png"
 find "$APPROOT" -type d -exec chmod 755 {} +
 find "$APPROOT" -type f -exec chmod 644 {} +
@@ -59,6 +59,21 @@ StartupNotify=false
 EOF
 }
 
+# nzblnk:-Links; eigener Eintrag, weil Links als Adresse (%u) kommen und Dateien als Pfad (%F)
+link_desktop_file() { # $1 = Exec-Befehl
+  cat <<EOF
+[Desktop Entry]
+Type=Application
+Name=NeoBinz (NZB-Links)
+Exec=$1 --nzblnk %u
+Icon=neobinz
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/nzblnk;
+StartupNotify=false
+EOF
+}
+
 # ------------------------------------------------------------------ .deb
 if command -v dpkg-deb >/dev/null 2>&1; then
   DEB="$WORK/deb"
@@ -69,6 +84,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   mkdir -p "$DEB/usr/share/doc/neobinz"
   { cat "$ROOT/LICENSE"; printf '\nFremde Bestandteile: /opt/neobinz/licenses\n'; } > "$DEB/usr/share/doc/neobinz/copyright"
   desktop_file /usr/bin/neobinz > "$DEB/usr/share/applications/neobinz.desktop"
+  link_desktop_file /usr/bin/neobinz > "$DEB/usr/share/applications/neobinz-nzblnk.desktop"
   printf '%s\n' "$MIME_XML" > "$DEB/usr/share/mime/packages/neobinz.xml"
   cp "$ROOT/ui/icon.svg" "$DEB/usr/share/icons/hicolor/scalable/apps/neobinz.svg"
   for n in 16 24 32 48 64 128 256; do
@@ -91,7 +107,7 @@ Priority: optional
 Description: Usenet-Downloader für NZB-Dateien
  NeoBinz lädt NZB-Dateien von Usenet-Servern (SSL, mehrere Server, Backup),
  prüft und repariert sie mit par2 und entpackt sie mit 7-Zip. Bedienung im
- Browser-Fenster; NZB-Monkey kann über die SABnzbd-kompatible API senden.
+ Browser-Fenster; sucht zu nzblnk:-Links selbst die passende NZB.
 EOF
   cat > "$DEB/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
@@ -173,9 +189,21 @@ MimeType=application/x-nzb;
 Categories=Network;FileTransfer;
 StartupNotify=false
 DESK
+cat > "$DATA/applications/neobinz-nzblnk.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=NeoBinz (NZB-Links)
+Exec="$DEST/neobinz" --nzblnk %u
+Icon=neobinz
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/nzblnk;
+StartupNotify=false
+DESK
 command -v update-mime-database >/dev/null && update-mime-database "$DATA/mime" || true
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true
 command -v xdg-mime >/dev/null && xdg-mime default neobinz.desktop application/x-nzb || true
+command -v xdg-mime >/dev/null && xdg-mime default neobinz-nzblnk.desktop x-scheme-handler/nzblnk || true
 echo "NeoBinz wurde nach $DEST installiert."
 echo "Start: Anwendungsmenü → NeoBinz, oder im Terminal: neobinz"
 # >>> neobinz-hinweise (fehlende Werkzeuge und Browser; Paketbefehle je nach System)
@@ -246,7 +274,7 @@ if curl -s -m 3 -X POST -H 'X-NeoBinz: 1' "http://127.0.0.1:$PORT/api/shutdown" 
 fi
 # <<< neobinz-stop
 rm -rf "$HOME/.local/opt/neobinz"
-rm -f "$HOME/.local/bin/neobinz" "$DATA/applications/neobinz.desktop" "$DATA/mime/packages/neobinz.xml" \
+rm -f "$HOME/.local/bin/neobinz" "$DATA/applications/neobinz.desktop" "$DATA/applications/neobinz-nzblnk.desktop" "$DATA/mime/packages/neobinz.xml" \
       "$DATA/icons/hicolor/scalable/apps/neobinz.svg" "$DATA/icons/hicolor/256x256/apps/neobinz.png"
 command -v update-mime-database >/dev/null && update-mime-database "$DATA/mime" || true
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true

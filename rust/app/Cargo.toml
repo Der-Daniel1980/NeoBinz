@@ -17,6 +17,7 @@ nb-par2.workspace = true
 nb-post.workspace = true
 nb-indexer.workspace = true
 nb-integration.workspace = true
+nb-nzblnk.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

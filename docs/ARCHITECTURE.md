@@ -9,13 +9,14 @@ rust/
   Cargo.toml              Workspace; gemeinsame Abhängigkeiten unter [workspace.dependencies]
   crates/nb-core          Typen (types.rs), Konfiguration (config.rs), Helfer (util.rs, u. a. sanitize_filename)
   crates/nb-nzb           NZB lesen/schreiben, yEnc
-  crates/nb-nntp          NNTP-Client (tokio + rustls): TLS, AUTHINFO, BODY
+  crates/nb-nntp          NNTP-Client (tokio + rustls): TLS, AUTHINFO, BODY, GROUP, XOVER
   crates/nb-par2          par2-Dateien lesen, verschleierte Dateien per MD5 umbenennen
   crates/nb-post          Nachbearbeitung: Werkzeuge finden, prüfen/reparieren, entpacken, Skript; Speicherplatz-Vorabprüfung
   crates/nb-indexer       Suche: Newznab und REST-API v1 (reqwest)
-  crates/nb-integration   .nzb-Dateizuordnung, NZB-Monkey-Konfiguration, Alt.Binz-Import
+  crates/nb-nzblnk        nzblnk:-Links: Suchseiten und Direktsuche auf dem Usenet-Server (aus nzb-monkey-go übertragen)
+  crates/nb-integration   .nzb-Dateien und nzblnk:-Links verknüpfen, Alt.Binz-Import
   app/                    Programm „neobinz“: engine.rs (Warteschlange, Download, Dateien, überwachter Ordner),
-                          server.rs (HTTP, SSE, SABnzbd-API), mcp.rs, stats.rs, transfer.rs (Export/Import),
+                          server.rs (HTTP, SSE, SABnzbd-API), nzblnk.rs (Suchen zu NZB-Links), mcp.rs, stats.rs, transfer.rs (Export/Import),
                           platform.rs (Fenster, Einzelinstanz)
 tests/                    Tests des fertigen Programms von außen und der Oberfläche (Node.js, nur zum Testen)
 build/                    Linux-Pakete und Windows-Installer
@@ -76,6 +77,19 @@ Einträge anderer Ordner bleiben unverändert. Eine leere Liste wird als `[]` ge
 
 Tests: `rust-binary.test.ts` und `watch_073_tests` in `rust/app/src/engine.rs`.
 
+## NZB-Links (nzblnk:)
+
+`nb_nzblnk::find_nzb` fragt die Suchseiten nacheinander und nimmt die erste vollständige NZB; nur wenn nichts Brauchbares
+dabei ist, folgt die Direktsuche. Sie bestimmt per GROUP und XOVER-Stichproben (Median der Datumsangaben, binäre Suche)
+den Artikelbereich rund um das Upload-Datum und liest ihn mit mehreren Verbindungen.
+
+Die Verbindungen leiht sich die Suche von den Downloads (`Engine::lend_connections`): alle, wenn der Server frei ist, sonst
+die Hälfte, höchstens 20. Die betroffenen Download-Arbeiter melden sich ab und warten; beim Drop der `Lease` geht es
+weiter. Es läuft immer nur eine Direktsuche.
+
+Die Umgebungsvariable `NEOBINZ_TEST_NZBSITES` lenkt alle Suchseiten auf `<Adresse>/nzbindex`, `/nzbking` und `/binsearch`
+um (nur für Tests). Tests: `rust/crates/nb-nzblnk` und `tests/rust-binary.test.ts`.
+
 ## HTTP-API (für die UI) – `http://127.0.0.1:6790`
 
 Alle Aufrufe außer `ping` und `events` brauchen den Header `X-NeoBinz: 1`. Alle Antworten JSON. Fehler: HTTP 4xx/5xx mit `{ "error": "Meldung" }`.
@@ -85,9 +99,12 @@ Alle Aufrufe außer `ping` und `events` brauchen den Header `X-NeoBinz: 1`. Alle
 | `GET /api/ping` | – | `{ app: "neobinz", version, windows }` (ohne Header) |
 | `GET /api/state` | – | `StateView` |
 | `GET /api/stats` | – | `{ since, total, months }` |
-| `GET /api/events` | – | Server-Sent Events: `event: state` (StateView, ca. 1×/s), `event: log` (LogEntry) |
+| `GET /api/events` | – | Server-Sent Events: `event: state` (StateView, ca. 1×/s), `event: log` (LogEntry), `event: nzblnk` (`{ links }`) |
 | `POST /api/add?name=<datei.nzb>` | NZB-Inhalt roh (`application/x-nzb`) | `{ ids: string[] }` |
 | `POST /api/addurl` | `{ url, name? }` | `{ ids }` |
+| `GET /api/nzblnk` | – | `{ links }`: laufende und beendete Suchen (`id, title, status, step, percent, sources, message, added`) |
+| `POST /api/nzblnk` | `{ link }` | `{ id }`; die Suche läuft im Hintergrund |
+| `POST /api/nzblnk/:id/retry` / `DELETE /api/nzblnk/:id` | – | erneut suchen / abbrechen bzw. ausblenden |
 | `POST /api/pause` / `POST /api/resume` | – | `{ ok: true }` |
 | `POST /api/speedlimit` | `{ bps: number }` (0 = aus) | `{ ok: true }` |
 | `POST /api/jobs/:id/pause` / `resume` | – | `{ ok: true }` |
@@ -110,12 +127,10 @@ Alle Aufrufe außer `ping` und `events` brauchen den Header `X-NeoBinz: 1`. Alle
 | `GET /api/log` | – | `LogEntry[]` (letzte 500) |
 | `POST /api/tools/rescan` | – | `FoundTools` |
 | `POST /api/integration/nzb-handler` | – | `{ message }` |
-| `GET /api/integration/nzbmonkey` | – | `{ configPath: string \| null }` |
-| `POST /api/integration/nzbmonkey` | `{ configPath }` | `{ message }` |
 | `GET /api/integration/mcp` | – | Einrichtungsbefehl für den KI-Zugriff |
 | `POST /api/shutdown` | – | `{ ok: true }` (beendet NeoBinz sauber) |
 | `POST /api/open-folder` | `{ path }` | `{ ok }` (öffnet Dateimanager) |
 
-SABnzbd-kompatibel (für NZB-Monkey & andere Tools): `GET|POST /api?mode=…&apikey=…`
+SABnzbd-kompatibel (für andere Programme): `GET|POST /api?mode=…&apikey=…`
 mit `mode=version`, `mode=addfile` (multipart, Feld `name` oder `nzbfile`), `mode=addurl&name=<url>`,
 `mode=queue`, `mode=get_cats`. Erkennung: Pfad genau `/api` (ohne Slash dahinter) und Query-Parameter `mode`.

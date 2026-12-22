@@ -2,7 +2,7 @@
 //! (nb-nzb, nb-nntp, nb-par2, nb-post, nb-indexer, nb-integration).
 use crate::engine::{AppError, WorkErr};
 use nb_core::{Config, FoundTools, IndexerConfig, NzbDocument, PostConfig, PostJob, PostResult, PostStage, ServerConfig, ToolPaths};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 pub use nb_nzb::YencPart;
@@ -160,27 +160,6 @@ fn launcher(exe: &Path) -> nb_integration::Launcher {
 pub async fn register_nzb_handler(exe: &Path) -> Result<String, String> {
     let msg = nb_integration::register_nzb_handler(&launcher(exe), &nb_integration::IntegrationEnv::default()).await;
     if msg.contains("fehlgeschlagen") { Err(msg) } else { Ok(msg) }
-}
-
-pub async fn find_nzbmonkey_config() -> Option<PathBuf> {
-    nb_integration::find_nzb_monkey_config(&nb_integration::IntegrationEnv::default()).await
-}
-
-pub fn bundled_nzbmonkey_config(app_dir: &Path) -> Option<PathBuf> {
-    let b = nb_integration::bundled_nzb_monkey(app_dir);
-    b.exe.is_file().then_some(b.config)
-}
-
-fn monkey_opts(host: &str, port: u16, api_key: &str) -> nb_integration::NzbMonkeyOptions {
-    nb_integration::NzbMonkeyOptions { host: host.to_string(), port, api_key: api_key.to_string() }
-}
-
-pub async fn configure_nzbmonkey(path: &Path, host: &str, port: u16, api_key: &str) -> Result<String, String> {
-    Ok(nb_integration::configure_nzb_monkey(path, &monkey_opts(host, port, api_key)).await)
-}
-
-pub async fn ensure_bundled_nzbmonkey(app_dir: &Path, host: &str, port: u16, api_key: &str) -> Result<&'static str, String> {
-    nb_integration::ensure_bundled_nzb_monkey(app_dir, &monkey_opts(host, port, api_key)).await.map(|s| s.as_str()).map_err(|e| e.to_string())
 }
 
 pub struct Import {

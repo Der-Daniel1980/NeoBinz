@@ -29,22 +29,22 @@ pub struct Ctx {
     pub engine: Engine,
     /// Pfad des Programms (für Dateizuordnung, MCP-Befehl)
     pub exe: PathBuf,
-    /// Programmordner (mitgelieferte Werkzeuge, NZB-Monkey)
-    pub app_dir: PathBuf,
     pub ui_tx: broadcast::Sender<(String, String)>,
     pub app_windows: AtomicUsize,
     pub shutdown: tokio::sync::Notify,
+    /// Suchen zu nzblnk:-Links
+    pub links: crate::nzblnk::Links,
     grab_links: Mutex<(HashMap<String, String>, VecDeque<String>)>,
     cfg_lock: tokio::sync::Mutex<()>,
 }
 
 impl Ctx {
-    pub fn new(engine: Engine, exe: PathBuf, app_dir: PathBuf) -> Arc<Self> {
+    pub fn new(engine: Engine, exe: PathBuf) -> Arc<Self> {
         let (ui_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             engine,
             exe,
-            app_dir,
+            links: crate::nzblnk::Links::default(),
             ui_tx,
             app_windows: AtomicUsize::new(0),
             shutdown: tokio::sync::Notify::new(),
@@ -53,7 +53,7 @@ impl Ctx {
         })
     }
 
-    fn broadcast(&self, event: &str, data: &Value) {
+    pub fn broadcast(&self, event: &str, data: &Value) {
         let _ = self.ui_tx.send((event.to_string(), data.to_string()));
     }
 
@@ -69,7 +69,7 @@ impl Ctx {
         }
     }
 
-    /// Neue Konfiguration speichern und übernehmen (inkl. mitgeliefertem NZB-Monkey).
+    /// Neue Konfiguration speichern und übernehmen.
     pub async fn set_config(&self, c: Config) -> Result<(), AppError> {
         self.update_config(|_| Ok(c)).await.map(|_| ())
     }
@@ -81,18 +81,7 @@ impl Ctx {
         let c = f(&self.engine.config())?;
         save_config(&c).map_err(|e| AppError::internal(format!("Speichern fehlgeschlagen: {e}")))?;
         self.engine.apply_config(c.clone()).await;
-        sync_monkey(&self.engine, &self.app_dir, &c).await;
         Ok(c)
-    }
-}
-
-/// Mitgelieferten NZB-Monkey auf aktuellen Port/API-Key halten.
-pub async fn sync_monkey(engine: &Engine, app_dir: &Path, c: &Config) {
-    let host = if c.ui.host == "0.0.0.0" || c.ui.host == "::" { "127.0.0.1".to_string() } else { c.ui.host.clone() };
-    match compat::ensure_bundled_nzbmonkey(app_dir, &host, c.ui.port, &c.ui.api_key).await {
-        Ok("updated") => engine.log("info", "NZB-Monkey (mitgeliefert) sendet NZBs jetzt direkt an NeoBinz"),
-        Ok(_) => {}
-        Err(e) => engine.log("warn", format!("NZB-Monkey-Einrichtung: {e}")),
     }
 }
 
@@ -411,6 +400,8 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
     let m = method.as_str();
     let route: (&str, &str, &str) = match (seg(0), segs.len()) {
         ("jobs", 2) => ("jobs", ":id", ""),
+        ("nzblnk", 2) => ("nzblnk", ":id", ""),
+        ("nzblnk", 3) => ("nzblnk", ":id", seg(2)),
         ("jobs", 3) => ("jobs", ":id", seg(2)),
         ("history", 2) if seg(1) == "clear" => ("history", "clear", ""),
         ("history", 2) => ("history", ":id", ""),
@@ -449,6 +440,27 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
             let name = b.get("name").and_then(Value::as_str).map(str::to_string);
             let id = engine.add_url(url, name).await?;
             send(&json!({ "ids": [id] }))
+        }
+        ("GET", ("nzblnk", "", "")) => send(&json!({ "links": ctx.links.view() })),
+        ("POST", ("nzblnk", "", "")) => {
+            let b = read_json(&body)?;
+            let link = b.get("link").and_then(Value::as_str).unwrap_or("");
+            let id = crate::nzblnk::start(ctx, link)?;
+            send(&json!({ "id": id }))
+        }
+        ("POST", ("nzblnk", ":id", "retry")) => {
+            let link = ctx.links.failed_link(&pid).ok_or_else(|| AppError::new(404, "Suche nicht gefunden"))?;
+            let id = crate::nzblnk::start(ctx, &link)?;
+            ctx.links.remove(&pid);
+            crate::nzblnk::publish(ctx);
+            send(&json!({ "id": id }))
+        }
+        ("DELETE", ("nzblnk", ":id", "")) => {
+            if !ctx.links.remove(&pid) {
+                return Err(AppError::new(404, "Suche nicht gefunden"));
+            }
+            crate::nzblnk::publish(ctx);
+            ok()
         }
         ("POST", ("pause", "", "")) => {
             engine.set_paused(true);
@@ -689,25 +701,6 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
             }
         }
         ("GET", ("integration", "mcp", "")) => send(&crate::mcp::launch_info(&ctx.exe)),
-        ("GET", ("integration", "nzbmonkey", "")) => {
-            let bundled = compat::bundled_nzbmonkey_config(&ctx.app_dir);
-            let path = match &bundled {
-                Some(p) => Some(p.to_string_lossy().into_owned()),
-                None => compat::find_nzbmonkey_config().await.map(|p| p.to_string_lossy().into_owned()),
-            };
-            send(&json!({ "configPath": path, "bundled": bundled.is_some() }))
-        }
-        ("POST", ("integration", "nzbmonkey", "")) => {
-            let b = read_json(&body)?;
-            let given = b.get("configPath").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
-            let path = if given.is_empty() { compat::find_nzbmonkey_config().await } else { Some(PathBuf::from(given)) };
-            let Some(path) = path else { return Err(AppError::bad("Keine NZB-Monkey-Konfiguration gefunden – bitte Pfad angeben")) };
-            let c = engine.config();
-            let host = if c.ui.host == "0.0.0.0" || c.ui.host == "::" { "127.0.0.1".to_string() } else { c.ui.host.clone() };
-            let message = compat::configure_nzbmonkey(&path, &host, c.ui.port, &c.ui.api_key).await.map_err(AppError::internal)?;
-            engine.log("info", message.clone());
-            send(&json!({ "message": message }))
-        }
         ("POST", ("open-folder", "", "")) => {
             let b = read_json(&body)?;
             let path = b.get("path").and_then(Value::as_str).unwrap_or("").to_string();

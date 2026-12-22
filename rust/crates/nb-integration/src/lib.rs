@@ -1,4 +1,4 @@
-//! Systemintegration (Dateizuordnung, NZB-Monkey) und Übernahme von Alt.Binz-Einstellungen.
+//! Systemintegration (Dateien und Links zuordnen) und Übernahme von Alt.Binz-Einstellungen.
 mod altbinz;
 mod integration;
 
