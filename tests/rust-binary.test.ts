@@ -1265,6 +1265,8 @@ test('0.6.3 B1: lange Mehrbyte-Namen (250 Byte) → Archiv endet auf .nzb.hinzug
   const app = await startApp('b1-long', [], tweak);
   try {
     await waitFor('beide archiviert', async () => readdirSync(watch).filter((n) => n.includes('.hinzugefuegt')).length === 2, 20_000, app);
+    // der leere Importordner verschwindet erst direkt nach dem letzten Archivieren
+    await waitFor('leerer Importordner entfernt', async () => !existsSync(join(watch, '.neobinz-import')), 10_000, app);
     const names = readdirSync(watch).sort();
     assert.equal(names.length, 2, names.join('\n'));
     for (const n of names) {
