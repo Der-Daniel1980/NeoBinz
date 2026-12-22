@@ -78,6 +78,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Kompilieren von Uninstall.exe fehlgeschlagen' 
 $setup = Join-Path $root "dist\NeoBinz-Node-Setup-$version.exe"
 & $csc /nologo /optimize+ /target:winexe "/out:$setup" "/win32icon:$ico" "/win32manifest:$(Join-Path $win 'app.manifest')" @refs "/resource:$zip,payload.zip" "/resource:$uninst,Uninstall.exe" (Join-Path $win 'Setup.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Kompilieren von Setup.exe fehlgeschlagen' }
+& (Join-Path $PSScriptRoot 'windows\check-setup.ps1') $setup
 
 $size = [math]::Round((Get-Item $setup).Length / 1MB, 1)
 Write-Host "Fertig: $setup ($size MB)"

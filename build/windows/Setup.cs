@@ -58,7 +58,7 @@ static class Setup
         return RunUninstall(args, silent);
 #else
         string dir = DefaultDir;
-        foreach (string a in args) if (a.StartsWith("/D=", StringComparison.OrdinalIgnoreCase)) dir = a.Substring(3).Trim('"');
+        foreach (string a in args) if (a.StartsWith("/D=", StringComparison.OrdinalIgnoreCase)) dir = a.Substring(3).Trim(new[] { '"' });
         var opts = new Options { Dir = dir, Desktop = !Has(args, "/NODESKTOP"), Assoc = !Has(args, "/NOASSOC"), Start = !Has(args, "/NOSTART"), Autostart = Has(args, "/AUTOSTART"), Nzblnk = !Has(args, "/NONZBLNK") };
         if (silent)
         {
@@ -320,7 +320,7 @@ static class Setup
     {
         string self = Assembly.GetExecutingAssembly().Location;
         string dir = null;
-        foreach (string a in args) if (a.StartsWith("/DIR=", StringComparison.OrdinalIgnoreCase)) dir = a.Substring(5).Trim('"');
+        foreach (string a in args) if (a.StartsWith("/DIR=", StringComparison.OrdinalIgnoreCase)) dir = a.Substring(5).Trim(new[] { '"' });
         bool removeData = Has(args, "/REMOVEDATA");
 
         if (dir == null)

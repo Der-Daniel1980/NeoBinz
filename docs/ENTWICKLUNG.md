@@ -45,6 +45,9 @@ Achtung: Beide Ausgaben nutzen denselben Datenordner `~/.config/neobinz` und den
 | **Windows-Installer** (`NeoBinz-Setup-*.exe`, `NeoBinz-Node-Setup-*.exe`) | **nein** – braucht Windows (`csc.exe` aus .NET Framework) |
 
 Windows-Installer baut man also weiterhin auf einem Windows-Rechner oder lässt sie aus, bis wieder einer verfügbar ist.
+**Nicht mit Mono kompilieren:** Solche Setups laufen unter Wine, können aber auf echtem Windows sofort abstürzen, weil Mono
+Methoden kennt, die im .NET Framework fehlen (so geschehen bei 0.7.2 und 0.7.3). Die Buildskripte prüfen das fertige Setup mit
+`build\windows\check-setup.ps1`; damit lässt sich auch eine heruntergeladene Setup-Datei prüfen, ohne sie zu starten.
 
 ## Windows (mit WSL)
 

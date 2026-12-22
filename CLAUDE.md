@@ -57,6 +57,9 @@ parallele Builds sich nicht blockieren. Unter Windows laufen sie in WSL: `wsl -e
   `%APPDATA%` und `HKCU` (unter `%LOCALAPPDATA%\Packages\Claude_…\LocalCache\`). Installieren, Starten und Prüfen
   des echten NeoBinz daher über ein echtes Terminal (z. B. `run_in_terminal` mit einem .ps1-Skript); HTTP auf
   `127.0.0.1:6790` ist davon nicht betroffen.
+- **Windows-Installer nur unter Windows bauen** (`csc.exe`), nie mit Mono: Die Setups von 0.7.2 und 0.7.3 liefen unter Wine, stürzten
+  auf echtem Windows aber sofort ab (`String.Trim(char)` fehlt im .NET Framework). Vor jedem Release muss
+  `build\windows\check-setup.ps1 <Setup.exe>` fehlerfrei sein (die Buildskripte rufen es auf).
 - PowerShell 5.1 braucht für `.ps1` mit Umlauten ein UTF-8-BOM. `.gitattributes` erzwingt LF außer für `.ps1/.cmd/.vbs`.
 - `/mnt/c` in WSL hat keine Unix-Rechte: Pakete werden in einem `mktemp`-Ordner zusammengestellt.
 - Das App-Fenster nutzt ein eigenes Browserprofil (`fenster/`). Edge lädt dort sonst Hunderte MB Komponenten;
