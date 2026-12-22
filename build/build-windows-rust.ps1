@@ -45,6 +45,12 @@ if (Test-Path $monkeySrc) {
   Copy-Item (Join-Path $win 'nzbmonkey\config.default.txt'), (Join-Path $win 'nzbmonkey\LICENSE.txt') $mk
 } else { Write-Warning "nzb-monkey-go.exe nicht gefunden ($monkeySrc) – Installer enthält keinen NZB-Monkey." }
 Copy-Item (Join-Path $root 'README.md') $stage
+# Lizenzen: NeoBinz (MIT), Übersicht der fremden Teile und Lizenztexte der einkompilierten Bibliotheken
+$lic = Join-Path $stage 'licenses'
+New-Item -ItemType Directory -Force $lic | Out-Null
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $lic 'LICENSE.txt')
+Copy-Item (Join-Path $root 'THIRD-PARTY-LICENSES.md') $lic
+Copy-Item (Join-Path $root 'rust\licenses\bibliotheken.txt'), (Join-Path $root 'rust\licenses\rust-standardbibliothek.html') $lic
 
 # 4. Versionsnummer in die C#-Quellen und das Manifest übernehmen
 $v4 = (($version -split '[^0-9]+' | Where-Object { $_ -ne '' }) + @('0','0','0','0'))[0..3] -join '.'

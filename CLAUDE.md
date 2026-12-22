@@ -1,7 +1,7 @@
 # NeoBinz – Hinweise für Claude
 
 NeoBinz ist ein Usenet-NZB-Downloader, inspiriert von Alt.Binz: NZB laden, par2 prüfen/reparieren, entpacken,
-Indexer-Suche (Newznab, Treasure-Maps), NZB-Monkey über die SABnzbd-kompatible API, MCP-Zugang für KI.
+Indexer-Suche (Newznab, REST-API), NZB-Monkey über die SABnzbd-kompatible API, MCP-Zugang für KI.
 Oberfläche (`ui/`) ist eine Web-App im Edge/Chrome-App-Fenster (Port 6790), auf Deutsch (Englisch über `ui/i18n.js`).
 Einrichtung auf einem neuen Rechner: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
 
@@ -39,11 +39,13 @@ parallele Builds sich nicht blockieren. Unter Windows laufen sie in WSL: `wsl -e
 (aus Git Bash mit `MSYS_NO_PATHCONV=1`). Die Release-Builds nutzen den Namen `rel`.
 
 ## Regeln
+- **Lizenzen:** Nach jeder Änderung an `rust/Cargo.lock` (neue oder andere Crates) `python3 rust/tools/licenses.py` in Linux/WSL
+  ausführen; die Texte kommen in alle Pakete (Ordner `licenses`). `tests/lizenzen.test.ts` meldet veraltete Listen.
 - **Das Repo ist öffentlich:** Keine Namen, privaten Adressen, Zugangsdaten oder Screenshots mit echten Daten einchecken –
   auch nicht in Commit-Texten und Releases. Was einmal hochgeladen ist, bleibt im Verlauf sichtbar.
 - **Geheimnisse:** Niemals echte Usenet-Passwörter, Indexer-API-Schlüssel oder Logins eintragen, ausgeben oder in
   Tests verwenden. Nur prüfen, ob sie vorhanden sind (Länge), nie den Wert. Die API maskiert sie (`********`).
-  Tests sprechen nie echte Server oder treasure-maps.com an (Mock-NNTP, Mock-Indexer).
+  Tests sprechen nie echte Server oder Indexer an (Mock-NNTP, Mock-Indexer).
 - **Daten des Nutzers:** Keine Downloads starten, keine NZBs importieren und nichts löschen ohne Rückfrage.
   Lieber Papierkorb als endgültig löschen. Ordner, die nicht nach NeoBinz-Muster `<Name>.<12 Hex>` heißen
   (z. B. alte Alt.Binz-Ordner im Download-Ordner), nie rekursiv löschen.

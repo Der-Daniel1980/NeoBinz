@@ -11,7 +11,7 @@ Eigenständige Programme, die NeoBinz als getrennte Prozesse startet:
 | par2cmdline-turbo 1.1.1 (`tools/par2/par2.exe`) | Repo, Windows-Setups | GPL-2.0-or-later, Text: [tools/par2/COPYING](tools/par2/COPYING) | <https://github.com/animetosho/par2cmdline-turbo> |
 | 7-Zip (`7z.exe`, `7z.dll`) | Windows-Setups | LGPL-2.1-or-later, Teile BSD-2-Clause/BSD-3-Clause und mit unRAR-Einschränkung; Text im Setup: `tools\7zip\License.txt` | <https://www.7-zip.org> |
 | nzb-monkey-go | Windows-Setups | MIT, © 2023 Tensai, Text: [build/windows/nzbmonkey/LICENSE.txt](build/windows/nzbmonkey/LICENSE.txt) | <https://github.com/Tensai75/nzb-monkey-go> |
-| Node.js | alle Pakete der Node-Ausgabe | MIT und weitere, siehe [Lizenz von Node.js](https://github.com/nodejs/node/blob/main/LICENSE) | <https://github.com/nodejs/node> |
+| Node.js | alle Pakete der Node-Ausgabe | MIT und weitere, Text im Paket: `runtime/NODE-LICENSE`, [online](https://github.com/nodejs/node/blob/main/LICENSE) | <https://github.com/nodejs/node> |
 
 Die Linux-Pakete enthalten par2, 7-Zip und nzb-monkey-go nicht; sie kommen dort aus der Paketverwaltung bzw. vom Hersteller.
 
@@ -19,9 +19,11 @@ Einschränkung aus der unRAR-Lizenz: Der unRAR-Quelltext darf nicht benutzt werd
 
 ## Rust-Bibliotheken
 
-In der Rust-Ausgabe einkompiliert (Windows und Linux zusammen, 136 Crates). Die genauen Versionen stehen in
-[rust/Cargo.lock](rust/Cargo.lock), die Lizenztexte im verlinkten Projekt. Bei „OR“ gilt eine der genannten Lizenzen nach Wahl.
+In der Rust-Ausgabe einkompiliert (Windows und Linux zusammen). Die genauen Versionen stehen in
+[rust/Cargo.lock](rust/Cargo.lock), die vollständigen Lizenztexte in
+[rust/licenses/](rust/licenses/). Fertige Pakete enthalten sie im Ordner `licenses`. Bei „OR“ gilt eine der genannten Lizenzen nach Wahl.
 
+<!-- crates:anfang -->
 | Crate | Lizenz |
 |---|---|
 | [aho-corasick](https://github.com/BurntSushi/aho-corasick) | Unlicense OR MIT |
@@ -160,5 +162,6 @@ In der Rust-Ausgabe einkompiliert (Windows und Linux zusammen, 136 Crates). Die 
 | [zerovec](https://github.com/unicode-org/icu4x) | Unicode-3.0 |
 | [zerovec-derive](https://github.com/unicode-org/icu4x) | Unicode-3.0 |
 | [zmij](https://github.com/dtolnay/zmij) | MIT |
+<!-- crates:ende -->
 
 Die Node-Ausgabe hat keine npm-Abhängigkeiten.

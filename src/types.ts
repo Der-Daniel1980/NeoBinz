@@ -77,7 +77,7 @@ export interface IndexerConfig {
   id: string;
   name: string;
   type: 'treasuremaps' | 'newznab';
-  url: string;           // z. B. https://treasure-maps.com
+  url: string;           // z. B. https://indexer.example
   apiKey: string;
   enabled: boolean;
 }

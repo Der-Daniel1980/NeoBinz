@@ -141,11 +141,9 @@ fn id_or_new(v: Option<&Value>) -> String {
 
 pub fn normalize_indexer(s: &Value) -> IndexerConfig {
     let g = |k: &str| s.get(k);
+    // "treasuremaps" = Indexer mit REST-API v1 (die Kennung bleibt, damit vorhandene Einstellungen weiter gelten)
     let kind = if g("type").and_then(Value::as_str) == Some("newznab") { "newznab" } else { "treasuremaps" };
     let mut url = js_string(g("url"), "").trim().to_string();
-    if url.is_empty() && kind == "treasuremaps" {
-        url = "https://treasure-maps.com".into();
-    }
     if !url.is_empty() {
         let l = url.to_ascii_lowercase();
         if !(l.starts_with("http://") || l.starts_with("https://")) {
@@ -154,7 +152,7 @@ pub fn normalize_indexer(s: &Value) -> IndexerConfig {
     }
     let mut name = truncate_chars(js_string(g("name"), "").trim(), 100);
     if name.is_empty() {
-        name = if kind == "treasuremaps" { "Treasure-Maps".into() } else { "Indexer".into() };
+        name = "Indexer".into();
     }
     IndexerConfig {
         id: id_or_new(g("id")),
@@ -441,7 +439,8 @@ mod tests {
         assert_eq!(i.url, "https://example.org");
         assert_eq!(i.name, "Indexer");
         let t = normalize_indexer(&json!({}));
-        assert_eq!(t.url, "https://treasure-maps.com");
+        assert_eq!(t.url, "");
+        assert_eq!(t.name, "Indexer");
         assert_eq!(t.kind, "treasuremaps");
     }
 

@@ -20,8 +20,8 @@ const state = {
   tools: { par2: 'x', sevenZip: 'y', unrar: null },
 };
 const items = [
-  { indexerId: 'tm', indexer: 'Treasure-Maps', guid: 'g1', title: 'Mein.Film.2026.1080p', sizeBytes: 4 * 1024 ** 3, category: 'Movies > HD', categoryId: 2040, postedAt: Date.now() - 2 * 86_400_000, grabs: 12, files: 50, comments: 0, password: 0, detailsUrl: null, downloadUrl: null },
-  { indexerId: 'tm', indexer: 'Treasure-Maps', guid: 'g2', title: 'Neues.Album.2026', sizeBytes: 300 * 1024 ** 2, category: 'Audio', categoryId: 3000, postedAt: Date.now() - 3_600_000, grabs: null, files: 12, comments: 0, password: 1, detailsUrl: null, downloadUrl: null },
+  { indexerId: 'tm', indexer: 'Mein Indexer', guid: 'g1', title: 'Mein.Film.2026.1080p', sizeBytes: 4 * 1024 ** 3, category: 'Movies > HD', categoryId: 2040, postedAt: Date.now() - 2 * 86_400_000, grabs: 12, files: 50, comments: 0, password: 0, detailsUrl: null, downloadUrl: null },
+  { indexerId: 'tm', indexer: 'Mein Indexer', guid: 'g2', title: 'Neues.Album.2026', sizeBytes: 300 * 1024 ** 2, category: 'Audio', categoryId: 3000, postedAt: Date.now() - 3_600_000, grabs: null, files: 12, comments: 0, password: 1, detailsUrl: null, downloadUrl: null },
 ];
 
 function fakeClient() {
@@ -31,7 +31,7 @@ function fakeClient() {
       calls.push({ method: 'GET', path });
       if (path === '/api/state') return structuredClone(state) as any;
       if (path.startsWith('/api/search?')) return { items: structuredClone(items), total: 2, errors: [] } as any;
-      if (path === '/api/config') return { indexers: [{ id: 'tm', name: 'Treasure-Maps', apiKey: '••••••••' }] } as any;
+      if (path === '/api/config') return { indexers: [{ id: 'tm', name: 'Mein Indexer', apiKey: '••••••••' }] } as any;
       if (path === '/api/log') return [{ time: 1, level: 'info', msg: 'alles gut' }, { time: 2, level: 'warn', msg: '[Mein.Film] 3 Artikel fehlen' }] as any;
       throw new Error('unerwartet ' + path);
     },

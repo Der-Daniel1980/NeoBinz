@@ -46,13 +46,13 @@ export function defaultConfig(): Config {
 }
 
 export function normalizeIndexer(s: Partial<IndexerConfig>): IndexerConfig {
+  // 'treasuremaps' = Indexer mit REST-API v1 (die Kennung bleibt, damit vorhandene Einstellungen weiter gelten)
   const type = s.type === 'newznab' ? 'newznab' : 'treasuremaps';
   let url = String(s.url ?? '').trim();
-  if (!url && type === 'treasuremaps') url = 'https://treasure-maps.com';
   if (url && !/^https?:\/\//i.test(url)) url = `https://${url}`;
   return {
     id: typeof s.id === 'string' && s.id ? s.id : id(),
-    name: String(s.name ?? '').trim().slice(0, 100) || (type === 'treasuremaps' ? 'Treasure-Maps' : 'Indexer'),
+    name: String(s.name ?? '').trim().slice(0, 100) || 'Indexer',
     type,
     url,
     apiKey: String(s.apiKey ?? '').trim(),

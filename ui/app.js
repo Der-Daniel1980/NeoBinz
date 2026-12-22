@@ -725,18 +725,18 @@ function serverCard(srv, idx) {
     h('div', { class: 'server-actions' }, testBtn, res));
 }
 
-function addIndexer(type) {
+function addIndexer() {
   const d = S.draft;
   d.indexers ||= [];
-  d.indexers.push({ id: newId(), name: type === 'treasuremaps' ? 'Treasure-Maps' : '', type, url: type === 'treasuremaps' ? 'https://treasure-maps.com' : '', apiKey: '', enabled: true });
+  d.indexers.push({ id: newId(), name: '', type: 'newznab', url: '', apiKey: '', enabled: true });
   markDirty(); renderSettings(true);
-  requestAnimationFrame(() => [...document.querySelectorAll('.indexer')].pop()?.querySelector(type === 'treasuremaps' ? 'input[type=password]' : 'input')?.focus());
+  requestAnimationFrame(() => [...document.querySelectorAll('.indexer')].pop()?.querySelector('.grid input')?.focus());
 }
 function indexerCard(ix, idx) {
   const key = bindInput(ix, 'apiKey', { type: 'password' });
   key.autocomplete = 'off';
   const eye = h('button', { class: 'btn', type: 'button', title: t('srv.showPw'), 'aria-label': t('srv.showPw'), onclick: () => { key.type = key.type === 'password' ? 'text' : 'password'; } }, '👁');
-  const typeSel = h('select', {}, h('option', { value: 'treasuremaps' }, 'Treasure-Maps (API v1)'), h('option', { value: 'newznab' }, 'Newznab'));
+  const typeSel = h('select', {}, h('option', { value: 'newznab' }, 'Newznab'), h('option', { value: 'treasuremaps' }, t('ix.typeRest')));
   typeSel.value = ix.type === 'newznab' ? 'newznab' : 'treasuremaps';
   typeSel.addEventListener('change', () => { ix.type = typeSel.value; markDirty(); });
   const res = h('span', { class: 'testres', role: 'status' });
@@ -753,7 +753,7 @@ function indexerCard(ix, idx) {
     testBtn.disabled = false;
   } }, t('ix.test'));
   return h('div', { class: `server indexer${ix.enabled ? '' : ' off'}` },
-    h('div', { class: 'server-head' }, h('strong', {}, ix.name || ix.url || t('srv.new')),
+    h('div', { class: 'server-head' }, h('strong', {}, ix.name || ix.url || t('ix.new')),
       bindCheck(ix, 'enabled', t('ix.enabled')),
       iconBtn(t('ix.delete'), '🗑', async () => {
         const ok = await dialog({ title: t('ix.delete'), danger: true, ok: t('ix.delete'), body: h('p', {}, t('ix.deleteConfirm', { name: ix.name || ix.url || '' })) });
@@ -761,9 +761,9 @@ function indexerCard(ix, idx) {
         S.draft.indexers.splice(idx, 1); markDirty(); renderSettings(true);
       }, 'danger')),
     h('div', { class: 'grid' },
-      field(t('ix.name'), bindInput(ix, 'name', { ph: 'Treasure-Maps' })),
+      field(t('ix.name'), bindInput(ix, 'name', { ph: t('ix.namePh') })),
       field(t('ix.type'), typeSel),
-      field(t('ix.url'), bindInput(ix, 'url', { ph: 'https://treasure-maps.com' })),
+      field(t('ix.url'), bindInput(ix, 'url', { ph: 'https://indexer.example' })),
       field(t('ix.key'), h('div', { class: 'inline' }, key, eye))),
     h('div', { class: 'server-actions' }, testBtn, res));
 }
@@ -948,9 +948,7 @@ function renderSettings(force) {
   const sections = [
     section('servers', t('set.servers'), t('set.serversHint'), serverList, addSrv),
     section('indexers', t('set.indexers'), t('set.indexersHint'), h('div', {}, ...(d.indexers ||= []).map((x, i) => indexerCard(x, i))),
-      h('div', { class: 'inline' },
-        h('button', { class: 'btn', type: 'button', onclick: () => addIndexer('treasuremaps') }, `+ ${t('ix.addTm')}`),
-        h('button', { class: 'btn', type: 'button', onclick: () => addIndexer('newznab') }, `+ ${t('ix.addNz')}`))),
+      h('button', { class: 'btn', type: 'button', onclick: () => addIndexer() }, `+ ${t('ix.add')}`)),
     section('folders', t('set.folders'), t('set.foldersHint'),
       h('div', { class: 'grid' },
         field(t('dir.download'), bindInput(d, 'downloadDir', { ph: 'C:\\Downloads\\NeoBinz\\temp' }), 'wide'),

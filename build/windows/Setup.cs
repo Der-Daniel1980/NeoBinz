@@ -160,7 +160,7 @@ static class Setup
         string dir = Path.GetFullPath(o.Dir);
         Directory.CreateDirectory(dir);
         // alte Programmdateien ersetzen (Benutzerdaten liegen in %APPDATA%\NeoBinz und bleiben)
-        foreach (string sub in new[] { "app", "runtime", "tools" })
+        foreach (string sub in new[] { "app", "runtime", "tools", "licenses" })
         {
             string p = Path.Combine(dir, sub);
             if (Directory.Exists(p)) { log("Entferne alte Version: " + sub); DeleteDirRetry(p); }
@@ -365,7 +365,7 @@ static class Setup
         });
         Try(errors, () =>
         {
-            foreach (string sub in new[] { "app", "runtime", "tools", "nzbmonkey" }) DeleteDirRetry(Path.Combine(dir, sub));
+            foreach (string sub in new[] { "app", "runtime", "tools", "nzbmonkey", "licenses" }) DeleteDirRetry(Path.Combine(dir, sub));
             foreach (string f in new[] { "NeoBinz.exe", "Uninstall.exe" })
             {
                 string p = Path.Combine(dir, f);

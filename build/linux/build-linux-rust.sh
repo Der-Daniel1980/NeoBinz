@@ -26,6 +26,9 @@ mkdir -p "$APPROOT"
 umask 022
 cp "$BUILT" "$APPROOT/neobinz"
 cp "$ROOT/README.md" "$APPROOT/"
+mkdir -p "$APPROOT/licenses"
+cp "$ROOT/LICENSE" "$APPROOT/licenses/LICENSE.txt"
+cp "$ROOT/THIRD-PARTY-LICENSES.md" "$ROOT/rust/licenses/bibliotheken.txt" "$ROOT/rust/licenses/rust-standardbibliothek.html" "$APPROOT/licenses/"
 cp "$ROOT/build/icon/icon-256.png" "$APPROOT/neobinz.png"
 find "$APPROOT" -type d -exec chmod 755 {} +
 find "$APPROOT" -type f -exec chmod 644 {} +
@@ -63,6 +66,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
            "$DEB/usr/share/icons/hicolor/scalable/apps"
   cp -R "$APPROOT" "$DEB/opt/neobinz"
   ln -s /opt/neobinz/neobinz "$DEB/usr/bin/neobinz"
+  mkdir -p "$DEB/usr/share/doc/neobinz"
+  { cat "$ROOT/LICENSE"; printf '\nFremde Bestandteile: /opt/neobinz/licenses\n'; } > "$DEB/usr/share/doc/neobinz/copyright"
   desktop_file /usr/bin/neobinz > "$DEB/usr/share/applications/neobinz.desktop"
   printf '%s\n' "$MIME_XML" > "$DEB/usr/share/mime/packages/neobinz.xml"
   cp "$ROOT/ui/icon.svg" "$DEB/usr/share/icons/hicolor/scalable/apps/neobinz.svg"

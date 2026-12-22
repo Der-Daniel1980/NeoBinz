@@ -48,7 +48,22 @@ $node = (Get-Command node).Source
 New-Item -ItemType Directory -Force (Join-Path $stage 'runtime') | Out-Null
 Copy-Item $node (Join-Path $stage 'runtime\node.exe')
 $nodeVer = (& $node --version)
-"Node.js $nodeVer – MIT-Lizenz, https://github.com/nodejs/node/blob/main/LICENSE" | Set-Content -Encoding utf8 (Join-Path $stage 'runtime\NODE-LICENSE.txt')
+# vollständiger Lizenztext genau dieser Node-Version (nodejs.org liefert ihn im Windows-Installer nicht mit)
+$nodeLic = Join-Path $PSScriptRoot "cache\node-$nodeVer-LICENSE.txt"
+if (-not (Test-Path $nodeLic)) {
+  New-Item -ItemType Directory -Force (Split-Path $nodeLic) | Out-Null
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/nodejs/node/$nodeVer/LICENSE" -OutFile "$nodeLic.tmp"
+  if ((Get-Item "$nodeLic.tmp").Length -lt 50000) { throw 'Lizenztext von Node.js unvollständig' }
+  Move-Item "$nodeLic.tmp" $nodeLic
+}
+Copy-Item $nodeLic (Join-Path $stage 'runtime\NODE-LICENSE.txt')
+
+# 4a. Lizenzen: NeoBinz (MIT), Übersicht der fremden Teile
+$lic = Join-Path $stage 'licenses'
+New-Item -ItemType Directory -Force $lic | Out-Null
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $lic 'LICENSE.txt')
+Copy-Item (Join-Path $root 'THIRD-PARTY-LICENSES.md') $lic
 
 # 4b. Versionsnummer aus package.json in die C#-Quellen und das Manifest übernehmen
 $v4 = (($version -split '[^0-9]+' | Where-Object { $_ -ne '' }) + @('0','0','0','0'))[0..3] -join '.'

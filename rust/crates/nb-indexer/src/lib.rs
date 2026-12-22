@@ -1,4 +1,4 @@
-//! Indexer-Suche: Treasure-Maps (REST-API v1) und allgemeine Newznab-Indexer (wie bei Radarr/Sonarr).
+//! Indexer-Suche: REST-API v1 und allgemeine Newznab-Indexer (wie bei Radarr/Sonarr).
 //! Der API-Schlüssel verlässt NeoBinz nur in Richtung des eingetragenen Indexers und erscheint
 //! nie in Fehlermeldungen.
 mod http;
@@ -154,9 +154,9 @@ fn ends_with_ci(s: &str, suffix: &str) -> bool {
         && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
-/// Basis-URL der Treasure-Maps-REST-API, egal ob „https://treasure-maps.com“ oder „…/api/v1“ eingetragen ist.
+/// Basis-URL der REST-API v1, egal ob „https://indexer.example“ oder „…/api/v1“ eingetragen ist.
 pub fn tm_base(url: &str) -> String {
-    let u = trim_slash(if url.is_empty() { "https://treasure-maps.com" } else { url });
+    let u = trim_slash(url);
     // „/api/v<Ziffern>“ am Ende
     if let Some(pos) = u.to_ascii_lowercase().rfind("/api/v") {
         let tail = &u[pos + 6..];
@@ -231,16 +231,16 @@ fn ix_name(ix: &IndexerConfig, fallback: &str) -> String {
     if ix.name.is_empty() { fallback.to_string() } else { ix.name.clone() }
 }
 
-// ---------------------------------------------------------------- Treasure-Maps
+// ---------------------------------------------------------------- REST-API
 
-/// Wandelt einen Treffer der Treasure-Maps-API um; ohne guid/title → None.
+/// Wandelt einen Treffer der REST-API um; ohne guid/title → None.
 pub fn map_tm_item(ix: &IndexerConfig, r: &Value) -> Option<SearchItem> {
     let guid = r.get("guid").and_then(Value::as_str).filter(|g| !g.is_empty())?;
     let title = r.get("title").and_then(Value::as_str)?;
     let cat = r.get("category");
     Some(SearchItem {
         indexer_id: ix.id.clone(),
-        indexer: ix_name(ix, "Treasure-Maps"),
+        indexer: ix_name(ix, "Indexer"),
         guid: guid.to_string(),
         title: title.to_string(),
         size_bytes: js::num_value(r.get("size")).map_or(0, js::to_i64),
@@ -667,7 +667,6 @@ mod tests {
 
     #[test]
     fn bases() {
-        assert_eq!(tm_base(""), "https://treasure-maps.com/api/v1");
         assert_eq!(tm_base("https://x.example/API/V2/"), "https://x.example/API/V2");
         assert_eq!(tm_base("https://x.example/api/v"), "https://x.example/api/v/api/v1");
         assert_eq!(nz_base("https://idx.example/API/"), "https://idx.example/API");

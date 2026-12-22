@@ -52,7 +52,7 @@ let history: HistoryView[] = [
 ];
 
 let config: Config = {
-  indexers: [{ id: 'tm', name: 'Treasure-Maps', type: 'treasuremaps', url: 'https://treasure-maps.com', apiKey: 'demo-schluessel', enabled: true }],
+  indexers: [{ id: 'tm', name: 'Mein Indexer', type: 'treasuremaps', url: 'https://indexer.example', apiKey: 'demo-schluessel', enabled: true }],
   servers: [{ id: 's1', name: 'Mein Usenet-Provider', host: 'news.example.com', port: 563, ssl: true, rejectUnauthorized: true, username: 'benutzer', password: 'geheim123', connections: 20, priority: 0, enabled: true }],
   downloadDir: 'C:\\Downloads\\NeoBinz\\temp', completeDir: 'C:\\Downloads\\NeoBinz', watchDir: '',
   speedLimitBps: 0, minFreeSpaceMB: 1024,
@@ -181,9 +181,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     const q = new URL(req.url ?? '/', 'http://x').searchParams.get('q') ?? '';
     const now = Date.now();
     const items = [
-      { indexerId: 'tm', indexer: 'Treasure-Maps', guid: 'a1', title: `${q.replace(/\s+/g, '.')}.2026.German.1080p.WEB.h264-GRP`, sizeBytes: 4.2 * 1024 ** 3, category: 'Movies > HD', categoryId: 2040, postedAt: now - 3 * 3600e3, grabs: 128, files: 60, comments: 2, password: 0, detailsUrl: 'https://treasure-maps.com/details/a1', downloadUrl: null },
-      { indexerId: 'tm', indexer: 'Treasure-Maps', guid: 'a2', title: 'Ubuntu.Server.24.04.ISO-NEO', sizeBytes: 975 * MB, category: 'PC > ISO', categoryId: 4020, postedAt: now - 2 * 86400e3, grabs: 31, files: 12, comments: 0, password: 1, detailsUrl: null, downloadUrl: null },
-      { indexerId: 'tm', indexer: 'Treasure-Maps', guid: 'a3', title: 'Linux.Mint.22.ISO', sizeBytes: 2.9 * 1024 ** 3, category: 'PC > ISO', categoryId: 4020, postedAt: now - 400 * 86400e3, grabs: 902, files: 40, comments: 5, password: 2, detailsUrl: null, downloadUrl: null },
+      { indexerId: 'tm', indexer: 'Mein Indexer', guid: 'a1', title: `${q.replace(/\s+/g, '.')}.2026.German.1080p.WEB.h264-GRP`, sizeBytes: 4.2 * 1024 ** 3, category: 'Movies > HD', categoryId: 2040, postedAt: now - 3 * 3600e3, grabs: 128, files: 60, comments: 2, password: 0, detailsUrl: 'https://indexer.example/details/a1', downloadUrl: null },
+      { indexerId: 'tm', indexer: 'Mein Indexer', guid: 'a2', title: 'Ubuntu.Server.24.04.ISO-NEO', sizeBytes: 975 * MB, category: 'PC > ISO', categoryId: 4020, postedAt: now - 2 * 86400e3, grabs: 31, files: 12, comments: 0, password: 1, detailsUrl: null, downloadUrl: null },
+      { indexerId: 'tm', indexer: 'Mein Indexer', guid: 'a3', title: 'Linux.Mint.22.ISO', sizeBytes: 2.9 * 1024 ** 3, category: 'PC > ISO', categoryId: 4020, postedAt: now - 400 * 86400e3, grabs: 902, files: 40, comments: 5, password: 2, detailsUrl: null, downloadUrl: null },
     ];
     return send(res, 200, { items, total: 3, errors: [] });
   }

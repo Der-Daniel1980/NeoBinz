@@ -1,4 +1,4 @@
-// Indexer-Suche: Treasure-Maps (REST v1) und Newznab, gegen lokale Mock-Server.
+// Indexer-Suche: REST-API v1 und Newznab, gegen lokale Mock-Server.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http';
@@ -43,7 +43,7 @@ const tm = await listen((req, res) => {
     return json(res, 200, {
       meta: {}, pagination: { limit: 100, offset: 0, total: 2 }, user: {},
       items: [
-        { guid: 'g1', title: 'Linux.Mint.22.x64-GRP', category: { id: 4020, name: 'PC > ISO' }, size: 2_900_000_000, files: 40, grabs: 12, comments: 1, password: 0, posted_at: '2026-12-01T10:00:00Z', usenet_at: '2026-12-01T09:00:00Z', links: { details: 'https://treasure-maps.com/details/g1', download: 'x' } },
+        { guid: 'g1', title: 'Linux.Mint.22.x64-GRP', category: { id: 4020, name: 'PC > ISO' }, size: 2_900_000_000, files: 40, grabs: 12, comments: 1, password: 0, posted_at: '2026-12-01T10:00:00Z', usenet_at: '2026-12-01T09:00:00Z', links: { details: 'https://indexer.example/details/g1', download: 'x' } },
         { guid: 'g2', title: 'Geschuetzt.Release-GRP', category: { id: 4020, name: 'PC > ISO' }, size: 100, files: 1, comments: 0, password: 2, posted_at: '2026-12-02T10:00:00Z', usenet_at: '2026-12-02T10:00:00Z', links: {} },
         { title: 'ohne guid wird ignoriert' },
       ],
@@ -57,15 +57,16 @@ const tm = await listen((req, res) => {
 
 const tmIx = normalizeIndexer({ id: 'tm', type: 'treasuremaps', url: tm.url, apiKey: KEY });
 
-test('Treasure-Maps: Basis-URL wird ergänzt, Newznab-Endpunkt ebenso', () => {
-  assert.equal(tmBase('https://treasure-maps.com/'), 'https://treasure-maps.com/api/v1');
-  assert.equal(tmBase('https://treasure-maps.com/api/v1'), 'https://treasure-maps.com/api/v1');
+test('REST-API: Basis-URL wird ergänzt, Newznab-Endpunkt ebenso', () => {
+  assert.equal(tmBase('https://indexer.example/'), 'https://indexer.example/api/v1');
+  assert.equal(tmBase('https://indexer.example/api/v1'), 'https://indexer.example/api/v1');
   assert.equal(nzBase('https://idx.example'), 'https://idx.example/api');
-  assert.equal(normalizeIndexer({ type: 'treasuremaps' }).url, 'https://treasure-maps.com');
+  assert.equal(normalizeIndexer({ type: 'treasuremaps' }).url, '', 'keine voreingestellte Adresse');
+  assert.equal(normalizeIndexer({ type: 'treasuremaps' }).name, 'Indexer');
   assert.equal(normalizeIndexer({ url: 'idx.example', type: 'newznab' }).url, 'https://idx.example');
 });
 
-test('Treasure-Maps: Suche liefert Treffer mit Größe, Kategorie, Passwort-Status', async () => {
+test('REST-API: Suche liefert Treffer mit Größe, Kategorie, Passwort-Status', async () => {
   const r = await searchIndexers([tmIx], { q: 'Linux ISO' });
   assert.deepEqual(r.errors, []);
   assert.equal(r.total, 2);
@@ -81,7 +82,7 @@ test('Treasure-Maps: Suche liefert Treffer mit Größe, Kategorie, Passwort-Stat
   assert.ok(!tm.seen.at(-1)!.url!.includes(KEY));
 });
 
-test('Treasure-Maps: NZB-Download folgt der Weiterleitung, ohne den Schlüssel weiterzugeben', async () => {
+test('REST-API: NZB-Download folgt der Weiterleitung, ohne den Schlüssel weiterzugeben', async () => {
   const xml = await fetchNzb(tmIx, 'g1');
   assert.match(xml, /<nzb/);
   const got = cdn.seen.at(-1)!;
@@ -90,7 +91,7 @@ test('Treasure-Maps: NZB-Download folgt der Weiterleitung, ohne den Schlüssel w
   await assert.rejects(fetchNzb(tmIx, 'g2'), /Keine NZB-Datei erhalten: Resource not found/);
 });
 
-test('Treasure-Maps: falscher Schlüssel und Limit geben klare Meldungen', async () => {
+test('REST-API: falscher Schlüssel und Limit geben klare Meldungen', async () => {
   const bad = normalizeIndexer({ id: 'bad', type: 'treasuremaps', url: tm.url, apiKey: 'falsch' });
   const r = await searchIndexers([bad], { q: 'Linux ISO' });
   assert.equal(r.items.length, 0);
@@ -106,7 +107,7 @@ test('Treasure-Maps: falscher Schlüssel und Limit geben klare Meldungen', async
   } finally { rateLimited = false; }
 });
 
-test('Treasure-Maps: Kategorien (ohne Schlüssel, zwischengespeichert)', async () => {
+test('REST-API: Kategorien (ohne Schlüssel, zwischengespeichert)', async () => {
   const before = tm.seen.length;
   const c1 = await indexerCategories(tmIx);
   const c2 = await indexerCategories(tmIx);
@@ -179,7 +180,7 @@ test('HTTP-API: Suche über NeoBinz und „Laden“ legt den Job an – Download
     assert.equal(r.items.length, 3);
     assert.ok(r.items.every((x: any) => x.downloadUrl === null), 'keine Download-Links (mit Schlüssel) an die Oberfläche');
     assert.ok(!JSON.stringify(r).includes('nzkey'));
-    // Treasure-Maps-Treffer laden (pausiert, damit nichts heruntergeladen wird)
+    // REST-Treffer laden (pausiert, damit nichts heruntergeladen wird)
     const g = await (await fetch(`${base}/api/search/grab`, { method: 'POST', headers: H, body: JSON.stringify({ indexerId: 'tm', guid: 'g1', title: 'Linux.Mint.22.x64-GRP', paused: true }) })).json();
     assert.ok(g.id);
     // Newznab-Treffer: Link mit Schlüssel kommt aus dem Dienst, nicht vom Aufrufer
@@ -198,7 +199,7 @@ test('HTTP-API: Suche über NeoBinz und „Laden“ legt den Job an – Download
   }
 });
 
-test('Treasure-Maps: leitet der Indexer die Suche um, bekommt das fremde Ziel den Schlüssel nicht', async () => {
+test('REST-API: leitet der Indexer die Suche um, bekommt das fremde Ziel den Schlüssel nicht', async () => {
   const fremd = await listen((req, res) => json(res, 200, { pagination: { total: 0 }, items: [] }));
   const umleiter = await listen((req, res) => { res.writeHead(302, { Location: `${fremd.url}/api/v1/search?q=x` }); res.end(); });
   const ix = normalizeIndexer({ id: 'u', type: 'treasuremaps', url: umleiter.url, apiKey: KEY });
@@ -210,7 +211,7 @@ test('Treasure-Maps: leitet der Indexer die Suche um, bekommt das fremde Ziel de
 });
 
 test('Adresse mit /api am Ende, Sortierung über mehrere Indexer, kaputte XML-Zeichen, CDATA', async () => {
-  assert.equal(tmBase('https://treasure-maps.com/api'), 'https://treasure-maps.com/api/v1');
+  assert.equal(tmBase('https://indexer.example/api'), 'https://indexer.example/api/v1');
   const { sortItems } = await import('../src/indexer.ts');
   const items = [{ title: 'b', sizeBytes: 1, grabs: 5 }, { title: 'a', sizeBytes: 3, grabs: 1 }, { title: 'c', sizeBytes: 2, grabs: 9 }] as any[];
   sortItems(items, 'size_desc'); assert.deepEqual(items.map((x) => x.title), ['a', 'c', 'b']);

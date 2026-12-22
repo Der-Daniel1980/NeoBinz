@@ -1,4 +1,4 @@
-// Indexer-Suche: Treasure-Maps (REST-API v1) und allgemeine Newznab-Indexer (wie bei Radarr/Sonarr).
+// Indexer-Suche: REST-API v1 und allgemeine Newznab-Indexer (wie bei Radarr/Sonarr).
 // Der API-Schlüssel verlässt NeoBinz nur in Richtung des eingetragenen Indexers.
 
 import type { IndexerConfig } from './types.ts';
@@ -55,9 +55,9 @@ const SORTS = new Set(['posted_desc', 'posted_asc', 'size_desc', 'size_asc', 'na
 
 function trimSlash(u: string): string { return u.trim().replace(/\/+$/, ''); }
 
-/** Basis-URL der Treasure-Maps-REST-API, egal ob „https://treasure-maps.com“ oder „…/api/v1“ eingetragen ist. */
+/** Basis-URL der REST-API v1, egal ob „https://indexer.example“ oder „…/api/v1“ eingetragen ist. */
 export function tmBase(url: string): string {
-  const u = trimSlash(url || 'https://treasure-maps.com');
+  const u = trimSlash(url);
   if (/\/api\/v\d+$/i.test(u)) return u;
   return `${u.replace(/\/api$/i, '')}/api/v1`;
 }
@@ -122,13 +122,13 @@ async function tmError(res: Response, key: string): Promise<IndexerError> {
 const num = (v: unknown): number | null => { const n = Number(v); return v === null || v === undefined || v === '' || !Number.isFinite(n) ? null : n; };
 const ts = (v: unknown): number | null => { if (!v) return null; const t = Date.parse(String(v)); return Number.isFinite(t) ? t : null; };
 
-// ---------------------------------------------------------------- Treasure-Maps
+// ---------------------------------------------------------------- REST-API
 
 export function mapTmItem(ix: IndexerConfig, r: any): SearchItem | null {
   if (!r || typeof r.guid !== 'string' || !r.guid || typeof r.title !== 'string') return null;
   const pw = num(r.password);
   return {
-    indexerId: ix.id, indexer: ix.name || 'Treasure-Maps',
+    indexerId: ix.id, indexer: ix.name || 'Indexer',
     guid: r.guid, title: r.title,
     sizeBytes: num(r.size) ?? 0,
     category: typeof r.category?.name === 'string' ? r.category.name : null,

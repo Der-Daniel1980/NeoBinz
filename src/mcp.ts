@@ -107,7 +107,7 @@ export function makeTools(api: Client): Tool[] {
     {
       name: 'search',
       title: 'Indexer durchsuchen',
-      description: 'Sucht über die in NeoBinz eingerichteten Indexer (z. B. Treasure-Maps, Newznab) nach Releases. Liefert eine nummerierte Liste mit Größe, Alter, Kategorie und Hinweisen (Passwort, schon in der Warteschlange, schon geladen). Mit „download“ und der Nummer wird ein Treffer geladen.',
+      description: 'Sucht über die in NeoBinz eingerichteten Indexer (z. B. Newznab) nach Releases. Liefert eine nummerierte Liste mit Größe, Alter, Kategorie und Hinweisen (Passwort, schon in der Warteschlange, schon geladen). Mit „download“ und der Nummer wird ein Treffer geladen.',
       inputSchema: {
         type: 'object',
         properties: {

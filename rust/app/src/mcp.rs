@@ -209,7 +209,7 @@ impl Tools {
         let sorts = ["posted_desc", "posted_asc", "size_desc", "size_asc", "name_asc", "name_desc", "stats_desc", "files_desc"];
         json!([
             { "name": "search", "title": "Indexer durchsuchen",
-              "description": "Sucht über die in NeoBinz eingerichteten Indexer (z. B. Treasure-Maps, Newznab) nach Releases. Liefert eine nummerierte Liste mit Größe, Alter, Kategorie und Hinweisen (Passwort, schon in der Warteschlange, schon geladen). Mit „download“ und der Nummer wird ein Treffer geladen.",
+              "description": "Sucht über die in NeoBinz eingerichteten Indexer (z. B. Newznab) nach Releases. Liefert eine nummerierte Liste mit Größe, Alter, Kategorie und Hinweisen (Passwort, schon in der Warteschlange, schon geladen). Mit „download“ und der Nummer wird ein Treffer geladen.",
               "inputSchema": { "type": "object", "properties": {
                   "query": { "type": "string", "description": "Suchbegriff" },
                   "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Anzahl Treffer (Standard 25)" },

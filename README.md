@@ -96,14 +96,14 @@ Deinstallieren von NeoBinz wiederhergestellt.
 Manuell: in der NZB-Monkey-Konfiguration unter `[SABNZBD]` `host = "127.0.0.1"`, `port = 6790`,
 `nzbkey = "<API-Key aus NeoBinz-Einstellungen>"`, `compression = "none"`.
 
-## Suche über Indexer (Treasure-Maps, Newznab)
+## Suche über Indexer (Newznab, REST-API)
 
 Im Tab **Suche** lässt sich direkt in NeoBinz nach Releases suchen; **Laden** holt die NZB und legt den Download an (⏸ = pausiert hinzufügen).
 
-1. **Einstellungen → Indexer → „+ Treasure-Maps hinzufügen“**
-2. Den API-Schlüssel aus dem Treasure-Maps-Profil eintragen, **Verbindung testen** (zeigt auch die Tageslimits), **Speichern**.
+1. **Einstellungen → Indexer → „+ Indexer hinzufügen“**
+2. Name, Adresse und API-Schlüssel aus dem Profil beim Indexer eintragen, **Verbindung testen**, **Speichern**.
 
-Weitere Indexer mit Newznab-Schnittstelle (wie in Radarr/Sonarr) gehen über „Anderer Indexer (Newznab)“. Bei mehreren Indexern wird in allen gleichzeitig gesucht. Der API-Schlüssel wird nur an den eingetragenen Indexer geschickt – nicht an Weiterleitungsziele und nicht an die Oberfläche.
+Unter **Art** ist *Newznab* voreingestellt, die Schnittstelle, die auch Radarr/Sonarr nutzen. Für Indexer mit eigener REST-API (`…/api/v1`) dort *REST-API (v1)* wählen; der Test zeigt dann auch die Tageslimits. Bei mehreren Indexern wird in allen gleichzeitig gesucht. Der API-Schlüssel wird nur an den eingetragenen Indexer geschickt – nicht an Weiterleitungsziele und nicht an die Oberfläche.
 
 ## Speicherplatz
 

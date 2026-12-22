@@ -49,6 +49,9 @@ umask 022
 # Programmdateien (par2/7-Zip kommen unter Linux aus den Paketquellen, die Windows-.exe bleiben draußen)
 for d in src ui bin docs; do cp -R "$ROOT/$d" "$APPROOT/app/$d"; done
 cp "$ROOT/package.json" "$ROOT/README.md" "$APPROOT/app/"
+mkdir -p "$APPROOT/licenses"
+cp "$ROOT/LICENSE" "$APPROOT/licenses/LICENSE.txt"
+cp "$ROOT/THIRD-PARTY-LICENSES.md" "$APPROOT/licenses/"
 cp "$ROOT/build/icon/icon-256.png" "$APPROOT/neobinz.png"
 # Rechte vereinheitlichen (Dateien von Windows-Laufwerken kommen sonst als 777 an)
 find "$APPROOT" -type d -exec chmod 755 {} +
@@ -105,6 +108,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
            "$DEB/usr/share/icons/hicolor/scalable/apps"
   cp -R "$APPROOT" "$DEB/opt/neobinz"
   ln -s /opt/neobinz/neobinz "$DEB/usr/bin/neobinz"
+  mkdir -p "$DEB/usr/share/doc/neobinz"
+  { cat "$ROOT/LICENSE"; printf '\nFremde Bestandteile: /opt/neobinz/licenses\n'; } > "$DEB/usr/share/doc/neobinz/copyright"
   desktop_file /usr/bin/neobinz > "$DEB/usr/share/applications/neobinz.desktop"
   printf '%s\n' "$MIME_XML" > "$DEB/usr/share/mime/packages/neobinz.xml"
   cp "$ROOT/ui/icon.svg" "$DEB/usr/share/icons/hicolor/scalable/apps/neobinz.svg"

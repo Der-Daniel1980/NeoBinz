@@ -1,4 +1,4 @@
-//! Indexer-Suche: Treasure-Maps (REST v1) und Newznab, gegen lokale Fake-Server (Port von tests/indexer.test.ts).
+//! Indexer-Suche: REST-API v1 und Newznab, gegen lokale Fake-Server (Port von tests/indexer.test.ts).
 use nb_core::config::normalize_indexer;
 use nb_core::IndexerConfig;
 use nb_indexer::*;
@@ -121,7 +121,7 @@ async fn listen(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Fak
     Fake { url, seen }
 }
 
-// ---------------------------------------------------------------- Treasure-Maps-Fake
+// ---------------------------------------------------------------- REST-API-Fake
 
 async fn cdn() -> Fake {
     listen(|_| reply(200, "application/x-nzb", NZB_XML)).await
@@ -154,7 +154,7 @@ async fn tm_server(cdn_url: String, rate_limited: Arc<AtomicBool>) -> Fake {
                     json!({
                         "meta": {}, "pagination": { "limit": 100, "offset": 0, "total": 2 }, "user": {},
                         "items": [
-                            { "guid": "g1", "title": "Linux.Mint.22.x64-GRP", "category": { "id": 4020, "name": "PC > ISO" }, "size": 2_900_000_000u64, "files": 40, "grabs": 12, "comments": 1, "password": 0, "posted_at": "2026-12-01T10:00:00Z", "usenet_at": "2026-12-01T09:00:00Z", "links": { "details": "https://treasure-maps.com/details/g1", "download": "x" } },
+                            { "guid": "g1", "title": "Linux.Mint.22.x64-GRP", "category": { "id": 4020, "name": "PC > ISO" }, "size": 2_900_000_000u64, "files": 40, "grabs": 12, "comments": 1, "password": 0, "posted_at": "2026-12-01T10:00:00Z", "usenet_at": "2026-12-01T09:00:00Z", "links": { "details": "https://indexer.example/details/g1", "download": "x" } },
                             { "guid": "g2", "title": "Geschuetzt.Release-GRP", "category": { "id": 4020, "name": "PC > ISO" }, "size": 100, "files": 1, "comments": 0, "password": 2, "posted_at": "2026-12-02T10:00:00Z", "usenet_at": "2026-12-02T10:00:00Z", "links": {} },
                             { "title": "ohne guid wird ignoriert" }
                         ]
@@ -202,10 +202,10 @@ fn date_ms(s: &str) -> i64 {
 
 #[test]
 fn basis_url_wird_ergaenzt_newznab_endpunkt_ebenso() {
-    assert_eq!(tm_base("https://treasure-maps.com/"), "https://treasure-maps.com/api/v1");
-    assert_eq!(tm_base("https://treasure-maps.com/api/v1"), "https://treasure-maps.com/api/v1");
+    assert_eq!(tm_base("https://indexer.example/"), "https://indexer.example/api/v1");
+    assert_eq!(tm_base("https://indexer.example/api/v1"), "https://indexer.example/api/v1");
     assert_eq!(nz_base("https://idx.example"), "https://idx.example/api");
-    assert_eq!(indexer(json!({ "type": "treasuremaps" })).url, "https://treasure-maps.com");
+    assert_eq!(indexer(json!({ "type": "treasuremaps" })).url, "", "keine voreingestellte Adresse");
     assert_eq!(indexer(json!({ "url": "idx.example", "type": "newznab" })).url, "https://idx.example");
 }
 
@@ -374,7 +374,7 @@ async fn newznab_suche_und_nzb_download_ueber_den_dienst() {
     assert!(xml.contains("<nzb"));
     let g = nz.last();
     assert_eq!((g.path(), g.param("t").as_deref(), g.param("id").as_deref()), ("/api", Some("get"), Some("nz1")));
-    // kaputter Treasure-Maps-Treffer → Fehler
+    // kaputter REST-Treffer → Fehler
     assert!(fetch_nzb(&t.ix, "g2", None).await.is_err());
     // abgeschalteter Indexer
     let mut off = nzix.clone();
@@ -422,7 +422,7 @@ async fn zu_viele_weiterleitungen_und_fehlerseiten_ohne_schluessel() {
 
 #[test]
 fn adresse_mit_api_sortierung_kaputte_xml_zeichen_cdata() {
-    assert_eq!(tm_base("https://treasure-maps.com/api"), "https://treasure-maps.com/api/v1");
+    assert_eq!(tm_base("https://indexer.example/api"), "https://indexer.example/api/v1");
     let mk = |title: &str, size: i64, grabs: i64| SearchItem {
         indexer_id: "i".into(),
         indexer: "I".into(),
