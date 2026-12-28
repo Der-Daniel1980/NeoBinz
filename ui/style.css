@@ -1,5 +1,5 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --bg: #f4f6fa;
   --surface: #ffffff;
   --surface-2: #eef1f7;
@@ -21,26 +21,26 @@
   --font: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #12151c;
-    --surface: #1b2029;
-    --surface-2: #232a36;
-    --border: #2f3746;
-    --text: #e8ecf4;
-    --muted: #9aa5b8;
-    --accent: #6c9bff;
-    --accent-text: #0c1426;
-    --accent-soft: #22304f;
-    --ok: #4cd08c;
-    --ok-soft: #173326;
-    --warn: #f0b24a;
-    --warn-soft: #3b2e14;
-    --err: #ff7480;
-    --err-soft: #3d1c21;
-    --info-soft: #22304f;
-    --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 14px rgba(0, 0, 0, .25);
-  }
+/* dunkles Design: theme.js setzt data-theme nach Einstellung bzw. System */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #12151c;
+  --surface: #1b2029;
+  --surface-2: #232a36;
+  --border: #2f3746;
+  --text: #e8ecf4;
+  --muted: #9aa5b8;
+  --accent: #6c9bff;
+  --accent-text: #0c1426;
+  --accent-soft: #22304f;
+  --ok: #4cd08c;
+  --ok-soft: #173326;
+  --warn: #f0b24a;
+  --warn-soft: #3b2e14;
+  --err: #ff7480;
+  --err-soft: #3d1c21;
+  --info-soft: #22304f;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 14px rgba(0, 0, 0, .25);
 }
 
 * { box-sizing: border-box; }
@@ -318,7 +318,10 @@ dialog::backdrop { background: rgba(10, 14, 22, .5); }
 }
 
 /* Beenden-Knopf & Abschlussbildschirm */
-.quit-btn { margin-left: auto; }
+.theme-btn { margin-left: auto; }
+.theme-btn svg { display: block; }
+:root[data-theme="dark"] .ic-moon, :root:not([data-theme="dark"]) .ic-sun { display: none; }
+.quit-btn { margin-left: -.9rem; }
 .quit-screen { display: grid; place-items: center; min-height: 100vh; font-size: 1.1rem; padding: 2rem; text-align: center; }
 .notices:empty { display: none; }
 .notices { display: grid; gap: .5rem; margin-bottom: 1rem; }
@@ -352,7 +355,7 @@ dialog::backdrop { background: rgba(10, 14, 22, .5); }
 .searchbar input[type=search] { flex: 1 1 18rem; min-width: 12rem; font-size: 1rem; padding: .6rem .8rem; }
 .searchbar select { max-width: 15rem; }
 .search-info { margin: .6rem .2rem; min-height: 1.2rem; }
-.search-info.err { color: var(--danger, #c0392b); }
+.search-info.err { color: var(--err); }
 .sr { display: grid; grid-template-columns: 1fr auto; gap: .3rem 1rem; align-items: center; padding: .7rem .9rem; }
 .sr-title { font-weight: 600; word-break: break-all; }
 .sr-meta { display: flex; flex-wrap: wrap; gap: .25rem .9rem; font-size: .86rem; color: var(--muted, #6b7280); grid-column: 1; }

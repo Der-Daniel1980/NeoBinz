@@ -84,7 +84,7 @@ pub fn pick_settings(cfg: &Config, stats: Option<&Value>, sections: &[&str], sec
         let u = &c["ui"];
         out.insert(
             "ui".into(),
-            json!({ "language": u["language"], "host": u["host"], "port": u["port"], "openWindow": u["openWindow"],
+            json!({ "language": u["language"], "theme": u["theme"], "host": u["host"], "port": u["port"], "openWindow": u["openWindow"],
                     "apiKey": if secrets { u["apiKey"].clone() } else { json!("") } }),
         );
     }
@@ -356,7 +356,7 @@ pub fn apply_import(cur: &Config, file: &Value, password: &str, wanted: &Value, 
         notes.push("Werkzeuge übernommen".into());
     }
     if has("ui") && st["ui"].is_object() {
-        for k in ["language", "host", "port", "openWindow"] {
+        for k in ["language", "theme", "host", "port", "openWindow"] {
             if !st["ui"][k].is_null() {
                 base["ui"][k] = st["ui"][k].clone();
             }
@@ -455,6 +455,14 @@ mod tests {
         // Dateien vor 0.8.0 kennen die Quellen nicht
         f["content"]["settings"].as_object_mut().unwrap().remove("nzblnk");
         assert_eq!(import(&f, "indexers"), default_config().nzblnk);
+    }
+
+    #[test]
+    fn theme_travels_with_the_interface_settings() {
+        let mut src = cfg();
+        src.ui.theme = "dark".into();
+        let f = export_settings(&src, None, &json!(["ui"]), false, "", "0.9.0", "t").unwrap();
+        assert_eq!(apply_import(&default_config(), &f, "", &json!(["ui"]), &FsCheck::default()).unwrap().config.ui.theme, "dark");
     }
 
     #[test]

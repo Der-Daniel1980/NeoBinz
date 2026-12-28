@@ -81,6 +81,45 @@ pub fn tidy_window_profile(profile: &Path) -> usize {
     n
 }
 
+/// Stellt das Fensterprofil auf das gewählte Design ein ("auto" | "light" | "dark"), solange kein Fenster offen ist.
+/// Edge und Chrome beachten bei `--app`-Fenstern die `theme-color` der Seite nicht: Titelleiste und Fensterknöpfe
+/// richten sich nur nach dem Profil. Gibt zurück, ob etwas geändert wurde.
+pub fn set_profile_theme(profile: &Path, theme: &str) -> bool {
+    if profile_in_use(profile) {
+        return false;
+    }
+    let file = profile.join("Default").join("Preferences");
+    let mut prefs = match std::fs::read_to_string(&file) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) if v.is_object() => v,
+            _ => return false, // unbekannter Inhalt: dem Browser überlassen
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return false,
+    };
+    let scheme = match theme {
+        "light" => 1,
+        "dark" => 2,
+        _ => 0,
+    };
+    let mut changed = false;
+    // color_scheme2 ist der neuere Name (Chrome gleicht ihn zwischen Geräten ab)
+    for key in ["color_scheme", "color_scheme2"] {
+        let cur = prefs["browser"]["theme"][key].as_i64().unwrap_or(0);
+        if cur != scheme {
+            if !prefs["browser"].is_object() {
+                prefs["browser"] = serde_json::json!({});
+            }
+            if !prefs["browser"]["theme"].is_object() {
+                prefs["browser"]["theme"] = serde_json::json!({});
+            }
+            prefs["browser"]["theme"][key] = scheme.into();
+            changed = true;
+        }
+    }
+    changed && nb_core::config::write_text_atomic(&file, &prefs.to_string()).is_ok()
+}
+
 /// Browser für das App-Fenster: Programm und das Browserprofil, das es benutzen soll.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowBrowser {
@@ -139,7 +178,7 @@ pub fn find_unix_browser(
 
 /// Öffnet die Oberfläche als App-Fenster (Edge/Chrome/Chromium/Brave, unter Linux auch als Flatpak),
 /// sonst im Standardbrowser.
-pub fn open_window(url: &str, profile: &Path) {
+pub fn open_window(url: &str, profile: &Path, theme: &str) {
     #[cfg(windows)]
     let found = {
         let mut candidates: Vec<PathBuf> = vec![];
@@ -166,6 +205,7 @@ pub fn open_window(url: &str, profile: &Path) {
         Some(b) => {
             let _ = std::fs::create_dir_all(&b.profile);
             tidy_window_profile(&b.profile);
+            set_profile_theme(&b.profile, theme);
             spawn_detached(&b.exe, &window_args(&app_url, &b.profile))
         }
         None if cfg!(windows) => spawn_detached("cmd.exe", &["/c".into(), "start".into(), String::new(), url.to_string()]),
@@ -365,7 +405,34 @@ mod window_profile_tests {
         #[cfg(not(windows))]
         std::os::unix::fs::symlink("host-123", d.path().join("SingletonLock")).unwrap();
         assert_eq!(tidy_window_profile(d.path()), 0);
+        assert!(!set_profile_theme(d.path(), "dark"));
         assert!(d.path().join("component_crx_cache/a/big.crx").is_file());
+    }
+
+    #[test]
+    fn title_bar_follows_the_theme() {
+        let d = profile();
+        let file = d.path().join("Default/Preferences");
+        let scheme = || {
+            let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            (v["browser"]["theme"]["color_scheme"].as_i64(), v["browser"]["theme"]["color_scheme2"].as_i64(), v["browser"]["x"].as_i64())
+        };
+        fs::write(&file, r#"{"browser":{"x":7}}"#).unwrap();
+        assert!(!set_profile_theme(d.path(), "auto"), "nichts zu tun");
+        assert!(set_profile_theme(d.path(), "dark"));
+        assert_eq!(scheme(), (Some(2), Some(2), Some(7)), "andere Einstellungen bleiben");
+        assert!(!set_profile_theme(d.path(), "dark"));
+        assert!(set_profile_theme(d.path(), "light"));
+        assert_eq!(scheme().0, Some(1));
+        assert!(set_profile_theme(d.path(), "auto"));
+        assert_eq!(scheme().0, Some(0));
+        // beschädigte Datei bleibt unangetastet, fehlende wird angelegt
+        fs::write(&file, "{kaputt").unwrap();
+        assert!(!set_profile_theme(d.path(), "dark"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{kaputt");
+        fs::remove_dir_all(d.path().join("Default")).unwrap();
+        assert!(set_profile_theme(d.path(), "dark"));
+        assert_eq!(scheme().0, Some(2));
     }
 
     #[test]

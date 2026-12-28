@@ -71,6 +71,7 @@ pub fn default_config() -> Config {
         nzblnk: NzblnkConfig::default(),
         ui: UiConfig {
             language: "de".into(),
+            theme: "auto".into(),
             host: "127.0.0.1".into(),
             port: 6790,
             api_key: random_hex(16),
@@ -241,6 +242,10 @@ pub fn normalize_config(input: &Value, base: &Config) -> Config {
                 Some("de") => "de".into(),
                 _ => base.ui.language.clone(),
             },
+            theme: match ui.get("theme").and_then(Value::as_str) {
+                Some(t @ ("auto" | "light" | "dark")) => t.into(),
+                _ => base.ui.theme.clone(),
+            },
             host: non_empty(s_or(ui.get("host"), &base.ui.host), "127.0.0.1"),
             port: clamp_int(ui.get("port"), 1, 65535, base.ui.port as i64) as u16,
             api_key: match ui.get("apiKey").and_then(Value::as_str) {
@@ -299,6 +304,18 @@ pub fn load_config() -> Config {
 static WRITE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// tmp-Dateien, die sich nach einem Fehler nicht löschen ließen (z. B. Ordner gerade schreibgeschützt)
+static TMP_LEFT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Nach einem Schreibversuch: bei Fehlern die tmp-Datei löschen, nach einem Erfolg liegen gebliebene nachholen.
+fn finish_tmp(tmp: &Path, ok: bool) {
+    let mut left = TMP_LEFT.lock().unwrap();
+    if !ok {
+        left.push(tmp.to_path_buf());
+    }
+    left.retain(|p| std::fs::remove_file(p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
+}
+
 /// Atomar schreiben (tmp + rename), vorherige Version als .bak behalten.
 /// Schreibvorgänge auf dieselbe Datei laufen nacheinander.
 pub fn write_json_atomic<T: serde::Serialize + ?Sized>(p: &Path, data: &T) -> std::io::Result<()> {
@@ -344,9 +361,7 @@ pub fn write_text_atomic(p: &Path, text: &str) -> std::io::Result<()> {
         }
         Ok(())
     })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    finish_tmp(&tmp, res.is_ok());
     res
 }
 
@@ -368,9 +383,7 @@ pub fn write_file_durable(p: &Path, data: &[u8]) -> std::io::Result<()> {
         sync_dir(dir);
         Ok(())
     })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    finish_tmp(&tmp, res.is_ok());
     res
 }
 
@@ -439,6 +452,31 @@ mod tests {
         assert_eq!(c.ui.port, 65535);
         assert_eq!(c.ui.api_key, base.ui.api_key);
         assert!(!c.post.extract && c.post.par2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stuck_tmp_file_is_removed_after_the_next_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        let tmp = d.path().join("history.json.1.2.tmp");
+        std::fs::write(&tmp, "{").unwrap();
+        mode(0o555);
+        finish_tmp(&tmp, false);
+        mode(0o755);
+        write_text_atomic(&d.path().join("queue.json"), "{}").unwrap();
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn theme_defaults_to_system_and_ignores_unknown_values() {
+        let base = default_config();
+        assert_eq!(normalize_config(&json!({"ui":{"language":"en"}}), &base).ui.theme, "auto");
+        let dark = normalize_config(&json!({"ui":{"theme":"dark"}}), &base);
+        assert_eq!(dark.ui.theme, "dark");
+        assert_eq!(Config { ui: base.ui.clone(), ..dark.clone() }, base, "sonst bleibt alles gleich");
+        assert_eq!(normalize_config(&json!({"ui":{"theme":"rosa"}}), &dark).ui.theme, "dark");
     }
 
     #[test]

@@ -12,6 +12,7 @@ Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux**, inspiriert
 - Moderne TLS-Verbindung (rustls).
 - **NZB-Links (`nzblnk:`)** direkt im Programm: NeoBinz sucht die passende NZB selbst, ein extra NZB-Monkey ist nicht nötig.
 - SABnzbd-kompatible Schnittstelle für andere Programme.
+- **Helles und dunkles Design:** wie das System oder fest gewählt – Knopf oben rechts oder *Einstellungen → Oberfläche*.
 
 NeoBinz ist ein **Rust-Programm**: eine einzige ausführbare Datei, schneller Start, wenig Speicher.
 

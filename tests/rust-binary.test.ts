@@ -346,6 +346,20 @@ test('HTTP: CSRF-Schutz, Host-Prüfung, Geheimnisse maskiert und SABnzbd-API', {
   } finally { await stopApp(app); }
 });
 
+test('0.9.0: Design lässt sich allein umschalten, Server und Passwort bleiben', { skip }, async () => {
+  const app = await startApp('design', [{ port: 1, priority: 0 }], (c) => { delete c.ui.theme; c.servers[0].password = 'test-pw'; });
+  try {
+    const before = await api(app, 'GET', '/api/config');
+    assert.equal(before.ui.theme, 'auto', 'Konfiguration vor 0.9.0: wie das System');
+    const after = await api(app, 'PUT', '/api/config', { ui: { theme: 'dark' } });
+    assert.deepEqual(after, { ...before, ui: { ...before.ui, theme: 'dark' } });
+    const saved = JSON.parse(readFileSync(join(app.data, 'config.json'), 'utf8'));
+    assert.deepEqual([saved.ui.theme, saved.servers[0].password], ['dark', 'test-pw']);
+    const js = await fetch(`${app.base}/theme.js`);
+    assert.match(js.headers.get('content-type') ?? '', /javascript/);
+  } finally { await stopApp(app); }
+});
+
 test('Einzelinstanz: zweiter Start übergibt die NZB und beendet sich', { skip }, async () => {
   const rel = makeTestRelease([{ name: 'x.bin', data: randomBytes(20_000) }], { segmentSize: 100_000 });
   const app = await startApp('s', []);
@@ -880,7 +894,8 @@ test('BUG-002: Datenordner kurz schreibgeschützt → Pause landet trotzdem in q
     const log = await logLines(app);
     assert.equal(log.filter((l) => l.startsWith('error Speichern fehlgeschlagen')).length, 1, 'nur der erste Fehler');
     assert.ok(log.some((l) => /^info Speichern wieder möglich \(nach \d+ Fehlversuchen\)$/.test(l)), log.join('\n'));
-    assert.deepEqual(readdirSync(app.data).filter((n) => n.endsWith('.tmp')), [], 'keine tmp-Reste');
+    // 0.9.0: beim Sperren angefangene tmp-Dateien (auch history.json) verschwinden nach dem nächsten Speichern
+    await waitFor('keine tmp-Reste', async () => !readdirSync(app.data).some((n) => n.endsWith('.tmp')), 5_000, app);
     const saved = JSON.parse(readFileSync(q, 'utf8'));
     assert.ok(Array.isArray(saved.serverIds), 'queue.json enthält serverIds');
   } finally { await stopApp(app); }

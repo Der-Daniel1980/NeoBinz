@@ -117,7 +117,7 @@ async fn hand_over(cfg: &Config, files: &[PathBuf], link: Option<&str>, no_windo
                 let _ = c.post(format!("{}/api/focus", base_url(cfg))).header("X-NeoBinz", "1").send().await;
             }
         }
-        _ => platform::open_window(&base_url(cfg), &data_dir().join("fenster")),
+        _ => platform::open_window(&base_url(cfg), &data_dir().join("fenster"), &cfg.ui.theme),
     }
 }
 
@@ -357,7 +357,7 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
         std::thread::spawn(move || link_failed(&e.msg, no_window));
     }
     if !no_window && cfg.ui.open_window {
-        platform::open_window(&url, &data_dir().join("fenster"));
+        platform::open_window(&url, &data_dir().join("fenster"), &cfg.ui.theme);
     }
 
     let stop = ctx.clone();

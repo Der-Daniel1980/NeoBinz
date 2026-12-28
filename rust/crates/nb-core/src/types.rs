@@ -87,11 +87,18 @@ pub struct ToolPaths {
     pub unrar: String,
 }
 
+fn default_theme() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiConfig {
     /// "de" | "en"
     pub language: String,
+    /// "auto" (wie das System) | "light" | "dark"
+    #[serde(default = "default_theme")]
+    pub theme: String,
     pub host: String,
     pub port: u16,
     /// für die SABnzbd-kompatible API (NZB-Monkey)

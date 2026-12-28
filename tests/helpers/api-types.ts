@@ -41,6 +41,7 @@ export interface ToolPaths {
 
 export interface UiConfig {
   language: 'de' | 'en';
+  theme: 'auto' | 'light' | 'dark'; // auto = wie das System
   host: string;      // Standard 127.0.0.1
   port: number;      // Standard 6790
   apiKey: string;    // für SABnzbd-kompatible API (andere Programme)

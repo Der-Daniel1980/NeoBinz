@@ -939,6 +939,10 @@ function renderSettings(force) {
   langSel.value = ui.language === 'en' ? 'en' : 'de';
   langSel.addEventListener('change', () => { ui.language = langSel.value; markDirty(); setLang(ui.language); applyLanguage(true); });
 
+  const themeSel = h('select', { id: 'themeSel' }, h('option', { value: 'auto' }, t('ui.themeAuto')), h('option', { value: 'light' }, t('ui.themeLight')), h('option', { value: 'dark' }, t('ui.themeDark')));
+  themeSel.value = ui.theme || 'auto';
+  themeSel.addEventListener('change', () => { ui.theme = themeSel.value; markDirty(); nbTheme.set(ui.theme); });
+
   const rescan = h('button', { class: 'btn', type: 'button', onclick: async () => {
     rescan.disabled = true;
     if (S.dirty) { const ok = await saveConfig(true); if (!ok) { rescan.disabled = false; return; } }
@@ -1010,7 +1014,8 @@ function renderSettings(force) {
         field('Port', h('div', { class: 'inline' }, h('input', { type: 'text', value: String(ui.port ?? ''), readonly: true }), copyBtn(ui.port))),
         field('API-Key', h('div', { class: 'inline' }, h('input', { type: 'text', value: ui.apiKey || '', readonly: true }), copyBtn(ui.apiKey || '')))))),
     section('ui', t('set.ui'), '',
-      h('div', { class: 'grid' }, field(t('ui.language'), langSel), field(t('ui.port'), bindInput(ui, 'port', { type: 'number', int: true, min: 1, max: 65535 }))),
+      h('div', { class: 'grid' }, field(t('ui.theme'), themeSel), field(t('ui.language'), langSel), field(t('ui.port'), bindInput(ui, 'port', { type: 'number', int: true, min: 1, max: 65535 }))),
+      h('p', { class: 'hint' }, t('ui.themeBar')),
       bindCheck(ui, 'openWindow', t('ui.openWindow')),
       h('p', { class: 'hint' }, t('ui.portHint'))),
     section('transfer', t('tr.title'), t('tr.hint'),
@@ -1249,7 +1254,7 @@ async function importSettingsDialog() {
     if (!r) return;
     if (r.config?.servers) {
       S.config = r.config; S.draft = clone(r.config); markDirty(false);
-      setLang(S.config.ui?.language); applyLanguage(true);
+      setLang(S.config.ui?.language); nbTheme.set(S.config.ui?.theme); applyLanguage(true);
     }
     renderSettings(true);
     toast([t('tr.imported'), ...(r.notes || [])].join('\n'), 'ok', 12_000);
@@ -1288,7 +1293,7 @@ async function saveConfig(silent) {
     S.config = r && r.servers ? r : out;
     S.draft = clone(S.config);
     markDirty(false);
-    setLang(S.config.ui?.language);
+    setLang(S.config.ui?.language); nbTheme.set(S.config.ui?.theme);
     applyLanguage(true);
     if (!silent) toast(t('settings.saved'), 'ok');
     return true;
@@ -1304,6 +1309,7 @@ async function loadConfig() {
     S.config = c;
     if (!S.dirty) { S.draft = clone(c); }
     setLang(c.ui?.language);
+    nbTheme.set(S.dirty ? S.draft.ui.theme : c.ui?.theme);
     applyLanguage(true);
   }
   const mcp = await act('GET', '/api/integration/mcp');
@@ -1311,8 +1317,27 @@ async function loadConfig() {
 }
 
 // ---------------------------------------------------------------- Sprache anwenden
+// Umschalter in der Kopfzeile: wechselt sofort und speichert nur das Design, offene Änderungen in den Einstellungen bleiben offen
+const nbTheme = window.nbTheme;
+/** App-Fenster: Die Titelleiste folgt dem Browserprofil (= prefers-color-scheme) und wechselt erst beim nächsten Öffnen. */
+const titleBarDiffers = (theme) => new URLSearchParams(location.search).get('app') === '1' && matchMedia('(prefers-color-scheme: dark)').matches !== (theme === 'dark');
+function renderThemeBtn() {
+  const b = $('#themeBtn');
+  const label = t(nbTheme.current() === 'dark' ? 'app.toLight' : 'app.toDark');
+  b.title = label; b.setAttribute('aria-label', label);
+}
+document.addEventListener('nb-theme', renderThemeBtn);
+$('#themeBtn').addEventListener('click', async () => {
+  const theme = nbTheme.current() === 'dark' ? 'light' : 'dark';
+  nbTheme.set(theme);
+  for (const c of [S.config, S.draft]) if (c?.ui) c.ui.theme = theme;
+  const sel = $('#themeSel'); if (sel) sel.value = theme;
+  if (await act('PUT', '/api/config', { ui: { theme } }) && titleBarDiffers(theme)) toast(t('ui.themeBar'));
+});
+
 function applyLanguage(rebuild) {
   document.documentElement.lang = getLang();
+  renderThemeBtn();
   applyStatic(document);
   $('#dlgCancel').textContent = t('dlg.cancel');
   if (rebuild) {

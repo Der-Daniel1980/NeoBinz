@@ -59,7 +59,7 @@ let config: Config = {
   post: { par2: true, extract: true, deleteArchives: true, deletePar2: true, cleanupAll: false, stripRootFolder: true, script: '' },
   tools: { par2: '', sevenZip: '', unrar: '' },
   nzblnk: { nzbindex: true, nzbking: true, binsearch: true, direct: true },
-  ui: { language: 'de', host: '127.0.0.1', port: 6790, apiKey: 'mockapikey0123456789abcdef', openWindow: true },
+  ui: { language: 'de', theme: 'auto', host: '127.0.0.1', port: 6790, apiKey: 'mockapikey0123456789abcdef', openWindow: true },
 };
 let tools = { par2: 'C:\\tools\\par2.exe' as string | null, sevenZip: 'C:\\Program Files\\7-Zip\\7z.exe' as string | null, unrar: null as string | null };
 let paused = false;
@@ -180,7 +180,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   }
   if (method === 'GET' && p === '/api/log') return send(res, 200, logs);
   if (method === 'GET' && p === '/api/config') return send(res, 200, config);
-  if (method === 'PUT' && p === '/api/config') { config = json(); log('info', 'Konfiguration gespeichert'); return send(res, 200, config); }
+  if (method === 'PUT' && p === '/api/config') { const b = json(); config = { ...config, ...b, ui: { ...config.ui, ...b.ui } }; log('info', 'Konfiguration gespeichert'); return send(res, 200, config); }
   if (method === 'POST' && p === '/api/add') {
     const name = (url.searchParams.get('name') || 'unbenannt.nzb').replace(/\.nzb$/i, '');
     if (body.length === 0) return send(res, 400, { error: 'Leere Datei' });
