@@ -323,6 +323,7 @@ dialog::backdrop { background: rgba(10, 14, 22, .5); }
 :root[data-theme="dark"] .ic-moon, :root:not([data-theme="dark"]) .ic-sun { display: none; }
 .quit-btn { margin-left: -.9rem; }
 .quit-screen { display: grid; place-items: center; min-height: 100vh; font-size: 1.1rem; padding: 2rem; text-align: center; }
+.notice.info { background: var(--info-soft); color: var(--accent); }
 .notices:empty { display: none; }
 .notices { display: grid; gap: .5rem; margin-bottom: 1rem; }
 .notice { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .7rem 1rem; border-radius: 12px; background: var(--warn-soft); color: var(--warn); font-weight: 500; }

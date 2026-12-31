@@ -84,7 +84,7 @@ pub fn pick_settings(cfg: &Config, stats: Option<&Value>, sections: &[&str], sec
         let u = &c["ui"];
         out.insert(
             "ui".into(),
-            json!({ "language": u["language"], "theme": u["theme"], "host": u["host"], "port": u["port"], "openWindow": u["openWindow"],
+            json!({ "language": u["language"], "theme": u["theme"], "host": u["host"], "port": u["port"], "openWindow": u["openWindow"], "autoUpdate": u["autoUpdate"],
                     "apiKey": if secrets { u["apiKey"].clone() } else { json!("") } }),
         );
     }
@@ -356,7 +356,7 @@ pub fn apply_import(cur: &Config, file: &Value, password: &str, wanted: &Value, 
         notes.push("Werkzeuge übernommen".into());
     }
     if has("ui") && st["ui"].is_object() {
-        for k in ["language", "theme", "host", "port", "openWindow"] {
+        for k in ["language", "theme", "host", "port", "openWindow", "autoUpdate"] {
             if !st["ui"][k].is_null() {
                 base["ui"][k] = st["ui"][k].clone();
             }

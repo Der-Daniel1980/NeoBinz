@@ -12,6 +12,7 @@ Moderner, einfacher Usenet-NZB-Downloader für **Windows und Linux**, inspiriert
 - Moderne TLS-Verbindung (rustls).
 - **NZB-Links (`nzblnk:`)** direkt im Programm: NeoBinz sucht die passende NZB selbst, ein extra NZB-Monkey ist nicht nötig.
 - SABnzbd-kompatible Schnittstelle für andere Programme.
+- **Automatische Updates** über die GitHub-Releases, geprüft und mit Rückweg zur alten Version ([mehr](#updates)).
 - **Helles und dunkles Design:** wie das System oder fest gewählt – Knopf oben rechts oder *Einstellungen → Oberfläche*.
 
 NeoBinz ist ein **Rust-Programm**: eine einzige ausführbare Datei, schneller Start, wenig Speicher.
@@ -41,6 +42,22 @@ Unter *Einstellungen → Sichern & Übertragen* lassen sich die Einstellungen al
 - andere Distributionen: `tar xzf neobinz-<Version>-linux-x64.tar.gz && ./neobinz-<Version>-linux-x64/install.sh` (ohne root nach `~/.local`; par2/7-Zip über die Paketverwaltung, `rpm-ostree` oder Homebrew installieren – das Skript nennt den passenden Befehl). Chrome, Chromium, Edge und Brave werden auch als Flatpak für das App-Fenster erkannt.
 
 **Pakete selbst bauen:** Windows: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1` → `dist\NeoBinz-Setup-<Version>.exe`. Linux (auch in WSL): `sh build/linux/build-linux-rust.sh` → `.deb` und `.tar.gz` in `dist/`. Beide bauen über die Rust-Werkzeugkette in WSL (`rust/tools/cargo.sh`, `cargo-win.sh`; Linker zig, glibc ≥ 2.28).
+
+## Updates
+
+NeoBinz fragt kurz nach dem Start und danach höchstens einmal täglich bei GitHub nach einer neuen Version. Übertragen
+werden dabei nur Programmname und Versionsnummer.
+
+- Eine neue Version wird im Hintergrund geladen und gegen `SHA256SUMS` aus demselben Release geprüft. Eingespielt wird sie
+  erst beim **Beenden** oder beim **nächsten Start** – oder sofort mit **Jetzt aktualisieren**, sobald kein Download läuft.
+- Einstellungen, Warteschlange, Verlauf und Downloads bleiben unverändert.
+- Die alte Version bleibt im Ordner `update/alt` des Programmordners liegen. Startet die neue nicht, kehrt NeoBinz von selbst
+  zurück und versucht diese Version nicht noch einmal.
+- Abschalten: *Einstellungen → Updates → Automatisch aktualisieren*. „Jetzt suchen“ geht weiterhin.
+- Selbst aktualisieren sich die Installation mit dem **Windows-Setup** und die mit `install.sh` aus dem **tar.gz**. Beim
+  **.deb** (oder wenn der Programmordner nicht beschreibbar ist) weist NeoBinz nur auf die neue Version hin.
+- Ein als KI-Zugriff laufendes `neobinz --mcp` nutzt die neue Version erst, wenn das KI-Programm es neu startet.
+- Versionen vor 0.10.0 haben noch keinen Updater: einmal von Hand aktualisieren.
 
 ## Voraussetzungen
 
@@ -166,6 +183,20 @@ Node.js (ab 22.18) wird nur für die Tests in `tests/` gebraucht, nicht für Neo
 Einrichtung eines Entwicklungsrechners: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
 
 Architektur und HTTP-API: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+### Release veröffentlichen
+
+Der eingebaute Updater verlässt sich auf Tag, Dateinamen und `SHA256SUMS` – alles genau so lassen.
+
+1. Version **nur** in `rust/Cargo.toml` erhöhen (`X.Y.Z`), danach `rust/tools/cargo.sh dev check` (aktualisiert `Cargo.lock`).
+2. Unter Windows `powershell -ExecutionPolicy Bypass -File build\build-release.ps1`. Danach liegen in `dist\`:
+   `NeoBinz-Setup-X.Y.Z.exe`, `neobinz_X.Y.Z_amd64.deb`, `neobinz-X.Y.Z-linux-x64.tar.gz` und `SHA256SUMS`.
+3. Alle Tests laufen lassen, auch `tests/update.test.ts` (Testbauten: siehe Kopf der Datei).
+4. Commit, Tag `vX.Y.Z`, beides hochladen und das Release mit allen vier Dateien anlegen:
+   `gh release create vX.Y.Z --verify-tag --title "NeoBinz X.Y.Z" --notes-file <Text> <die vier Dateien aus dist>`
+   Alle Dateien gleich beim Anlegen mitgeben: Sobald das Release „Latest“ ist, holen es die installierten Programme.
+   Unfertiges als Entwurf oder Vorabversion anlegen – beides ignoriert der Updater.
+5. Dateien eines veröffentlichten Releases nicht austauschen, sondern eine neue Version veröffentlichen.
 
 ## Lizenz
 

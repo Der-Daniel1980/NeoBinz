@@ -1,5 +1,6 @@
 // NeoBinz-Setup.exe / Uninstall.exe (gleiche Quelle; Uninstall mit /define:UNINSTALLER).
 // Installation pro Benutzer (ohne Administratorrechte) nach %LOCALAPPDATA%\Programs\NeoBinz.
+// /UPDATE: Aufruf durch den eingebauten Updater (rust/app/src/updater.rs, dort steht der Ablauf mit dem Ordner update).
 // Optionen: /S = still (Standardwerte), /D=<Ordner>, /NOSTART, /NODESKTOP, /NOASSOC, /NONZBLNK, /AUTOSTART
 using System;
 using System.Collections.Generic;
@@ -24,25 +25,33 @@ static class Setup
 {
     public const string Version = "0.1.0";
     const string ProgId = "NeoBinz.nzb";
-    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\NeoBinz";
+#if UPDATETEST
+    // Testbau für den Updater: berührt ein vorhandenes NeoBinz nicht
+    const string AppName = "NeoBinzUpdateTest";
+    const int DefaultPort = 6999;
+#else
+    const string AppName = "NeoBinz";
+    const int DefaultPort = 6790;
+#endif
+    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppName;
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string NzblnkKey = @"Software\Classes\nzblnk";
 
     public static string DefaultDir
     {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "NeoBinz"); }
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", AppName); }
     }
     static string DataDir
     {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NeoBinz"); }
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppName); }
     }
     static string StartMenuLink
     {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "NeoBinz.lnk"); }
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName + ".lnk"); }
     }
     static string DesktopLink
     {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NeoBinz.lnk"); }
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"); }
     }
 
     [DllImport("shell32.dll")]
@@ -60,6 +69,11 @@ static class Setup
         string dir = DefaultDir;
         foreach (string a in args) if (a.StartsWith("/D=", StringComparison.OrdinalIgnoreCase)) dir = a.Substring(3).Trim(new[] { '"' });
         var opts = new Options { Dir = dir, Desktop = !Has(args, "/NODESKTOP"), Assoc = !Has(args, "/NOASSOC"), Start = !Has(args, "/NOSTART"), Autostart = Has(args, "/AUTOSTART"), Nzblnk = !Has(args, "/NONZBLNK") };
+        if (Has(args, "/UPDATE"))
+        {
+            try { Update(dir); return 0; }
+            catch (Exception e) { Console.Error.WriteLine(e.Message); return 1; }
+        }
         if (silent)
         {
             try { Install(opts, s => Console.WriteLine(s)); return 0; }
@@ -88,7 +102,7 @@ static class Setup
             if (m.Success) return int.Parse(m.Groups[1].Value);
         }
         catch { }
-        return 6790;
+        return DefaultPort;
     }
 
     static bool Ping(int port)
@@ -159,6 +173,7 @@ static class Setup
         StopRunning(log);
         string dir = Path.GetFullPath(o.Dir);
         Directory.CreateDirectory(dir);
+        ClearUpdater(dir);
         // alte Programmdateien ersetzen (nzbmonkey wurde bis 0.7.6 mitgeliefert, jetzt sucht NeoBinz selbst; Benutzerdaten liegen in %APPDATA%\NeoBinz und bleiben)
         foreach (string sub in new[] { "app", "runtime", "tools", "nzbmonkey", "licenses" })
         {
@@ -174,24 +189,7 @@ static class Setup
             catch (Exception) { try { File.Move(mainExe, mainExe + ".alt-" + Guid.NewGuid().ToString("N").Substring(0, 8)); } catch { } }
         }
         log("Entpacke Programmdateien …");
-        using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
-        using (var zip = new ZipArchive(s, ZipArchiveMode.Read))
-        {
-            foreach (ZipArchiveEntry e in zip.Entries)
-            {
-                string target = Path.GetFullPath(Path.Combine(dir, e.FullName));
-                if (!target.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
-                if (e.FullName.EndsWith("/") || e.FullName.EndsWith("\\")) { Directory.CreateDirectory(target); continue; }
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                for (int attempt = 0; ; attempt++)
-                {
-                    try { e.ExtractToFile(target, true); break; }
-                    catch (IOException) { if (attempt >= 20) throw; Thread.Sleep(250); }
-                }
-            }
-        }
-        using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("Uninstall.exe"))
-        using (var f = File.Create(Path.Combine(dir, "Uninstall.exe"))) s.CopyTo(f);
+        Unpack(dir);
 
         string exe = Path.Combine(dir, "NeoBinz.exe");
         log("Erstelle Verknüpfungen …");
@@ -203,13 +201,13 @@ static class Setup
 
         using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
         {
-            if (o.Autostart) k.SetValue("NeoBinz", "\"" + exe + "\" --no-window");
-            else if (k.GetValue("NeoBinz") != null) k.DeleteValue("NeoBinz", false);
+            if (o.Autostart) k.SetValue(AppName, "\"" + exe + "\" --no-window");
+            else if (k.GetValue(AppName) != null) k.DeleteValue(AppName, false);
         }
 
         using (var k = Registry.CurrentUser.CreateSubKey(UninstallKey))
         {
-            k.SetValue("DisplayName", "NeoBinz");
+            k.SetValue("DisplayName", AppName);
             k.SetValue("DisplayVersion", Version);
             k.SetValue("Publisher", "NeoBinz");
             k.SetValue("DisplayIcon", exe + ",0");
@@ -222,6 +220,121 @@ static class Setup
         }
         log("Installation abgeschlossen.");
         if (o.Start) Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = dir });
+    }
+
+    /// Entpackt Programmdateien und Uninstall.exe nach dir; Pfade nach außen werden übersprungen.
+    static void Unpack(string dir)
+    {
+        using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
+        using (var zip = new ZipArchive(s, ZipArchiveMode.Read))
+        {
+            foreach (ZipArchiveEntry e in zip.Entries)
+            {
+                string target = Path.GetFullPath(Path.Combine(dir, e.FullName));
+                if (!target.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+                if (e.FullName.EndsWith("/") || e.FullName.EndsWith("\\")) { Directory.CreateDirectory(target); continue; }
+                Directory.CreateDirectory(Path.GetDirectoryName(target));
+                using (Stream from = e.Open()) WriteFile(target, from);
+            }
+        }
+        using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("Uninstall.exe")) WriteFile(Path.Combine(dir, "Uninstall.exe"), s);
+    }
+
+    static void WriteFile(string target, Stream from)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            FileStream f;
+            try { f = File.Create(target); }
+            catch (IOException) { if (attempt >= 20) throw; Thread.Sleep(250); continue; }
+            using (f) { from.CopyTo(f); f.Flush(true); } // bis auf die Platte, bevor getauscht wird
+            return;
+        }
+    }
+
+    // ------------------------------------------------------------------ Aufruf durch den eingebauten Updater
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateHardLinkW(string newName, string existing, IntPtr security);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileExW(string from, string to, int flags);
+
+    /// Tauscht nur die Programmdateien. Verknüpfungen, Dateizuordnung und Autostart bleiben, wie der Nutzer sie hat.
+    /// Bricht das ab, stellt der Updater mit tausch.txt die alte Fassung wieder her.
+    static void Update(string target)
+    {
+        string dir = Path.GetFullPath(target).TrimEnd(new[] { '\\' });
+        string up = Path.Combine(dir, "update"), neu = Path.Combine(up, "neu"), alt = Path.Combine(up, "alt"), journal = Path.Combine(up, "tausch.txt");
+        const string Exe = "NeoBinz.exe";
+        if (!File.Exists(Path.Combine(dir, Exe)) || File.Exists(journal)) throw new Exception("Kein NeoBinz zum Aktualisieren in " + dir);
+        DeleteDirRetry(neu);
+        Directory.CreateDirectory(neu);
+        Unpack(neu);
+
+        // Eine alte Fassung, die noch läuft (KI-Schnittstelle --mcp), lässt sich nur umbenennen, nicht löschen.
+        string altExe = Path.Combine(alt, Exe);
+        if (File.Exists(altExe))
+        {
+            try { File.Delete(altExe); }
+            catch (Exception) { File.Move(altExe, Path.Combine(up, "weg-" + Guid.NewGuid().ToString("N").Substring(0, 8))); }
+        }
+        DeleteDirRetry(alt);
+        Directory.CreateDirectory(alt);
+
+        var items = new List<string>();
+        foreach (string p in Directory.GetFileSystemEntries(neu)) if (!string.Equals(Path.GetFileName(p), Exe, StringComparison.OrdinalIgnoreCase)) items.Add(Path.GetFileName(p));
+        items.Add(Exe); // das Programm zuletzt
+        byte[] text = new System.Text.UTF8Encoding(false).GetBytes("vor\n" + string.Join("\n", items.ToArray()) + "\n");
+        using (var f = File.Create(journal + ".neu")) { f.Write(text, 0, text.Length); f.Flush(true); }
+        File.Move(journal + ".neu", journal);
+
+        foreach (string n in items)
+        {
+            string from = Path.Combine(neu, n), to = Path.Combine(dir, n), keep = Path.Combine(alt, n);
+            // Mit einem zweiten Namen für die alte Datei wird das Programm in einem Schritt ersetzt.
+            if (n == Exe && CreateHardLinkW(keep, to, IntPtr.Zero))
+            {
+                if (MoveFileExW(from, to, 1 | 8)) continue;
+                File.Delete(keep);
+            }
+            if (Directory.Exists(to) || File.Exists(to)) MoveRetry(to, keep);
+            try { MoveRetry(from, to); }
+            catch (Exception) { if (!File.Exists(to) && !Directory.Exists(to)) MoveRetry(keep, to); throw; }
+        }
+
+        using (var k = Registry.CurrentUser.OpenSubKey(UninstallKey, true))
+        {
+            string at = k == null ? null : k.GetValue("InstallLocation") as string;
+            if (at != null && string.Equals(at.TrimEnd(new[] { '\\' }), dir, StringComparison.OrdinalIgnoreCase))
+            {
+                k.SetValue("DisplayVersion", Version);
+                k.SetValue("EstimatedSize", (int)((DirSize(dir) - DirSize(up)) / 1024), RegistryValueKind.DWord);
+            }
+        }
+        File.Delete(journal);
+        DeleteDirRetry(neu);
+    }
+
+    static void MoveRetry(string from, string to)
+    {
+        for (int i = 0; ; i++)
+        {
+            try { if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to); return; }
+            catch (Exception) { if (i >= 12) throw; Thread.Sleep(250); }
+        }
+    }
+
+    /// Installation von Hand: abwarten, falls der Updater gerade arbeitet, und seinen alten Stand verwerfen.
+    static void ClearUpdater(string dir)
+    {
+        string up = Path.Combine(dir, "update"), busy = Path.Combine(up, "aktiv.lock");
+        for (int i = 0; i < 120 && File.Exists(busy); i++)
+        {
+            try { using (new FileStream(busy, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } break; }
+            catch (IOException) { Thread.Sleep(250); }
+            catch (UnauthorizedAccessException) { break; }
+        }
+        try { if (Directory.Exists(up)) Directory.Delete(up, true); } catch { }
+        try { File.Delete(Path.Combine(up, "tausch.txt")); File.Delete(Path.Combine(up, "status.json")); } catch { }
     }
 
     static void RegisterNzb(string exe, Action<string> log)
@@ -359,7 +472,7 @@ static class Setup
             Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\" + ProgId, false);
             Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\Applications\NeoBinz.exe", false);
             RestoreNzblnk();
-            using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true)) if (k != null) k.DeleteValue("NeoBinz", false);
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true)) if (k != null) k.DeleteValue(AppName, false);
             Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false);
             SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
         });
@@ -379,6 +492,12 @@ static class Setup
             string readme = Path.Combine(dir, "README.md");
             if (File.Exists(readme) && File.ReadAllText(readme).TrimStart().StartsWith("# NeoBinz", StringComparison.Ordinal)) File.Delete(readme);
             foreach (string old in Directory.GetFiles(dir, "*.alt-*")) { try { File.Delete(old); } catch { } }
+            if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir);
+        });
+        // eigener Schritt: Hier kann eine alte Fassung liegen, die noch läuft (KI-Schnittstelle --mcp)
+        Try(errors, () =>
+        {
+            DeleteDirRetry(Path.Combine(dir, "update"));
             if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir);
         });
         if (removeData) Try(errors, () => DeleteDirRetry(DataDir));

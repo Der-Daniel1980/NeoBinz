@@ -64,6 +64,9 @@ impl Links {
     pub fn view(&self) -> Vec<LinkView> {
         self.list.lock().unwrap().iter().map(|e| e.view.clone()).collect()
     }
+    pub fn searching(&self) -> bool {
+        self.list.lock().unwrap().iter().any(|e| e.view.status == Status::Searching)
+    }
     fn update(&self, id: &str, f: impl FnOnce(&mut LinkView)) {
         if let Some(e) = self.list.lock().unwrap().iter_mut().find(|e| e.view.id == id) {
             f(&mut e.view);

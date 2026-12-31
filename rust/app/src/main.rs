@@ -17,6 +17,7 @@ mod platform;
 mod server;
 mod stats;
 mod transfer;
+mod updater;
 mod views;
 
 use engine::{Engine, VERSION};
@@ -47,6 +48,28 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
 /// Programmordner: dort liegt tools\ (Windows-Installation) bzw. /opt/neobinz.
 fn app_dir() -> PathBuf {
     exe_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Kompletter Start ohne Fenster, Server und eigene Daten: Damit prüft der Updater eine neue Version, bevor er sie behält.
+async fn update_probe(mut cfg: Config) -> bool {
+    cfg.servers.clear();
+    cfg.watch_dir.clear();
+    let dir = data_dir();
+    cfg.download_dir = dir.join("a").to_string_lossy().into_owned();
+    cfg.complete_dir = dir.join("b").to_string_lossy().into_owned();
+    cfg.ui.host = "127.0.0.1".into();
+    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else { return false };
+    let Ok(addr) = listener.local_addr() else { return false };
+    cfg.ui.port = addr.port();
+    let engine = Engine::new(cfg.clone(), app_dir());
+    if engine.start().await.is_err() {
+        return false;
+    }
+    let ctx = server::Ctx::new(engine.clone(), exe_path(), updater::Updater::idle());
+    tokio::spawn(async move { axum::serve(listener, server::router(ctx)).await });
+    let ok = ping(&cfg).await;
+    engine.stop().await;
+    ok
 }
 
 /// Startfehler ausgeben, in startfehler.txt ablegen und (mit Fenster) anzeigen.
@@ -186,6 +209,7 @@ fn help() -> String {
 
 fn main() {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let started_with = argv.clone();
     let has = |a: &[String], f: &str| a.iter().any(|x| x == f);
     if has(&argv, "--version") || has(&argv, "-V") || has(&argv, "--help") || has(&argv, "-h") || has(&argv, "--register") {
         platform::attach_console();
@@ -197,6 +221,16 @@ fn main() {
     if has(&argv, "--help") || has(&argv, "-h") {
         println!("{}", help());
         return;
+    }
+    if has(&argv, "--update-probe") {
+        let dir = std::env::temp_dir().join(format!("neobinz-probe-{}", nb_core::config::random_hex(8)));
+        // SAFETY: vor dem Start weiterer Threads
+        unsafe { std::env::set_var("NEOBINZ_HOME", &dir) };
+        #[cfg(feature = "update-test")]
+        assert!(option_env!("NEOBINZ_TEST_CRASH") != Some("probe"), "Testbau: startet nicht");
+        let ok = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio").block_on(update_probe(default_config()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::process::exit(if ok { 0 } else { 1 });
     }
     let mut opt = |name: &str| -> Option<String> {
         let i = argv.iter().position(|a| a == name)?;
@@ -219,10 +253,10 @@ fn main() {
     }
     let no_window = has(&argv, "--no-window") || has(&argv, "--headless");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
-    rt.block_on(async_main(argv, data_opt, port, nzblnk, no_window));
+    rt.block_on(async_main(argv, started_with, data_opt, port, nzblnk, no_window));
 }
 
-async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<String>, nzblnk: Option<String>, no_window: bool) {
+async fn async_main(argv: Vec<String>, started_with: Vec<String>, data_opt: Option<String>, port: Option<String>, nzblnk: Option<String>, no_window: bool) {
     let has = |f: &str| argv.iter().any(|x| x == f);
     if has("--mcp") {
         // KI-Schnittstelle: spricht mit der laufenden Instanz, startet sie bei Bedarf ohne Fenster.
@@ -291,6 +325,13 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
         hand_over(&cfg, &files, nzblnk.as_deref(), no_window).await;
         return;
     }
+    // vorgemerktes Update einspielen bzw. eine nicht startende neue Version zurücknehmen
+    let updater = match tokio::task::block_in_place(|| updater::begin(&exe_path(), cfg.ui.auto_update, &started_with)) {
+        updater::Begin::Run(u) => u,
+        updater::Begin::Exit => return,
+    };
+    #[cfg(feature = "update-test")]
+    assert!(option_env!("NEOBINZ_TEST_CRASH") != Some("start"), "Testbau: startet nicht");
     // Sperrdatei: verhindert, dass zwei Instanzen gleichzeitig dieselbe Warteschlange laden
     let _lock = match lock::acquire(|| ping(&cfg)).await {
         Some(l) => l,
@@ -319,6 +360,7 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
                 format!("HTTP-Server konnte nicht starten: {e}")
             };
             drop(_lock); // process::exit überspringt Drop
+            updater.excuse();
             fatal(&msg, !no_window);
         }
     };
@@ -327,13 +369,24 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
     spawn_log_file(&engine);
     if let Err(e) = engine.start().await {
         drop(_lock);
+        updater.excuse();
         fatal(&format!("NeoBinz konnte nicht starten: {e}"), !no_window);
     }
     for l in &import_summary {
         engine.log("info", format!("Alt.Binz-Import: {l}"));
     }
-    let ctx = server::Ctx::new(engine.clone(), exe_path());
+    let ctx = server::Ctx::new(engine.clone(), exe_path(), updater.clone());
     server::spawn_event_bridge(ctx.clone());
+    let weak = Arc::downgrade(&ctx);
+    updater.on_change(move || {
+        if let Some(c) = weak.upgrade() {
+            c.broadcast("update", &c.updater.view());
+        }
+    });
+    let e = engine.clone();
+    updater.spawn_confirm(move |level, msg| e.log(level, msg));
+    let (a, b) = (engine.clone(), engine.clone());
+    updater.spawn_daily(move || a.config().ui.auto_update, move |level, msg| b.log(level, msg));
     let app = server::router(ctx.clone());
 
     let url = base_url(&cfg);
@@ -380,6 +433,15 @@ async fn async_main(argv: Vec<String>, data_opt: Option<String>, port: Option<St
     println!("NeoBinz wird beendet …");
     let _ = tokio::time::timeout(Duration::from_secs(10), engine.stop()).await;
     drop(_lock);
+    updater.confirm();
+    // Update einspielen, falls beim Beenden vorgemerkt; ein offenes Fenster verbindet sich danach von selbst neu
+    let mut again = vec!["--no-window".to_string()];
+    for (name, value) in [("--data", &data_opt), ("--port", &port)] {
+        if let Some(v) = value {
+            again.extend([name.to_string(), v.clone()]);
+        }
+    }
+    tokio::task::block_in_place(|| updater.finish(&again));
     std::process::exit(0);
 }
 

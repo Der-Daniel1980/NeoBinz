@@ -76,6 +76,7 @@ pub fn default_config() -> Config {
             port: 6790,
             api_key: random_hex(16),
             open_window: true,
+            auto_update: true,
         },
     }
 }
@@ -253,6 +254,7 @@ pub fn normalize_config(input: &Value, base: &Config) -> Config {
                 _ => base.ui.api_key.clone(),
             },
             open_window: b_or(ui.get("openWindow"), base.ui.open_window),
+            auto_update: b_or(ui.get("autoUpdate"), base.ui.auto_update),
         },
     }
 }
@@ -467,6 +469,15 @@ mod tests {
         mode(0o755);
         write_text_atomic(&d.path().join("queue.json"), "{}").unwrap();
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn auto_update_is_on_until_switched_off() {
+        let base = default_config();
+        assert!(normalize_config(&json!({"ui":{"language":"en"}}), &base).ui.auto_update);
+        let off = normalize_config(&json!({"ui":{"autoUpdate":false}}), &base);
+        assert!(!off.ui.auto_update);
+        assert!(!normalize_config(&json!({"ui":{"theme":"dark"}}), &off).ui.auto_update);
     }
 
     #[test]

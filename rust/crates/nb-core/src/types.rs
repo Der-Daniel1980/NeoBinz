@@ -87,6 +87,9 @@ pub struct ToolPaths {
     pub unrar: String,
 }
 
+fn yes() -> bool {
+    true
+}
 fn default_theme() -> String {
     "auto".into()
 }
@@ -104,6 +107,9 @@ pub struct UiConfig {
     /// für die SABnzbd-kompatible API (NZB-Monkey)
     pub api_key: String,
     pub open_window: bool,
+    /// neue Versionen selbst laden und einspielen
+    #[serde(default = "yes")]
+    pub auto_update: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

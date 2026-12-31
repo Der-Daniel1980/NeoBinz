@@ -46,6 +46,7 @@ export interface UiConfig {
   port: number;      // Standard 6790
   apiKey: string;    // für SABnzbd-kompatible API (andere Programme)
   openWindow: boolean; // beim Start App-Fenster öffnen
+  autoUpdate: boolean; // neue Versionen selbst laden und einspielen
 }
 
 export interface Config {

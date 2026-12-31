@@ -3,6 +3,8 @@
 use crate::compat;
 use crate::transfer;
 use crate::engine::{AppError, Engine, Event, VERSION};
+use crate::updater::{AfterStop, Updater};
+use crate::views::JobStatus;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -34,14 +36,16 @@ pub struct Ctx {
     pub shutdown: tokio::sync::Notify,
     /// Suchen zu nzblnk:-Links
     pub links: crate::nzblnk::Links,
+    pub updater: Arc<Updater>,
     grab_links: Mutex<(HashMap<String, String>, VecDeque<String>)>,
     cfg_lock: tokio::sync::Mutex<()>,
 }
 
 impl Ctx {
-    pub fn new(engine: Engine, exe: PathBuf) -> Arc<Self> {
+    pub fn new(engine: Engine, exe: PathBuf, updater: Arc<Updater>) -> Arc<Self> {
         let (ui_tx, _) = broadcast::channel(256);
         Arc::new(Self {
+            updater,
             engine,
             exe,
             links: crate::nzblnk::Links::default(),
@@ -55,6 +59,24 @@ impl Ctx {
 
     pub fn broadcast(&self, event: &str, data: &Value) {
         let _ = self.ui_tx.send((event.to_string(), data.to_string()));
+    }
+
+    /// Läuft gerade ein Download, eine Nachbearbeitung oder eine Suche? Dann wird nichts eingespielt.
+    pub fn busy(&self) -> bool {
+        let st = self.engine.state();
+        st.servers.iter().any(|s| s.active_connections > 0 && !st.paused)
+            || st.queue.iter().any(|j| j.status.is_post() || (!st.paused && !j.space_blocked && matches!(j.status, JobStatus::Queued | JobStatus::Downloading)))
+            || self.links.searching()
+    }
+
+    /// Beendet das Programm, sobald die laufende Antwort verschickt ist.
+    fn stop_soon(self: &Arc<Self>) {
+        let c = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            c.shutdown.notify_waiters();
+            c.shutdown.notify_one();
+        });
     }
 
     fn remember_grab_link(&self, key: String, link: String) {
@@ -672,15 +694,42 @@ async fn api(ctx: &Arc<Ctx>, method: &Method, rest: &str, q: &HashMap<String, St
         }
         ("GET", ("log", "", "")) => send(&engine.logs()),
         ("POST", ("shutdown", "", "")) => {
+            // „update=1“ schickt nur „Beenden“ in der Oberfläche. Installer beenden ohne: Sie ersetzen die Dateien selbst.
+            let post = engine.state().queue.iter().any(|j| j.status.is_post());
+            let version = ctx.updater.ready_version().filter(|_| qp("update") == Some("1") && engine.config().ui.auto_update && !post);
+            if version.is_some() {
+                ctx.updater.request(AfterStop::Install);
+            }
             // offene Fenster schließen sich selbst (z. B. beim Update durch den Installer)
             ctx.broadcast("bye", &json!({}));
-            let c = ctx.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                c.shutdown.notify_waiters();
-                c.shutdown.notify_one();
-            });
+            ctx.stop_soon();
+            send(&json!({ "ok": true, "installing": version }))
+        }
+        ("GET", ("update", "", "")) => send(&ctx.updater.view()),
+        ("POST", ("update", "check", "")) => {
+            ctx.updater.check(engine.config().ui.auto_update).await.map_err(|e| AppError::new(502, e))?;
+            send(&ctx.updater.view())
+        }
+        ("POST", ("update", "seen", "")) => {
+            ctx.updater.seen();
             ok()
+        }
+        ("POST", ("update", "install", "")) => {
+            const BUSY: &str = "Es läuft noch ein Download oder eine Nachbearbeitung. Bitte warten oder alles pausieren.";
+            if ctx.busy() {
+                return Err(AppError::new(409, BUSY));
+            }
+            if ctx.updater.ready_version().is_none() {
+                ctx.updater.check(true).await.map_err(|e| AppError::new(502, e))?;
+            }
+            let Some(v) = ctx.updater.ready_version() else { return Err(AppError::new(409, "Es gibt keine neue Version zum Einspielen.")) };
+            if ctx.busy() {
+                return Err(AppError::new(409, BUSY));
+            }
+            engine.log("info", format!("Version {v} wird eingespielt, NeoBinz startet neu"));
+            ctx.updater.request(AfterStop::InstallAndRestart);
+            ctx.stop_soon();
+            send(&json!({ "ok": true, "installing": v }))
         }
         ("POST", ("tools", "rescan", "")) => send(&engine.rescan_tools().await),
         ("POST", ("integration", "nzb-handler", "")) => {

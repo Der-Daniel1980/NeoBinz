@@ -1,15 +1,19 @@
 ﻿# Baut dist\NeoBinz-Setup-<Version>.exe (eine einzige neobinz.exe).
 # Benötigt: WSL mit Rust-Werkzeugkette (rust\tools\cargo-win.sh), .NET Framework 4.x (csc.exe, in Windows enthalten),
 # optional 7-Zip (wird mitgeliefert).
+# Alles für ein Release (Windows, Linux, SHA256SUMS): build\build-release.ps1
+# -TestVersion/-TestCrash: Testbau für tests/update.test.ts nach dist\test-update (lokale Update-Adresse erlaubt, eigener
+# Eintrag „NeoBinzUpdateTest“, Absturz an der Stelle start oder probe). Nie veröffentlichen.
+param([string]$TestVersion = '', [ValidateSet('', 'start', 'probe')][string]$TestCrash = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$version = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
-$cargoVer = (Select-String -Path (Join-Path $root 'rust\Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-if ($cargoVer -ne $version) { throw "Versionen passen nicht: package.json $version, rust\Cargo.toml $cargoVer" }
+$version = (Select-String -Path (Join-Path $root 'rust\Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+if ($TestVersion) { $version = $TestVersion }
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw "csc.exe nicht gefunden ($csc)" }
 $win = Join-Path $PSScriptRoot 'windows'
-$out = Join-Path $root 'dist\win-rust'
+$outRel = if ($TestVersion) { "dist/test-update/win-$version" } else { 'dist/win-rust' }
+$out = Join-Path $root ($outRel -replace '/', '\')
 $stage = Join-Path $out 'stage'
 
 Write-Host "NeoBinz $version – Windows-Installer wird gebaut"
@@ -20,11 +24,19 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 $env:MSYS_NO_PATHCONV = '1'
 $wslRoot = (& wsl.exe -e wslpath -u ($root -replace '\\', '/')).Trim()
 if (-not $wslRoot) { throw 'WSL-Pfad des Projekts nicht ermittelbar' }
-& wsl.exe -e bash -c "'$wslRoot/rust/tools/cargo-win.sh' rel build --release -p neobinz && cp ~/nbt-rel-win/x86_64-pc-windows-gnu/release/neobinz.exe '$wslRoot/dist/win-rust/stage/NeoBinz.exe'"
+$name = 'rel'; $testEnv = ''; $features = ''
+if ($TestVersion) {
+  $name = 'updtest'; $features = '--features update-test'
+  $testEnv = "CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 NEOBINZ_TEST_VERSION=$version NEOBINZ_TEST_CRASH=$TestCrash"
+}
+& wsl.exe -e bash -c "env $testEnv '$wslRoot/rust/tools/cargo-win.sh' $name build --release -p neobinz $features && cp ~/nbt-$name-win/x86_64-pc-windows-gnu/release/neobinz.exe '$wslRoot/$outRel/stage/NeoBinz.exe'"
 if ($LASTEXITCODE -ne 0) { throw 'cargo build fehlgeschlagen' }
 $exe = Join-Path $stage 'NeoBinz.exe'
 $built = (& $exe --version | Out-String).Trim()
 if ($built -ne $version) { throw "neobinz.exe meldet Version '$built', erwartet $version" }
+# Eine andere Update-Adresse darf es nur in Testbauten geben
+$hasTest = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe)).Contains('NEOBINZ_UPDATE_TEST_URL')
+if ($hasTest -ne [bool]$TestVersion) { throw "Test-Adresse für Updates im Programm: $hasTest" }
 $ico = Join-Path $root 'rust\app\windows\neobinz.ico'
 
 # 2. Werkzeuge: par2 (par2cmdline-turbo, mehrkernfähig) und 7-Zip – neben neobinz.exe in tools\
@@ -59,10 +71,11 @@ $zip = Join-Path $out 'payload.zip'
 [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 $refs = '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', '/nowarn:0649'
 $manifest = Join-Path $gen 'app.manifest'
+if ($TestVersion) { $refs += '/define:UPDATETEST' }
 $uninst = Join-Path $out 'Uninstall.exe'
 & $csc /nologo /optimize+ /target:winexe /define:UNINSTALLER "/out:$uninst" "/win32icon:$ico" "/win32manifest:$manifest" @refs (Join-Path $gen 'Setup.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Kompilieren von Uninstall.exe fehlgeschlagen' }
-$setup = Join-Path $root "dist\NeoBinz-Setup-$version.exe"
+$setup = Join-Path $root "dist\$(if ($TestVersion) { 'test-update\' })NeoBinz-Setup-$version.exe"
 & $csc /nologo /optimize+ /target:winexe "/out:$setup" "/win32icon:$ico" "/win32manifest:$manifest" @refs "/resource:$zip,payload.zip" "/resource:$uninst,Uninstall.exe" (Join-Path $gen 'Setup.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Kompilieren von Setup.exe fehlgeschlagen' }
 & (Join-Path $PSScriptRoot 'windows\check-setup.ps1') $setup

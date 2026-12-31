@@ -4,7 +4,7 @@ use std::time::Duration;
 
 // ring statt aws-lc: kein CMake nötig; Post-Quanten-Schlüsseltausch fehlt dafür.
 #[allow(deprecated)]
-fn tls_config() -> rustls::ClientConfig {
+pub fn tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -19,7 +19,7 @@ pub fn client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_config())
         .timeout(timeout)
-        .user_agent(concat!("NeoBinz/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("NeoBinz/{}", crate::engine::VERSION))
         .build()
         .expect("HTTP-Client")
 }

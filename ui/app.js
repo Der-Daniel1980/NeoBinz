@@ -536,8 +536,8 @@ $('#quitBtn').addEventListener('click', async () => {
   S.quitting = true;
   clearTimeout(retryTimer);
   if (es) { es.close(); es = null; }
-  await act('POST', '/api/shutdown');
-  document.body.replaceChildren(h('main', { class: 'quit-screen' }, h('p', {}, t('app.quitDone'))));
+  const r = await act('POST', '/api/shutdown?update=1');
+  document.body.replaceChildren(h('main', { class: 'quit-screen' }, h('p', {}, r?.installing ? t('up.quitDone', { v: r.installing }) : t('app.quitDone'))));
   setTimeout(() => window.close(), 800);
 });
 
@@ -1018,13 +1018,78 @@ function renderSettings(force) {
       h('p', { class: 'hint' }, t('ui.themeBar')),
       bindCheck(ui, 'openWindow', t('ui.openWindow')),
       h('p', { class: 'hint' }, t('ui.portHint'))),
+    section('update', t('up.title'), t('up.hint'),
+      h('p', { id: 'updateVersion' }),
+      bindCheck(ui, 'autoUpdate', t('up.auto')),
+      h('p', { class: 'hint', id: 'updateHint' }),
+      h('div', { class: 'inline' },
+        h('button', { class: 'btn', type: 'button', id: 'updateCheck', onclick: checkUpdate }, t('up.check')),
+        h('button', { class: 'btn btn-primary', type: 'button', id: 'updateInstall', hidden: true, onclick: installUpdate }, t('up.install')),
+        h('a', { class: 'btn', id: 'updatePage', hidden: true, target: '_blank', rel: 'noopener noreferrer' }, t('up.page'))),
+      h('p', { id: 'updateStatus', role: 'status' }),
+      h('p', { id: 'updateError', class: 'testres err', hidden: true })),
     section('transfer', t('tr.title'), t('tr.hint'),
       h('div', { class: 'inline' },
         h('button', { class: 'btn', type: 'button', onclick: () => exportSettingsDialog() }, t('tr.export')),
         h('button', { class: 'btn', type: 'button', onclick: () => importSettingsDialog() }, t('tr.import')))),
   ];
   body.replaceChildren(settingsNav(sections), ...sections);
+  renderUpdate();
   window.scrollTo(0, scrollY);
+}
+
+// ---------------------------------------------------------------- Updates
+function onUpdate(u) {
+  if (!u || typeof u !== 'object') return;
+  S.update = u;
+  // nach „Jetzt aktualisieren“ läuft wieder die alte Version: Grund zeigen
+  if (u.phase === 'installing') S.installing = true;
+  else if (S.installing) { S.installing = false; if (u.error) toast(u.error, 'error', 12000); }
+  if (u.updatedTo && !S.updateShown) {
+    S.updateShown = true;
+    toast(t('up.done', { v: u.updatedTo }), 'ok', 8000);
+    api('POST', '/api/update/seen').catch(() => {});
+  }
+  renderUpdate();
+}
+async function loadUpdate() {
+  try { onUpdate(await api('GET', '/api/update')); } catch { /* kommt mit der nächsten Verbindung */ }
+}
+async function checkUpdate() { onUpdate(await act('POST', '/api/update/check')); loadUpdate(); }
+async function installUpdate() {
+  // danach startet NeoBinz neu; das Fenster verbindet sich von selbst und lädt die neue Oberfläche (onState)
+  await act('POST', '/api/update/install');
+}
+function updateText(u) {
+  if (u.phase !== 'idle') return t({ checking: 'up.checking', downloading: 'up.downloading', installing: 'up.installing' }[u.phase]);
+  if (u.ready) return t(S.config?.ui?.autoUpdate ? 'up.ready' : 'up.readyManual', { v: u.ready });
+  if (u.latest) return t('up.available', { v: u.latest });
+  return u.lastCheck ? t('up.current', { date: new Date(u.lastCheck).toLocaleString(locale()) }) : t('up.never');
+}
+function renderUpdate() {
+  const u = S.update;
+  if (!u) return;
+  const idle = u.phase === 'idle', next = u.ready || u.latest;
+  if ($('#updateStatus')) {
+    setText($('#updateVersion'), t('up.version', { v: u.version }));
+    setText($('#updateHint'), t(u.canInstall ? 'up.autoHint' : 'up.notifyOnly'));
+    setText($('#updateStatus'), updateText(u));
+    $('#updateError').hidden = !u.error || !idle;
+    setText($('#updateError'), u.error || '');
+    $('#updateCheck').disabled = !idle;
+    $('#updateInstall').hidden = !next || !u.canInstall;
+    $('#updateInstall').disabled = !idle;
+    $('#updatePage').hidden = !u.url;
+    if (u.url) $('#updatePage').href = u.url;
+  }
+  const box = $('#updateNotice');
+  const show = u.phase === 'installing' || (idle && next);
+  const key = JSON.stringify([show && updateText(u), idle, u.canInstall, u.url]);
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.replaceChildren(...(show ? [h('div', { class: 'notice info' }, h('span', {}, updateText(u)),
+    !idle ? null : u.canInstall ? h('button', { class: 'btn btn-small', type: 'button', onclick: installUpdate }, t('up.install'))
+      : h('a', { class: 'btn btn-small', href: u.url, target: '_blank', rel: 'noopener noreferrer' }, t('up.page')))] : []));
 }
 
 // ---------------------------------------------------------------- Statistik
@@ -1417,6 +1482,7 @@ async function loadLinks() { onLinks((await act('GET', '/api/nzblnk'))?.links); 
 function renderAll() {
   renderLinks();
   renderServerNotices();
+  renderUpdate();
   renderSearch();
   renderTopbar();
   renderQueue();
@@ -1426,6 +1492,8 @@ function renderAll() {
 }
 function onState(st) {
   if (!st || typeof st !== 'object') return;
+  // nach einem Update läuft eine andere Version: passende Oberfläche laden
+  if (S.state?.version && st.version && st.version !== S.state.version && !S.dirty) { location.reload(); return; }
   S.state = st;
   renderAll();
 }
@@ -1441,8 +1509,9 @@ function connectEvents() {
   if (S.quitting) return;
   if (es) es.close();
   es = new EventSource(new URLSearchParams(location.search).get('app') === '1' ? '/api/events?app=1' : '/api/events');
-  es.addEventListener('open', () => { const was = S.connected; setConnected(true); loadLinks(); if (!was && S.state) { loadLog(); loadConfig(); } });
+  es.addEventListener('open', () => { const was = S.connected; setConnected(true); loadLinks(); loadUpdate(); if (!was && S.state) { loadLog(); loadConfig(); } });
   es.addEventListener('nzblnk', (ev) => { try { onLinks(JSON.parse(ev.data).links); } catch { /* ignorieren */ } });
+  es.addEventListener('update', (ev) => { try { onUpdate(JSON.parse(ev.data)); } catch { /* ignorieren */ } });
   es.addEventListener('state', (ev) => { try { onState(JSON.parse(ev.data)); setConnected(true); } catch { /* ignorieren */ } });
   // NeoBinz wird beendet (z. B. Update): App-Fenster schließen; ein normaler Tab bleibt offen und verbindet sich neu
   es.addEventListener('bye', () => { es.close(); setConnected(false); setTimeout(() => window.close(), 300); clearTimeout(retryTimer); retryTimer = setTimeout(connectEvents, 3000); });

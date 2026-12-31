@@ -16,10 +16,12 @@ Einrichtung auf einem neuen Rechner: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
   `config.json`, `queue.json`, `history.json`, `neobinz.log`, `fenster/` (Browserprofil des App-Fensters).
 
 ## Version und Releases
-- Version steht in `package.json` **und** `rust/Cargo.toml` (Workspace) – beide gleich, die Buildskripte prüfen das.
+- Version steht **nur** in `rust/Cargo.toml` (Workspace); Skripte und Tests lesen sie dort. Ablauf: README, „Release veröffentlichen“.
   Patch für Fehlerbehebungen, Minor für Funktionen. Jede veröffentlichte Änderung bekommt eine neue Version.
 - Pro Version ein GitHub-Release im **öffentlichen** Repo `Der-Daniel1980/NeoBinz`, Tag `vX.Y.Z` („Latest“), Text auf Deutsch, mit
-  `NeoBinz-Setup-X.Y.Z.exe`, `neobinz_X.Y.Z_amd64.deb`, `neobinz-X.Y.Z-linux-x64.tar.gz`. Alte Releases `v…-node` bleiben online.
+  `NeoBinz-Setup-X.Y.Z.exe`, `neobinz_X.Y.Z_amd64.deb`, `neobinz-X.Y.Z-linux-x64.tar.gz` und `SHA256SUMS` (alles aus `build\build-release.ps1`). Alte Releases `v…-node` bleiben online.
+- Der Updater (`rust/app/src/updater.rs`) holt das „Latest“-Release: Tag und Dateinamen nie ändern, `SHA256SUMS` nie weglassen.
+  Eine andere Update-Adresse gibt es nur in Testbauten (Cargo-Feature `update-test`); die Buildskripte prüfen das.
 - Commits mit der GitHub-noreply-Adresse des Repo-Besitzers (im Repo als `user.email` gesetzt), nie mit einer privaten Adresse.
 
 ## Befehle
@@ -30,6 +32,8 @@ Einrichtung auf einem neuen Rechner: [docs/ENTWICKLUNG.md](docs/ENTWICKLUNG.md).
 | Rust-Lint | `rust/tools/cargo.sh dev clippy --workspace --all-targets` |
 | Rust für Windows bauen / testen | `rust/tools/cargo-win.sh dev build …` / `… test …` (Tests: WSL oder wine) |
 | Black-Box-Test eines fertigen Programms | `NEOBINZ_BIN=<Pfad zu neobinz(.exe)> node --test tests/rust-binary.test.ts tests/nzblnk.test.ts` |
+| Release komplett (Windows, Linux, SHA256SUMS) | `build\build-release.ps1` |
+| Updater gegen Testserver | Testbauten nach Kopf von `tests/update.test.ts`, dann `NEOBINZ_UPDATE_DIR=dist/test-update node --test tests/update.test.ts` |
 | Linux-Pakete | `sh build/linux/build-linux-rust.sh` |
 | Windows-Installer (nur unter Windows) | `build\build-windows-rust.ps1` |
 | UI-Attrappe ohne Server | `node tests/ui-mock-server.ts` (Port 6799) |
@@ -70,5 +74,6 @@ parallele Builds sich nicht blockieren. Unter Windows laufen sie in WSL: `wsl -e
   deshalb `--disable-component-update`, `--disable-background-networking` und Aufräumen vor dem Start
   (`rust/app/src/platform.rs`).
 - Einzelinstanz über `neobinz.lock` (PID) im Datenordner plus `/api/ping`; ein zweiter Start übergibt die NZB
-  und holt das Fenster nach vorne. `POST /api/shutdown` beendet sauber (der Installer nutzt das).
+  und holt das Fenster nach vorne. `POST /api/shutdown` beendet sauber (der Installer nutzt das);
+  nur mit `?update=1` (Knopf „Beenden“) wird danach ein geladenes Update eingespielt.
 - MCP: `neobinz --mcp` spricht stdio-MCP und nutzt die laufende Instanz.

@@ -192,7 +192,10 @@ in einem Rutsch mitnehmen: Server, Indexer, Ordner, Nachbearbeitung und die Down
 
 ![Update und Deinstallation](bilder/linux/09-update.png)
 
-- **Update:** neues Archiv herunterladen, entpacken und `./install.sh` ausführen, genau wie beim ersten Mal.
+- **Update von selbst:** Ab Version 0.10.0 aktualisiert sich die Installation aus dem Archiv selbst: NeoBinz lädt neue Versionen
+  im Hintergrund und spielt sie beim Beenden oder beim nächsten Start ein. Abschalten unter *Einstellungen → Updates*.
+  Beim .deb-Paket weist NeoBinz nur auf die neue Version hin.
+- **Update von Hand:** neues Archiv herunterladen, entpacken und `./install.sh` ausführen, genau wie beim ersten Mal.
   Ein laufendes NeoBinz beendet das Skript selbst. Die Einstellungen bleiben erhalten.
   Mit dem .deb-Paket einfach das neue Paket installieren.
 - **Deinstallieren:** `./uninstall.sh` aus dem entpackten Ordner ausführen, bzw. `sudo apt remove neobinz`.

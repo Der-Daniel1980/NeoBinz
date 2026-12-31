@@ -31,6 +31,7 @@ In NeoBinz einkompiliert (Windows und Linux zusammen). Die genauen Versionen ste
 <!-- crates:anfang -->
 | Crate | Lizenz |
 |---|---|
+| [adler2](https://github.com/oyvindln/adler2) | 0BSD OR MIT OR Apache-2.0 |
 | [aho-corasick](https://github.com/BurntSushi/aho-corasick) | Unlicense OR MIT |
 | [atomic-waker](https://github.com/smol-rs/atomic-waker) | Apache-2.0 OR MIT |
 | [axum](https://github.com/tokio-rs/axum) | MIT |
@@ -47,6 +48,8 @@ In NeoBinz einkompiliert (Windows und Linux zusammen). Die genauen Versionen ste
 | [displaydoc](https://github.com/yaahc/displaydoc) | MIT OR Apache-2.0 |
 | [equivalent](https://github.com/indexmap-rs/equivalent) | Apache-2.0 OR MIT |
 | [errno](https://github.com/lambda-fairy/rust-errno) | MIT OR Apache-2.0 |
+| [filetime](https://github.com/alexcrichton/filetime) | MIT OR Apache-2.0 |
+| [flate2](https://github.com/rust-lang/flate2-rs) | MIT OR Apache-2.0 |
 | [fnv](https://github.com/servo/rust-fnv) | Apache-2.0 OR MIT |
 | [form_urlencoded](https://github.com/servo/rust-url) | MIT OR Apache-2.0 |
 | [futures-channel](https://github.com/rust-lang/futures-rs) | MIT OR Apache-2.0 |
@@ -90,6 +93,7 @@ In NeoBinz einkompiliert (Windows und Linux zusammen). Die genauen Versionen ste
 | [md-5](https://github.com/RustCrypto/hashes) | MIT OR Apache-2.0 |
 | [memchr](https://github.com/BurntSushi/memchr) | Unlicense OR MIT |
 | [mime](https://github.com/hyperium/mime) | MIT OR Apache-2.0 |
+| [miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) | MIT OR Zlib OR Apache-2.0 |
 | [mio](https://github.com/tokio-rs/mio) | MIT |
 | [num-traits](https://github.com/rust-num/num-traits) | MIT OR Apache-2.0 |
 | [once_cell](https://github.com/matklad/once_cell) | MIT OR Apache-2.0 |
@@ -122,6 +126,7 @@ In NeoBinz einkompiliert (Windows und Linux zusammen). Die genauen Versionen ste
 | [serde_path_to_error](https://github.com/dtolnay/path-to-error) | MIT OR Apache-2.0 |
 | [serde_urlencoded](https://github.com/nox/serde_urlencoded) | MIT OR Apache-2.0 |
 | [signal-hook-registry](https://github.com/vorner/signal-hook) | MIT OR Apache-2.0 |
+| [simd-adler32](https://github.com/mcountryman/simd-adler32) | MIT |
 | [slab](https://github.com/tokio-rs/slab) | MIT |
 | [smallvec](https://github.com/smallvec/smallvec) | MIT OR Apache-2.0 |
 | [socket2](https://github.com/rust-lang/socket2) | MIT OR Apache-2.0 |
@@ -130,6 +135,7 @@ In NeoBinz einkompiliert (Windows und Linux zusammen). Die genauen Versionen ste
 | [syn](https://github.com/dtolnay/syn) | MIT OR Apache-2.0 |
 | [sync_wrapper](https://github.com/Actyx/sync_wrapper) | Apache-2.0 |
 | [synstructure](https://github.com/mystor/synstructure) | MIT |
+| [tar](https://github.com/composefs/tar-rs) | MIT OR Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | MIT OR Apache-2.0 |
 | [thiserror-impl](https://github.com/dtolnay/thiserror) | MIT OR Apache-2.0 |
 | [tinystr](https://github.com/unicode-org/icu4x) | Unicode-3.0 |

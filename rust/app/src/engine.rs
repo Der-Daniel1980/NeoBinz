@@ -20,7 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, Notify};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Steht nur in rust/Cargo.toml. Testbauten für den Updater können eine andere Nummer bekommen.
+pub const VERSION: &str = match (cfg!(feature = "update-test"), option_env!("NEOBINZ_TEST_VERSION")) {
+    (true, Some(v)) => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 const PENDING: u8 = 0;
 const ACTIVE: u8 = 1;

@@ -3,23 +3,31 @@
 #   dist/neobinz_<Version>_amd64.deb            – Debian/Ubuntu/Mint (apt install ./neobinz_…deb)
 #   dist/neobinz-<Version>-linux-x64.tar.gz     – alle anderen Distributionen (./install.sh, ohne root)
 # Läuft in WSL/Linux. Benötigt: Rust-Werkzeugkette (rust/tools/cargo.sh, glibc 2.28 über zig), tar, dpkg-deb.
+# NEOBINZ_TEST_VERSION/NEOBINZ_TEST_CRASH: Testbau für tests/update.test.ts nach dist/test-update (siehe build-windows-rust.ps1)
 set -eu
 
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT="$(CDPATH= cd -- "$HERE/../.." && pwd)"
-VERSION="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/package.json" | head -n1)"
-CARGO_VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$ROOT/rust/Cargo.toml" | head -n1)"
-[ "$VERSION" = "$CARGO_VERSION" ] || { echo "Versionen passen nicht: package.json $VERSION, rust/Cargo.toml $CARGO_VERSION" >&2; exit 1; }
+VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$ROOT/rust/Cargo.toml" | head -n1)"
 OUT="$ROOT/dist"
+NAME=rel
+if [ -n "${NEOBINZ_TEST_VERSION:-}" ]; then
+  VERSION="$NEOBINZ_TEST_VERSION"
+  OUT="$ROOT/dist/test-update"
+  NAME=updtest
+  export NEOBINZ_TEST_VERSION CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+fi
 # Arbeitsordner im Linux-Dateisystem (auf /mnt/c bzw. Windows-Laufwerken stimmen die Dateirechte nicht)
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/neobinz-build.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT"
 
 echo "NeoBinz $VERSION – Linux-Pakete werden gebaut"
-bash "$ROOT/rust/tools/cargo.sh" rel build --release -p neobinz
-BUILT="$HOME/nbt-rel/release/neobinz"
+bash "$ROOT/rust/tools/cargo.sh" "$NAME" build --release -p neobinz ${NEOBINZ_TEST_VERSION:+--features update-test}
+BUILT="$HOME/nbt-$NAME/release/neobinz"
 [ "$("$BUILT" --version)" = "$VERSION" ] || { echo "neobinz meldet eine andere Version" >&2; exit 1; }
+# Eine andere Update-Adresse darf es nur in Testbauten geben
+if [ "$NAME" = rel ] && grep -q NEOBINZ_UPDATE_TEST_URL "$BUILT"; then echo "Test-Adresse für Updates im Programm" >&2; exit 1; fi
 
 APPROOT="$WORK/neobinz"            # Inhalt von /opt/neobinz bzw. ~/.local/opt/neobinz
 mkdir -p "$APPROOT"
@@ -75,7 +83,9 @@ EOF
 }
 
 # ------------------------------------------------------------------ .deb
-if command -v dpkg-deb >/dev/null 2>&1; then
+if [ "$NAME" != rel ]; then
+  echo "Testbau: kein .deb"
+elif command -v dpkg-deb >/dev/null 2>&1; then
   DEB="$WORK/deb"
   mkdir -p "$DEB/DEBIAN" "$DEB/opt" "$DEB/usr/bin" "$DEB/usr/share/applications" "$DEB/usr/share/mime/packages" \
            "$DEB/usr/share/icons/hicolor/scalable/apps"

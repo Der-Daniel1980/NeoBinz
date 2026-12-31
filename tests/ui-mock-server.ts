@@ -59,7 +59,7 @@ let config: Config = {
   post: { par2: true, extract: true, deleteArchives: true, deletePar2: true, cleanupAll: false, stripRootFolder: true, script: '' },
   tools: { par2: '', sevenZip: '', unrar: '' },
   nzblnk: { nzbindex: true, nzbking: true, binsearch: true, direct: true },
-  ui: { language: 'de', theme: 'auto', host: '127.0.0.1', port: 6790, apiKey: 'mockapikey0123456789abcdef', openWindow: true },
+  ui: { language: 'de', theme: 'auto', host: '127.0.0.1', port: 6790, apiKey: 'mockapikey0123456789abcdef', openWindow: true, autoUpdate: true },
 };
 let tools = { par2: 'C:\\tools\\par2.exe' as string | null, sevenZip: 'C:\\Program Files\\7-Zip\\7z.exe' as string | null, unrar: null as string | null };
 let paused = false;
@@ -147,6 +147,10 @@ function send(res: http.ServerResponse, code: number, data: unknown, headers: Re
   res.end(body);
 }
 const calls: string[] = [];
+
+/** Gespieltes Update: „Jetzt suchen“ findet 0.3.1, „Jetzt aktualisieren“ tut so, als wäre es eingespielt. */
+const update = { version: '0.3.0-mock', canInstall: process.env.MOCK_UPDATE !== 'notify', phase: 'idle', latest: null as string | null, ready: null as string | null, url: null as string | null, lastCheck: 0, error: null as string | null, updatedTo: null as string | null };
+function setUpdate(change: Partial<typeof update>, ms = 0) { setTimeout(() => { Object.assign(update, change); broadcast('update', update); }, ms); }
 
 async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   const method = req.method || 'GET';
@@ -272,6 +276,22 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     links = links.filter((x) => x !== l);
     if (method === 'POST') startLink(`nzblnk:?t=${encodeURIComponent(l.title)}`); else broadcast('nzblnk', { links });
     return send(res, 200, { ok: true });
+  }
+  if (method === 'GET' && p === '/api/update') return send(res, 200, update);
+  if (method === 'POST' && p === '/api/update/seen') { update.updatedTo = null; return ok(); }
+  if (method === 'POST' && p === '/api/update/check') {
+    setUpdate({ phase: 'checking' }); setUpdate({ phase: 'downloading' }, 700);
+    await new Promise((r) => setTimeout(r, 1500));
+    Object.assign(update, { phase: 'idle', latest: '0.3.1', ready: update.canInstall ? '0.3.1' : null, url: 'https://github.com/Der-Daniel1980/NeoBinz/releases', lastCheck: Date.now() });
+    broadcast('update', update);
+    return send(res, 200, update);
+  }
+  if (method === 'POST' && p === '/api/update/install') {
+    if (queue.some((j) => j.status === 'extracting')) return send(res, 409, { error: 'Es läuft noch ein Download oder eine Nachbearbeitung. Bitte warten oder alles pausieren.' });
+    setUpdate({ phase: 'installing' });
+    if (process.env.MOCK_UPDATE === 'fail') setUpdate({ phase: 'idle', latest: null, ready: null, url: null, error: 'Version 0.3.1 ließ sich nicht starten. NeoBinz ist zur vorigen Version zurückgekehrt.' }, 2500);
+    else setUpdate({ phase: 'idle', latest: null, ready: null, url: null, updatedTo: '0.3.1', version: '0.3.1' }, 2500);
+    return ok();
   }
   if (method === 'POST' && p === '/api/open-folder') return send(res, 200, { ok: true });
   if (method === 'GET' && p === '/api/_calls') return send(res, 200, calls);

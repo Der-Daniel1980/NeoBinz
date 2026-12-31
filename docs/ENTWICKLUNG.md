@@ -56,7 +56,7 @@ Methoden kennt, die im .NET Framework fehlen (so geschehen bei 0.7.2 und 0.7.3).
 2. `gh repo clone Der-Daniel1980/NeoBinz C:\Claude\NeoBinz` (Ordner frei wählbar), `user.email` wie oben setzen.
 3. WSL mit Ubuntu (`wsl --install -d Ubuntu`), darin `bash /mnt/c/Claude/NeoBinz/rust/tools/setup-toolchain.sh`.
 4. Node.js ab 22.18 für Windows, nur für die Tests (`winget install OpenJS.NodeJS.LTS`).
-5. Installer: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1`.
+5. Installer: `powershell -ExecutionPolicy Bypass -File build\build-windows-rust.ps1`, alles für ein Release: `build\build-release.ps1`.
 
 ## Einstellungen mitnehmen
 Die eigenen NeoBinz-Einstellungen (Server, Passwörter, Indexer-Schlüssel) sind **nicht** im Repo. Sie stehen in

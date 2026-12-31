@@ -9,6 +9,10 @@ description = "NeoBinz – Usenet-NZB-Downloader"
 name = "neobinz"
 path = "src/main.rs"
 
+[features]
+# Nur für Testbauten: erlaubt eine lokale Update-Adresse (NEOBINZ_UPDATE_TEST_URL). Nie für Releases.
+update-test = []
+
 [dependencies]
 nb-core.workspace = true
 nb-nzb.workspace = true
@@ -38,8 +42,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tar.workspace = true
+flate2.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Registry"] }
 
 [dev-dependencies]
 tempfile.workspace = true

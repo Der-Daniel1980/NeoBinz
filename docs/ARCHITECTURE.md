@@ -17,6 +17,7 @@ rust/
   crates/nb-integration   .nzb-Dateien und nzblnk:-Links verknüpfen, Alt.Binz-Import
   app/                    Programm „neobinz“: engine.rs (Warteschlange, Download, Dateien, überwachter Ordner),
                           server.rs (HTTP, SSE, SABnzbd-API), nzblnk.rs (Suchen zu NZB-Links), mcp.rs, stats.rs, transfer.rs (Export/Import),
+                          updater.rs (Updates),
                           platform.rs (Fenster, Einzelinstanz)
 tests/                    Tests des fertigen Programms von außen und der Oberfläche (Node.js, nur zum Testen)
 build/                    Linux-Pakete und Windows-Installer
@@ -90,6 +91,24 @@ weiter. Es läuft immer nur eine Direktsuche.
 Die Umgebungsvariable `NEOBINZ_TEST_NZBSITES` lenkt alle Suchseiten auf `<Adresse>/nzbindex`, `/nzbking` und `/binsearch`
 um (nur für Tests). Tests: `rust/crates/nb-nzblnk` und `tests/rust-binary.test.ts`.
 
+## Updater
+
+`rust/app/src/updater.rs`; unter Windows tauscht `build/windows/Setup.cs` mit `/S /UPDATE /D=<Ordner>` die Dateien.
+
+- **Quelle:** fest `api.github.com/repos/Der-Daniel1980/NeoBinz/releases/latest`; Paket und `SHA256SUMS` von
+  `github.com/…/releases/download/vX.Y.Z/<erwarteter Name>`. Nur HTTPS mit Zertifikatsprüfung, Zeit- und Größengrenzen.
+- **Ordner `update`** neben dem Programm: `status.json` (vorgemerkt, Probelauf, übersprungene Versionen), `neu`, `alt`,
+  `tausch.txt` (Protokoll des Tauschs), `aktiv.lock`. Jede laufende Instanz hält `aktiv.lock` gemeinsam; einspielen darf
+  nur, wer sie allein bekommt. `--mcp` hält keine Sperre: Ein laufendes Programm lässt sich umbenennen.
+- **Einspielen** (nach „Beenden“, beim nächsten Start, mit „Jetzt aktualisieren“) erledigt der Prozess der alten Version:
+  Prüfsumme noch einmal prüfen → nach `neu` entpacken → tauschen, das Programm als Letztes und in einem Schritt → Probe
+  (`--version`, `--update-probe`: ganzer Start mit leerem Datenordner). Danach startet er bei Bedarf die neue Version und
+  wartet auf deren Meldung.
+- **Rückweg:** Scheitert Probe oder Start, kommen die Dateien aus `alt` zurück und die Version steht in `bad`. Stürzt die neue
+  Version erst später beim Start ab, nimmt sie sich beim nächsten Start selbst zurück. Als gestartet gilt sie nach 3 Sekunden.
+- **Abbruch:** Beim nächsten Start räumt `recover` nach `tausch.txt` auf. Programme lassen sich in jedem Zwischenstand starten.
+- Tests: Rust-Tests im Modul (jeder Zwischenschritt des Tauschs), `tests/update.test.ts` mit fertigen Testbauten.
+
 ## HTTP-API (für die UI) – `http://127.0.0.1:6790`
 
 Alle Aufrufe außer `ping` und `events` brauchen den Header `X-NeoBinz: 1`. Alle Antworten JSON. Fehler: HTTP 4xx/5xx mit `{ "error": "Meldung" }`.
@@ -99,7 +118,7 @@ Alle Aufrufe außer `ping` und `events` brauchen den Header `X-NeoBinz: 1`. Alle
 | `GET /api/ping` | – | `{ app: "neobinz", version, windows }` (ohne Header) |
 | `GET /api/state` | – | `StateView` |
 | `GET /api/stats` | – | `{ since, total, months }` |
-| `GET /api/events` | – | Server-Sent Events: `event: state` (StateView, ca. 1×/s), `event: log` (LogEntry), `event: nzblnk` (`{ links }`) |
+| `GET /api/events` | – | Server-Sent Events: `event: state` (StateView, ca. 1×/s), `event: log` (LogEntry), `event: nzblnk` (`{ links }`), `event: update` (wie `GET /api/update`) |
 | `POST /api/add?name=<datei.nzb>` | NZB-Inhalt roh (`application/x-nzb`) | `{ ids: string[] }` |
 | `POST /api/addurl` | `{ url, name? }` | `{ ids }` |
 | `GET /api/nzblnk` | – | `{ links }`: laufende und beendete Suchen (`id, title, status, step, percent, sources, message, added`) |
@@ -128,7 +147,11 @@ Alle Aufrufe außer `ping` und `events` brauchen den Header `X-NeoBinz: 1`. Alle
 | `POST /api/tools/rescan` | – | `FoundTools` |
 | `POST /api/integration/nzb-handler` | – | `{ message }` |
 | `GET /api/integration/mcp` | – | Einrichtungsbefehl für den KI-Zugriff |
-| `POST /api/shutdown` | – | `{ ok: true }` (beendet NeoBinz sauber) |
+| `GET /api/update` | – | `{ version, canInstall, phase, latest, ready, url, lastCheck, error, updatedTo }` |
+| `POST /api/update/check` | – | sucht jetzt (und lädt bei eingeschalteter Automatik), Antwort wie `GET /api/update` |
+| `POST /api/update/install` | – | lädt falls nötig, spielt ein und startet neu; 409, solange etwas läuft |
+| `POST /api/update/seen` | – | „Aktualisiert auf …“ wurde angezeigt |
+| `POST /api/shutdown` | – | `{ ok: true, installing }` (beendet NeoBinz sauber; mit `?update=1` wird danach ein geladenes Update eingespielt) |
 | `POST /api/open-folder` | `{ path }` | `{ ok }` (öffnet Dateimanager) |
 
 SABnzbd-kompatibel (für andere Programme): `GET|POST /api?mode=…&apikey=…`
